@@ -89,6 +89,7 @@ test('automatic rollup refreshes stale summaries and reuses complete unchanged s
   fs.writeFileSync(join(f.dir, '2026-11-12.ndjson'), JSON.stringify({ ...event, ts: '2026-11-12T12:00:00Z' }) + '\n');
   const run = async () => {
     const child = startRollup('2026-11-12', f.dir);
+    child.ref(); // startRollup unrefs it; keep the test's event loop alive until it exits
     assert.equal(startRollup('2026-11-12', f.dir), child, 'one child per directory at a time');
     assert.equal((await once(child, 'exit'))[0], 0);
     return fs.readFileSync(join(f.dir, 'rollup-2026-11-12.json'), 'utf8');

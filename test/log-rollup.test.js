@@ -245,7 +245,7 @@ test('idle daily timer runs the real scheduled child path without another tool c
   let date = new Date(`${day}T23:59:00Z`), scheduled, child;
   const write = createToolLogger({ dir: f.dir, now: () => date,
     schedule: (callback, delay) => { scheduled = { callback, delay }; return { unref() {} }; }, cancel: () => {},
-    rollup: (day, dir) => { child = startRollup(day, dir); return child; } });
+    rollup: (day, dir) => { child = startRollup(day, dir); child.ref(); return child; } });
   t.after(write.close);
   write(event);
   if (child) assert.equal((await once(child, 'exit'))[0], 0);
