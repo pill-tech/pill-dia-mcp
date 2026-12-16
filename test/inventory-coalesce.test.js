@@ -1,0 +1,333 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInventoryReader, createMappedStateReader, inventoryCall } from '../src/inventory.js';
+import { logContext, safeLine } from '../src/toollog.js';
+import { loadInventorySnapshot } from '../src/inventory-snapshot.js';
+import { createBridge } from '../src/server.js';
+import { isolatedSweep, isolatedLifecycle } from './sweep-fixture.js';
+import { changesInventory, inventoryEpoch } from '../src/inventory-context.js';
+import { closeDiaTab } from '../src/dia.js';
+
+const inventory = [{ id: 'w', profiles: [{ name: 'Alpha', index: 1, tabs: [] }] }];
+const deferred = () => Promise.withResolvers();
+const readonly = { allowStale: true };
+function fixture(options = {}) {
+  let at = 10000;
+  const reads = [], lines = [], recoveries = [];
+  const read = createInventoryReader({ file: null, now: () => at, log: line => recoveries.push(line),
+    read: () => { const pending = deferred(); reads.push(pending); return pending.promise; }, ...options });
+  const run = (options = readonly, context = {}) => logContext.run({ write: line => lines.push(safeLine(line)) },
+    () => inventoryCall.run(context, () => read(options)));
+  return { read, run, reads, lines, recoveries, at: value => at = value };
+}
+
+test('eight simultaneous read-only callers share one native read, timestamp and per-caller age', async () => {
+  const f = fixture();
+  const calls = Array.from({ length: 8 }, () => f.run());
+  assert.equal(f.reads.length, 1);
+  f.at(11000); f.reads[0].resolve({ inventory, bulkFirstMs: 1000 });
+  const results = await Promise.all(calls);
+  assert.ok(results.every(result => result.inventory === inventory && result.readAt === 11000 && result.inventoryAgeMs === 0 && !result.inventoryStale));
+  assert.equal(results.filter(result => result.inventoryShared).length, 7);
+  const lines = f.lines.filter(line => line.name === 'inventory.read');
+  assert.equal(lines.filter(line => line.props.shared === 'inflight').length, 7);
+  assert.ok(lines.every(line => line.props.sharedAgeMs === (line.props.shared ? 0 : null)));
+  assert.ok(lines.every(line => line.props.bulkFirstMs === 1000));
+});
+
+test('hot reuse retains the original readAt: 1.9s shares, 2.1s reads again', async () => {
+  const f = fixture(); const first = f.run(); f.reads[0].resolve(inventory); await first;
+  f.at(11900); const hot = await f.run();
+  assert.equal(hot.readAt, 10000); assert.equal(hot.inventoryAgeMs, 1900); assert.equal(hot.inventoryShared, true);
+  assert.equal(hot.inventoryStale, false); assert.equal(f.reads.length, 1);
+  assert.equal(f.read.freshSnapshot().inventoryAgeMs, 1900, 'hot reuse must not extend the evaluate reuse window');
+  assert.equal(f.lines.at(-1).props.shared, 'hot'); assert.equal(f.lines.at(-1).props.sharedAgeMs, 1900);
+  f.at(12100); const next = f.run(); assert.equal(f.reads.length, 2);
+  f.reads[1].resolve(inventory); assert.equal((await next).inventoryShared, false);
+});
+
+test('a window or tab change ends hot reuse and in-flight joins of reads that began before it', async () => {
+  const f = fixture(); const first = f.run(); f.reads[0].resolve(inventory); await first;
+  await changesInventory(async () => {});
+  f.at(10500); const afterChange = f.run(); assert.equal(f.reads.length, 2, 'a snapshot from before the change is not hot');
+  const during = f.run(); assert.equal(f.reads.length, 2, 'reads after the change still coalesce');
+  await assert.rejects(changesInventory(async () => { throw new Error('close failed'); }), /close failed/);
+  const late = f.run(); assert.equal(f.reads.length, 3, 'a read in flight across a change is not joined');
+  f.reads[1].resolve(inventory); f.reads[2].resolve(inventory);
+  assert.equal((await afterChange).inventoryShared, false); assert.equal((await during).inventoryShared, true);
+  assert.equal((await late).inventoryShared, false);
+  f.at(10600); assert.equal((await f.run()).inventoryShared, true, 'the read that began after the change is hot');
+  assert.equal(f.reads.length, 3);
+});
+
+test('native tab close marks the inventory changed', async () => {
+  const before = inventoryEpoch();
+  await closeDiaTab('t', { run: async () => ({ closed: true }) });
+  assert.equal(inventoryEpoch(), before + 1);
+});
+
+const freshCases = [
+  ['mutation', {}, {}], ['retry', { allowStale: true, retry: true }, {}],
+  ['sweep fd', readonly, { mutationGuardFd: 0 }],
+  ['sweep tracker', readonly, { trackMutation: () => {} }]
+];
+for (const [name, options, context] of freshCases) test(`${name} starts its own read during a flight and bypasses hot reuse`, async () => {
+  const f = fixture(); const first = f.run(); const own = f.run(options, context);
+  assert.equal(f.reads.length, 2);
+  f.reads[0].resolve(inventory); f.reads[1].resolve([]);
+  assert.deepEqual((await own).inventory, []); await first;
+  const next = f.run(options, context); assert.equal(f.reads.length, 3);
+  f.reads[2].resolve(inventory); assert.equal((await next).inventoryShared, false);
+});
+
+test('read-only callers do not join mutation or sweep reads', async () => {
+  for (const [options, context] of [[{}, {}], [readonly, { mutationGuardFd: 0 }]]) {
+    const f = fixture(); const mutation = f.run(options, context), read = f.run();
+    assert.equal(f.reads.length, 2);
+    f.reads[0].resolve(inventory); f.reads[1].resolve([]);
+    assert.equal((await mutation).inventoryShared, false); assert.equal((await read).inventoryShared, false);
+  }
+});
+
+test('shared failure gives each read-only caller stale fallback; mutation and guarded reads fail', async () => {
+  const f = fixture(); const seed = f.run({}); f.reads[0].resolve(inventory); await seed; f.at(13000);
+  const calls = Array.from({ length: 8 }, () => f.run());
+  const mutations = freshCases.map(([, options, context]) => f.run(options, context));
+  const error = Error('Dia scripting: native failure');
+  const failures = mutations.map(promise => assert.rejects(promise, value => value === error));
+  for (const pending of f.reads.slice(1)) pending.reject(error);
+  const results = await Promise.all(calls); await Promise.all(failures);
+  assert.ok(results.every(result => result.inventoryStale && result.inventoryAgeMs === 3000));
+  assert.equal(f.recoveries.filter(line => line.recovery === 'stale').length, 8);
+  const again = f.run(); assert.equal(f.reads.length, 7); f.reads.at(-1).resolve(inventory); await again;
+});
+
+test('failure without a snapshot propagates the same error to every joiner and is not cached', async () => {
+  const f = fixture(); const error = Error('osascript failed');
+  const calls = Array.from({ length: 8 }, () => f.run());
+  const failures = calls.map(promise => assert.rejects(promise, value => value === error));
+  f.reads[0].reject(error); await Promise.all(failures);
+  const next = f.run(); assert.equal(f.reads.length, 2); f.reads[1].resolve(inventory); await next;
+});
+
+test('aborting one joiner detaches without cancelling native work or other callers', async () => {
+  const f = fixture(); const leader = f.run();
+  const controller = new AbortController(), reason = Error('joiner cancelled');
+  const joining = f.run(readonly, { signal: controller.signal }), survivor = f.run();
+  const rejected = assert.rejects(joining, error => error === reason);
+  controller.abort(reason); await rejected;
+  assert.equal(f.reads.length, 1); f.reads[0].resolve(inventory);
+  assert.equal((await leader).inventoryShared, false); assert.equal((await survivor).inventoryShared, true);
+  assert.equal(f.lines.filter(line => line.name === 'inventory.read' && line.ok === false).length, 1);
+});
+
+test('starter cancellation remains the shared read deadline and never publishes a late success', async () => {
+  const f = fixture(); const controller = new AbortController(), reason = Error('starter deadline');
+  const leader = f.run(readonly, { signal: controller.signal }), joiner = f.run();
+  const failures = [leader, joiner].map(promise => assert.rejects(promise, error => error === reason));
+  controller.abort(reason); await Promise.all(failures); f.reads[0].resolve(inventory);
+  const next = f.run(); assert.equal(f.reads.length, 2); f.reads[1].resolve([]); await next;
+});
+
+test('an already cancelled caller cannot consume hot data or start work', async () => {
+  const f = fixture(); const controller = new AbortController(); controller.abort(Error('cancelled'));
+  await assert.rejects(f.run(readonly, { signal: controller.signal }), /cancelled/); assert.equal(f.reads.length, 0);
+  const seed = f.run(); f.reads[0].resolve(inventory); await seed;
+  await assert.rejects(f.run(readonly, { signal: controller.signal }), /cancelled/); assert.equal(f.reads.length, 1);
+});
+
+test('clock moving backwards never serves a future hot snapshot', async () => {
+  const f = fixture(); const first = f.run(); f.reads[0].resolve(inventory); await first;
+  f.at(9999); const next = f.run(); assert.equal(f.reads.length, 2); f.reads[1].resolve([]);
+  assert.equal((await next).inventoryShared, false);
+});
+
+test('hot reuse never refreshes the last-good file or its 5s write throttle', async t => {
+  const dir = fs.mkdtempSync(join(tmpdir(), 'dia-coalesce-')); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'last-good.json'), f = fixture({ file });
+  const first = f.run(); f.reads[0].resolve(inventory); await first;
+  const inode = fs.statSync(file).ino;
+  for (const at of [11000, 11900]) { f.at(at); await f.run(); }
+  assert.equal(loadInventorySnapshot(file).readAt, 10000); assert.equal(fs.statSync(file).ino, inode);
+  f.at(13000); const second = f.run(); f.reads[1].resolve([]); await second;
+  assert.equal(loadInventorySnapshot(file).readAt, 10000);
+  f.at(15000); const third = f.run(); f.reads[2].resolve([]); await third;
+  assert.equal(loadInventorySnapshot(file).readAt, 15000);
+});
+
+test('native array metadata is preserved for original, joined and hot inventory logs', async () => {
+  const f = fixture(), native = [...inventory];
+  Object.defineProperty(native, 'bulkFirstMs', { value: 1000 });
+  Object.defineProperty(native, 'fallbackReason', { value: 'unsupported_shape' });
+  const calls = [f.run(), f.run()]; f.reads[0].resolve(native); await Promise.all(calls); await f.run();
+  const lines = f.lines.filter(line => line.name === 'inventory.read');
+  assert.equal(lines.length, 3);
+  assert.ok(lines.every(line => line.props.bulkFirstMs === 1000 && line.props.fallbackReason === 'unsupported_shape'));
+});
+
+for (const hotMs of [0, 500, 4000]) test(`explicit hot window ${hotMs}ms controls reuse`, async () => {
+  const f = fixture({ hotMs }), seed = f.run(); f.reads[0].resolve(inventory); await seed;
+  f.at(11000); const next = f.run();
+  if (hotMs <= 1000) { assert.equal(f.reads.length, 2); f.reads[1].resolve(inventory); }
+  else assert.equal(f.reads.length, 1);
+  assert.equal((await next).inventoryShared, hotMs > 1000);
+});
+
+const profileInventory = () => [{ id: 'w', profiles: [
+  { name: 'Alpha', index: 1, tabs: [{ id: 'p', url: 'https://example.test/p' }] },
+  { name: 'Charlie', index: 2, tabs: [{ id: 'e', url: 'https://example.test/e' }] }
+] }];
+const profileTargets = () => [
+  { type: 'page', targetId: 'alpha-target', browserContextId: 'alpha', url: 'https://example.test/p' },
+  { type: 'page', targetId: 'charlie-target', browserContextId: 'charlie', url: 'https://example.test/e' }
+];
+const cachedState = mode => ({ inventoryStale: mode === 'stale', inventoryShared: mode !== 'stale' });
+for (const mode of ['hot', 'inflight', 'stale']) {
+  for (const input of [{ tabId: 'p' }, { targetId: 'alpha-target' }, { tabId: 'p', targetId: 'alpha-target' }]) {
+    test(`${mode} URL swap preserves proved Alpha identity for ${JSON.stringify(input)}`, async () => {
+      let pages = profileTargets(), reads = 0;
+      const mapped = createMappedStateReader({ bindings: new Map(), targets: async () => pages,
+        inventory: async () => ({ inventory: profileInventory(), ...(reads++ ? cachedState(mode) : {}) }) });
+      await mapped.readMappedState();
+      pages = [{ ...pages[0], url: pages[1].url }, { ...pages[1], url: pages[0].url }];
+      assert.equal((await mapped.tabTarget({ profileName: 'Alpha', ...input })).target.targetId, 'alpha-target');
+      await assert.rejects(mapped.tabTarget({ profileName: 'Alpha', tabId: 'p', targetId: 'charlie-target' }), /not in Dia profile|does not resolve/);
+    });
+  }
+  test(`${mode} inventory predating creation preserves a new binding and resolves its live target`, async () => {
+    const bindings = new Map(), pages = profileTargets(); let reads = 0;
+    const mapped = createMappedStateReader({ bindings, targets: async () => pages,
+      inventory: async () => ({ inventory: profileInventory(), ...(reads++ ? cachedState(mode) : {}) }) });
+    await mapped.readMappedState();
+    bindings.set('new-tab', { profileName: 'Alpha', targetId: 'created-target', browserContextId: 'alpha' });
+    pages.push({ type: 'page', targetId: 'created-target', browserContextId: 'alpha', url: 'https://example.test/new' });
+    const result = await mapped.tabTarget({ profileName: 'Alpha', tabId: 'new-tab' });
+    assert.equal(result.target.targetId, 'created-target'); assert.ok(bindings.has('new-tab')); assert.equal(reads, 2);
+  });
+}
+
+test('an unproved hot tab lookup refreshes inventory before deriving profile identity', async () => {
+  let native = profileInventory(), pages = profileTargets(), reads = 0;
+  const read = createInventoryReader({ file: null, read: async () => { reads++; return native; } });
+  await read({ allowStale: true });
+  native = structuredClone(native);
+  native[0].profiles[0].tabs[0].url = 'https://example.test/e'; native[0].profiles[1].tabs[0].url = 'https://example.test/p';
+  pages = [{ ...pages[0], url: pages[1].url }, { ...pages[1], url: pages[0].url }];
+  const mapped = createMappedStateReader({ inventory: read, targets: async () => pages, bindings: new Map() });
+  assert.equal((await mapped.tabTarget({ profileName: 'Alpha', tabId: 'p' })).target.targetId, 'alpha-target');
+  assert.equal(reads, 2);
+});
+
+function coldBridge(t, { nativePending, targetsPending, remember = () => {} } = {}) {
+  let native = profileInventory(), pages = profileTargets(), reads = 0, targetReads = 0;
+  native[0].activeProfile = 'Alpha'; native[0].activeTabId = 'p';
+  const mappingStarted = deferred(), handlers = new Map();
+  const read = createInventoryReader({ file: null, now: () => 10000, read: async () => {
+    reads++; await nativePending; return native;
+  } });
+  const bridge = createBridge({ logger() {}, readInventory: read,
+    server: { tool: (name, _description, _schema, handler) => handlers.set(name, handler) },
+    sweepOptions: isolatedSweep(), lifecycleOptions: isolatedLifecycle(),
+    memoryStore: { load: () => ({}), remember }, tabs: { tabBindings: new Map() },
+    windows: { readRegistry: () => [], resolvePendingWindows: async () => ({ registry: [], targets: pages }) },
+    cdp: { getVersion: async () => ({}), getBrowserContexts: async () => [],
+      getBrowserTargets: async () => { targetReads++; mappingStarted.resolve(); await targetsPending; return pages; } }
+  });
+  t.after(() => bridge.stopSweeps());
+  return { read, mappingStarted: mappingStarted.promise, reads: () => reads, targetReads: () => targetReads,
+    swapUrls() {
+      native = structuredClone(native);
+      [native[0].profiles[0].tabs[0].url, native[0].profiles[1].tabs[0].url] = [pages[1].url, pages[0].url];
+      pages = [{ ...pages[0], url: pages[1].url }, { ...pages[1], url: pages[0].url }];
+    },
+    async run(tool = 'dia_profiles') {
+      const result = await handlers.get(tool)({});
+      assert.equal(result.isError, undefined, result.content[0].text);
+      return JSON.parse(result.content[0].text);
+    }
+  };
+}
+
+function assertProfileMappings(result) {
+  for (const [profile, context, tabId, targetId] of [
+    ['Alpha', 'alpha', 'p', 'alpha-target'], ['Charlie', 'charlie', 'e', 'charlie-target']
+  ]) {
+    const row = result.profiles.find(row => row.profile === profile);
+    assert.equal(row.mappingStatus, 'mapped'); assert.equal(row.browserContextId, context);
+    assert.deepEqual(row.tabs.find(tab => tab.id === tabId).targetMatches.map(target => target.targetId), [targetId]);
+  }
+}
+
+for (const callers of [2, 8]) test(`${callers} cold dia_profiles handlers share one native read and validated mappings`, async t => {
+  const native = deferred(), targets = deferred();
+  const f = coldBridge(t, { nativePending: native.promise, targetsPending: targets.promise });
+  const calls = Array.from({ length: callers }, () => f.run());
+  native.resolve(); await f.mappingStarted;
+  targets.resolve();
+  for (const result of await Promise.all(calls)) assertProfileMappings(result);
+  assert.equal(f.reads(), 1);
+});
+
+for (const callers of [1, 2]) for (const swap of [false, true]) {
+  test(`dia_windows then ${callers} cold dia_profiles refreshes unproved hot identity (URL swap=${swap})`, async t => {
+    const f = coldBridge(t); await f.run('dia_windows');
+    assert.equal(f.reads(), 1); assert.equal(f.targetReads(), 0);
+    if (swap) f.swapUrls();
+    for (const result of await Promise.all(Array.from({ length: callers }, () => f.run()))) assertProfileMappings(result);
+    assert.equal(f.reads(), 2, 'one fresh proof, shared by the concurrent mapping callers');
+    assertProfileMappings(await f.run()); assert.equal(f.reads(), 2);
+  });
+}
+
+test('cold shared dia_profiles keeps its proof when context persistence fails', async t => {
+  const native = deferred(), f = coldBridge(t, { nativePending: native.promise, remember: async () => { throw Error('store unavailable'); } });
+  const calls = [f.run(), f.run()]; native.resolve();
+  for (const result of await Promise.all(calls)) assertProfileMappings(result);
+  assert.equal(f.reads(), 1);
+});
+
+test('hot dia_profiles retains proved target identity after CDP URLs change', async t => {
+  const f = coldBridge(t); assertProfileMappings(await f.run()); f.swapUrls();
+  assertProfileMappings(await f.run()); assert.equal(f.reads(), 1);
+});
+
+test('a cancelled mapping joiner detaches while other callers keep the shared proof', async () => {
+  const native = deferred(), pages = deferred(), entered = deferred(); let reads = 0;
+  const read = createInventoryReader({ file: null, read: () => { reads++; return native.promise; } });
+  const mapped = createMappedStateReader({ inventory: read, bindings: new Map(), targets: () => { entered.resolve(); return pages.promise; } });
+  const leader = mapped.readMappedState();
+  const controller = new AbortController(), reason = Error('mapping joiner cancelled');
+  const joining = inventoryCall.run({ signal: controller.signal }, () => mapped.readMappedState());
+  const survivor = mapped.readMappedState(), rejected = assert.rejects(joining, error => error === reason);
+  native.resolve(profileInventory()); await entered.promise; controller.abort(reason); await rejected;
+  pages.resolve(profileTargets());
+  for (const state of await Promise.all([leader, survivor])) assertProfileMappings(state);
+  assert.equal(reads, 1);
+});
+
+test('a failed mapping starter does not fail a joiner that can obtain fresh proof', async () => {
+  const native = deferred(), failure = Error('CDP unavailable'); let reads = 0, targetReads = 0;
+  const read = createInventoryReader({ file: null, read: () => { reads++; return native.promise; } });
+  const mapped = createMappedStateReader({ inventory: read, bindings: new Map(),
+    targets: async () => { if (++targetReads === 1) throw failure; return profileTargets(); } });
+  const leader = mapped.readMappedState(), joining = mapped.readMappedState();
+  const rejected = assert.rejects(leader, error => error === failure);
+  native.resolve(profileInventory()); await rejected;
+  assertProfileMappings(await joining); assert.equal(reads, 2);
+});
+
+test('a mutation maps its own fresh read without waiting for a read-only mapping', async () => {
+  const pages = deferred(), entered = deferred(); let reads = 0, targetReads = 0;
+  const read = createInventoryReader({ file: null, read: async () => { reads++; return profileInventory(); } });
+  const mapped = createMappedStateReader({ inventory: read, bindings: new Map(), targets: () => {
+    if (++targetReads === 1) { entered.resolve(); return pages.promise; }
+    return Promise.resolve(profileTargets());
+  } });
+  const leader = mapped.readMappedState(); await entered.promise;
+  const mutation = await mapped.readMappedState({ mutation: true });
+  assertProfileMappings(mutation); assert.equal(mutation.inventoryShared, false); assert.equal(reads, 2);
+  pages.resolve(profileTargets()); assertProfileMappings(await leader);
+});

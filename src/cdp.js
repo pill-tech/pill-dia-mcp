@@ -1,0 +1,1101 @@
+import { cdpFailure } from './cdp-metadata.js';
+import { diagnoseCdpFailure, applyCdpDiagnosis } from './cdp-diagnostics.js';
+import { captureEvaluate, settledEvaluateExpression } from './evaluate-result.js';
+import { randomUUID } from 'node:crypto';
+import { frozenWakeError } from './wake-recovery.js';
+import { currentOwner, ownerContext } from "./session-owner.js";
+import { recordNavigationIntent } from "./navguard.js";
+import { navigationMetadata, tabLookupError } from './error-metadata.js';
+import { normalizeTabUrl as normalizeUrl } from "./tab-url.js";
+export { normalizeTabUrl } from "./tab-url.js";
+import { emit, observed, safeHost, safeFileExtension, recordDownloadNavigation, recordCdpCancel, logContext, setLogTarget, errorProps, errorTag, startEvaluatePhase, recordEvaluateResult } from "./toollog.js";
+import { changesInventory, inventoryCall, markInventoryChanged, throwIfCancelled, withinCall } from "./inventory-context.js";
+import { readFile } from "node:fs/promises";
+import { isAbsolute } from "node:path";
+import { stat } from "node:fs/promises";
+import { URL, fileURLToPath } from "node:url";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { createRequire } from "node:module";
+
+const execFileAsync = promisify(execFile);
+
+const DEFAULT_CDP_ENDPOINT = process.env.DIA_CDP_ENDPOINT || "http://127.0.0.1:9222";
+const HTTP_TIMEOUT_MS = Number(process.env.DIA_CDP_HTTP_TIMEOUT_MS) || 5_000;
+const SOCKET_OPEN_TIMEOUT_MS = Number(process.env.DIA_CDP_OPEN_TIMEOUT_MS) || 5_000;
+const CALL_TIMEOUT_MS = Number(process.env.DIA_CDP_CALL_TIMEOUT_MS) || 30_000;
+
+const pageSockets = new WeakMap();
+const pendingCommands = new WeakMap();
+const lastSuccess = new Map();
+const retainedEvaluates = new Map();
+
+// Most bridges never win a sweep or serve a tool. Keep the transport's Node
+// networking modules out of those processes; synchronous loading preserves the
+// socket factory contract and installs listeners before any open/error event.
+const require = createRequire(import.meta.url);
+export const socketTransport = { create: url => new (require("ws"))(url) };
+const SOCKET_OPEN = 1, SOCKET_CLOSED = 3;
+// A tool can load the transport while its native inventory read is in flight.
+// Sweeps still load synchronously on first socket use without warming idle peers.
+export const preloadSocketTransport = () => import("ws");
+
+// Only connection-phase failures count as stale: the command was never sent, so a
+// single retry with freshly resolved targets cannot run a side effect twice.
+export function isStaleCdpError(error) {
+  if (error?.scriptDispatched || error?.tag === 'evaluate_pending') return false;
+  const text = String(error?.message || error);
+  return /Unable to open|Timed out opening|socket closed before open|socket not open|ECONNREFUSED|ECONNRESET|fetch failed|has no WebSocket debugger URL|Unknown CDP page target/i.test(text);
+}
+
+// Only transport code that has not attempted send may prove a mutation absent.
+// Connection-looking messages can also arrive after a command has run.
+export class CdpCommandNotSentError extends Error {
+  constructor(method, cause) {
+    super(`CDP ${method} was not sent: ${cause.message}`, { cause });
+    this.name = "CdpCommandNotSentError";
+  }
+}
+
+export function withDeadline(promise, timeoutMs, label) {
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms; the call was abandoned. Re-run dia_profiles to refresh tab/target state.`)), timeoutMs);
+  });
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+}
+
+export async function withStaleRetry(fn) {
+  throwIfCancelled();
+  try {
+    return await fn();
+  } catch (error) {
+    throwIfCancelled();
+    if (!isStaleCdpError(error)) throw error;
+    return observed("cdp", "cdp.reconnect", fn, { props: { reason: "stale_socket" } });
+  }
+}
+
+function httpCallerSignal(options) {
+  const signals = [options.signal, inventoryCall.getStore()?.signal].filter(Boolean);
+  return signals.length > 1 ? AbortSignal.any(signals) : signals[0];
+}
+
+async function fetchWithTimeoutRaw(url, options = {}, timeoutMs = HTTP_TIMEOUT_MS, consume = response => response) {
+  const caller = options.signal;
+  const timeout = AbortSignal.timeout(timeoutMs);
+  try {
+    const response = await fetch(url, { ...options, signal: caller ? AbortSignal.any([caller, timeout]) : timeout });
+    return await consume(response);
+  } catch (error) {
+    if (caller?.aborted) throw caller.reason;
+    if (error?.name === "TimeoutError" || error?.name === "AbortError") {
+      throw new Error(`Timed out after ${timeoutMs}ms fetching ${url}`);
+    }
+    throw error;
+  }
+}
+
+async function fetchJsonRaw(url, options = {}, timeoutMs = HTTP_TIMEOUT_MS) {
+  return fetchWithTimeoutRaw(url, options, timeoutMs, async response => {
+    const text = await response.text();
+    if (!response.ok) throw new Error(`CDP HTTP ${response.status} from ${url}: ${text.slice(0, 500)}`);
+    try { return JSON.parse(text); }
+    catch (error) { throw new Error(`CDP returned invalid JSON from ${url}: ${error.message}`); }
+  });
+}
+
+function httpStep(url) {
+  const path = new URL(url).pathname;
+  return path === '/json/version' ? 'version_fetch' : path === '/json/list' ? 'target_list' : 'command';
+}
+async function observeHttp(url, timeoutMs, fn, { signal } = {}) {
+  const step = httpStep(url);
+  return observed('cdp', step === 'command' ? 'cdp.command' : `cdp.${step}`, async () => {
+    try { return await fn(); }
+    catch (cause) {
+      // A caller may cancel with a timeout-shaped reason. Only this fetch's
+      // own deadline describes CDP responsiveness.
+      const cancelled = signal?.aborted && cause === signal.reason;
+      // Classify before diagnosis: it annotates the shared abort reason in place.
+      if (cancelled) recordCdpCancel(step, signal.reason);
+      const error = !cancelled && ['TimeoutError', 'AbortError'].includes(cause?.name)
+        ? new Error(`Timed out after ${timeoutMs}ms fetching ${url}`, { cause }) : cause;
+      throw await diagnoseCdpFailure(error, step, url, timeoutMs, { cancelled });
+    }
+  });
+}
+export async function fetchWithTimeout(url, options = {}, timeoutMs = HTTP_TIMEOUT_MS, consume = response => response) {
+  const signal = httpCallerSignal(options);
+  return observeHttp(url, timeoutMs, () => fetchWithTimeoutRaw(url, { ...options, signal }, timeoutMs, consume), { signal });
+}
+export async function fetchJson(url, options = {}, timeoutMs = HTTP_TIMEOUT_MS) {
+  const signal = httpCallerSignal(options);
+  return observeHttp(url, timeoutMs, () => fetchJsonRaw(url, { ...options, signal }, timeoutMs), { signal });
+}
+
+// Auto-heal: if the CDP endpoint refuses connections (Dia launched without
+// --remote-debugging-port, or not running), run bin/dia-ensure-debug once, which
+// gracefully quits Dia (tabs restore) and relaunches it in debug mode, then retry.
+const ENSURE_SCRIPT = process.env.DIA_ENSURE_SCRIPT || fileURLToPath(new URL("../bin/dia-ensure-debug", import.meta.url));
+const AUTO_HEAL = process.env.DIA_AUTO_HEAL !== "0";
+const HEAL_TIMEOUT_MS = Number(process.env.DIA_HEAL_TIMEOUT_MS) || 75_000;
+const HEAL_COOLDOWN_MS = 60_000;
+let healing = null;
+let lastHealFailedAt = 0;
+
+export function isCdpDownError(error) {
+  return /fetch failed|ECONNREFUSED|ECONNRESET/i.test(String(error?.message || error) + String(error?.cause?.code || ""));
+}
+
+export function healCdp(execute = execFileAsync) {
+  if (healing) return healing;
+  if (Date.now() - lastHealFailedAt < HEAL_COOLDOWN_MS) {
+    return Promise.reject(new Error("Dia CDP is unreachable and a relaunch in debug mode failed under a minute ago. Run `pill-dia-mcp --ensure-debug` or check ~/Library/Logs/pill-dia-mcp-debug.log."));
+  }
+  healing = observed("cdp", "cdp.heal", () => execute(ENSURE_SCRIPT, ["--mode", "heal"], { timeout: HEAL_TIMEOUT_MS, killSignal: "SIGKILL" }), { props: { reason: "port_down" } })
+    .catch(error => {
+      lastHealFailedAt = Date.now();
+      const detail = String(error?.stderr || error?.message || error).trim().split("\n").slice(-2).join(" | ");
+      throw new Error(`Dia CDP (${DEFAULT_CDP_ENDPOINT}) was unreachable and relaunching Dia in debug mode did not fix it: ${detail}`);
+    })
+    .finally(() => { healing = null; });
+  return healing;
+}
+
+async function fetchCdpJson(path) {
+  try {
+    return await fetchJson(`${DEFAULT_CDP_ENDPOINT}${path}`);
+  } catch (error) {
+    if (isCdpDownError(error)) emit("cdp", "cdp.port_down", { ok: false, props: { port: 9222 }, error: { tag: "cdp_unreachable" } });
+    if (!AUTO_HEAL || inventoryCall.getStore()?.noAutoHeal || !isCdpDownError(error)) throw error;
+    await healCdp();
+    return observed("cdp", "cdp.reconnect", () => fetchJson(`${DEFAULT_CDP_ENDPOINT}${path}`), { props: { reason: "port_down" } });
+  }
+}
+
+export async function getVersion() {
+  return fetchCdpJson("/json/version");
+}
+
+export async function getTargets() {
+  return fetchCdpJson("/json/list");
+}
+
+const downloadSubscriptions = new Map();
+const DOWNLOAD_SETUP_TIMEOUT_MS = 1000;
+const downloadOwnerKey = owner => `${owner.pid}:${owner.daemonStartedAt || ''}:${owner.sessionId || ''}`;
+
+async function ensureDownloadSubscription(target) {
+  const context = logContext.getStore();
+  const attribution = context ? { write: context.write, callId: context.callId, tool: context.tool, profile: context.profile, sessionIds: context.sessionIds } : undefined;
+  let entry = downloadSubscriptions.get(target.targetId);
+  if (entry && entry.endpoint !== target.webSocketDebuggerUrl) entry.close();
+  entry = downloadSubscriptions.get(target.targetId);
+  if (entry) { entry.owners.set(downloadOwnerKey(currentOwner()), currentOwner()); entry.owner = currentOwner(); entry.context = attribution; return withinCall(entry.ready); }
+  const downloads = new Map();
+  entry = { owner: currentOwner(), owners: new Map([[downloadOwnerKey(currentOwner()), currentOwner()]]), endpoint: target.webSocketDebuggerUrl, context: attribution, close: () => {}, ready: null };
+  downloadSubscriptions.set(target.targetId, entry);
+  entry.ready = inventoryCall.run({ ...inventoryCall.getStore(), ...(currentOwner().sessionId ? { signal: undefined, noAutoHeal: true } : {}) }, async () => {
+    let socket;
+    const finish = (guid, info, ok, tag) => {
+      ownerContext.run(info.owner, () => logContext.run(info.context, () => emit('transfer', 'transfer.download', {
+        kind: ok ? 'perf' : 'error', ok, durationMs: performance.now() - info.started,
+        ids: { targetId: target.targetId }, props: { bytes: info.bytes, host: info.host },
+        ...(!ok ? { error: { tag } } : {})
+      })));
+      downloads.delete(guid);
+    };
+    const onMessage = event => {
+      try {
+        const message = JSON.parse(event.data), params = message.params;
+        if (message.method === 'Page.downloadWillBegin') {
+          // Page events are scoped to this exact target, including redirects to
+          // a different host. No global download policy or directory is changed.
+          if (entry.navigation) {
+            entry.navigation.downloadStarted = true;
+            entry.navigation.fileExtension = safeFileExtension(params.suggestedFilename) || safeFileExtension(params.url);
+            entry.navigation.notify?.();
+          }
+          if (downloads.size >= 1000) { const [guid, info] = downloads.entries().next().value; finish(guid, info, false, 'operation_failed'); }
+          downloads.set(params.guid, { started: performance.now(), host: safeHost(params.url), bytes: 0, context: entry.navigation?.context || entry.context, owner: entry.navigation?.owner || entry.owner });
+        } else if (message.method === 'Page.downloadProgress') {
+          const info = downloads.get(params.guid); if (!info) return;
+          if (Number.isFinite(params.receivedBytes)) info.bytes = params.receivedBytes;
+          if (params.state === 'completed' || params.state === 'canceled') finish(params.guid, info, params.state === 'completed', 'operation_failed');
+        }
+      } catch { /* A telemetry event must never affect a browser command. */ }
+    };
+    const dispose = (tag = 'cdp_unreachable') => {
+      try {
+        if (downloadSubscriptions.get(target.targetId) === entry) downloadSubscriptions.delete(target.targetId);
+        socket?.removeEventListener('message', onMessage);
+        socket?.removeEventListener('close', onClose);
+        socket?.removeEventListener('error', onClose);
+        for (const [guid, info] of downloads) finish(guid, info, false, tag);
+        if (socket) closeSocket(socket);
+      } catch { /* Shutdown and logging are best effort. */ }
+    };
+    const onClose = () => dispose();
+    entry.close = () => dispose('operation_failed');
+    try {
+      // A dedicated Page session enables download events without changing download
+      // policy, and remains subscribed after the command socket returns/closes.
+      socket = await openSocket(target.webSocketDebuggerUrl, 'download events', DOWNLOAD_SETUP_TIMEOUT_MS);
+      entry.socket = socket;
+      pageSockets.set(socket, target);
+      // Shutdown can race connection setup; never retain a late subscription.
+      if (downloadSubscriptions.get(target.targetId) !== entry) { closeSocket(socket); return; }
+      socket.addEventListener('message', onMessage);
+      socket.addEventListener('close', onClose);
+      socket.addEventListener('error', onClose);
+      await cdpCall(socket, 'Page.enable', {}, DOWNLOAD_SETUP_TIMEOUT_MS);
+    } catch {
+      dispose();
+      // Unsupported Page events or a failed observer must not fail the tool.
+    }
+  });
+  return withinCall(entry.ready);
+}
+
+// Process shutdown: every observer and retained evaluate. Takes no argument, so it
+// stays safe as a bare callback (node:test passes its context to after hooks).
+export function closeDownloadSubscriptions() {
+  for (const entry of downloadSubscriptions.values()) entry.close();
+  for (const entry of retainedEvaluates.values()) entry.close();
+}
+
+// HTTP session close: an observer outlives the session while a peer still uses it.
+// Retained evaluates belong to no session, so only process shutdown ends them.
+export function releaseDownloadSubscriptions(owner) {
+  for (const entry of downloadSubscriptions.values()) {
+    entry.owners.delete(downloadOwnerKey(owner));
+    if (!entry.owners.size) entry.close();
+  }
+}
+
+async function writeEvaluateResult(socket, capture, reply) {
+  if (!capture?.available) return;
+  try {
+    await cdpCall(socket, 'Runtime.evaluate', { expression: settledEvaluateExpression(capture.callId, reply), awaitPromise: false, returnByValue: true }, 2000, { diagnoseFailure: false });
+  } catch { /* Retention failure must not change the original CDP result. */ }
+}
+
+function retainEvaluate(socket, id, capture) {
+  // Only native CDP awaits the result, so retention adds no promise hooks.
+  while (retainedEvaluates.size >= 20) retainedEvaluates.values().next().value.close();
+  let timer;
+  const close = () => {
+    clearTimeout(timer);
+    socket.removeEventListener('message', receive);
+    socket.removeEventListener('close', close);
+    socket.removeEventListener('error', close);
+    retainedEvaluates.delete(socket);
+    pooledSockets.delete(socket);
+    destroySocket(socket);
+  };
+  const receive = event => {
+    let message;
+    try { message = JSON.parse(event.data); } catch { return; }
+    if (message.id !== id) return;
+    socket.removeEventListener('message', receive);
+    void writeEvaluateResult(socket, capture, message.error ? { error: true } : message.result).finally(close);
+  };
+  retainedEvaluates.set(socket, { close });
+  socket.addEventListener('message', receive);
+  socket.addEventListener('close', close);
+  socket.addEventListener('error', close);
+  timer = setTimeout(close, 10 * 60_000);
+  timer.unref?.();
+}
+
+async function openFreshSocket(url, label, timeoutMs = SOCKET_OPEN_TIMEOUT_MS, { diagnoseFailure = true } = {}) {
+  return observed("cdp", "cdp.connect", async () => {
+    throwIfCancelled();
+    const signal = inventoryCall.getStore()?.signal;
+    let socket;
+    try {
+      if (!url) throw new Error(`${label} has no WebSocket debugger URL`);
+      socket = socketTransport.create(url);
+      await new Promise((resolve, reject) => {
+        const done = (fn, value) => {
+          clearTimeout(timeout);
+          signal?.removeEventListener("abort", onAbort);
+          socket.removeEventListener("open", onOpen);
+          socket.removeEventListener("error", onError);
+          socket.removeEventListener("close", onClose);
+          fn(value);
+        };
+        const onOpen = () => done(resolve);
+        const onError = (event) => done(reject, new Error(`Unable to open ${label}${event?.error?.message ? `: ${event.error.message}` : ""}`, { cause: event?.error }));
+        const onClose = () => done(reject, new Error(`Unable to open ${label}: socket closed before open`));
+        const onAbort = () => done(reject, signal.reason);
+        const timeout = setTimeout(() => done(reject, new Error(`Timed out opening ${label} after ${timeoutMs}ms`)), timeoutMs);
+        socket.addEventListener("open", onOpen);
+        socket.addEventListener("error", onError);
+        socket.addEventListener("close", onClose);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    } catch (error) {
+      if (socket) closeSocket(socket);
+      if (signal?.aborted && error === signal.reason) throw error;
+      if (!diagnoseFailure) { error.cdpStep ||= 'ws_open'; error.cdpFailure ||= cdpFailure(error); throw error; }
+      throw await diagnoseCdpFailure(error, "ws_open", url, timeoutMs);
+    }
+    return socket;
+  });
+}
+
+async function openBrowserSocket() {
+  const version = await getVersion();
+  if (!version.webSocketDebuggerUrl) {
+    throw await diagnoseCdpFailure(new Error("Dia CDP endpoint did not provide a browser WebSocket URL"), "ws_open", DEFAULT_CDP_ENDPOINT);
+  }
+  return openSocket(version.webSocketDebuggerUrl, "Dia CDP WebSocket");
+}
+
+export async function cdpCall(socket, method, params = {}, timeoutMs = CALL_TIMEOUT_MS, { closeOnAbort = true, diagnoseFailure = true, evaluateCapture } = {}) {
+  const signal = inventoryCall.getStore()?.signal;
+  if (signal?.aborted) { if (closeOnAbort) await closeSocket(socket); throw signal.reason; }
+  const id = (cdpCall.nextId = (cdpCall.nextId || 0) + 1);
+  const target = pageSockets.get(socket);
+  let scriptDispatched = false;
+  pendingCommands.set(socket, (pendingCommands.get(socket) || 0) + 1);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      pendingCommands.set(socket, pendingCommands.get(socket) - 1);
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", onAbort);
+      socket.removeEventListener("message", onMessage);
+      socket.removeEventListener("close", onClose);
+      socket.removeEventListener("error", onError);
+      fn(value);
+    };
+    const timeout = setTimeout(() => {
+      const error = Object.assign(new Error(`Timed out after ${timeoutMs}ms waiting for CDP ${method}`), { cdpMethod: method, timeoutMs,
+        ...(method === 'Runtime.evaluate' ? { scriptDispatched, evaluateCapture, awaitPromise: params.awaitPromise === true } : {}) });
+      if (scriptDispatched && evaluateCapture?.available && params.awaitPromise) retainEvaluate(socket, id, evaluateCapture);
+      // Detach the expired command before probing; a late reply must not turn an
+      // ambiguous mutation into a success or cause the command to be replayed.
+      finish(value => {
+        if (target && diagnoseFailure) void diagnoseCdpFailure(value, 'command', socket.url || DEFAULT_CDP_ENDPOINT, timeoutMs, { classify: false })
+          .then(error => classifyPageTimeout(target, error)).then(reject, reject);
+        else reject(value);
+      }, error);
+    }, timeoutMs);
+    const onClose = () => finish(reject, new Error(`CDP ${method}: Target closed (socket closed before a response)`));
+    const onError = (event) => finish(reject, new Error(`CDP ${method}: Target closed (socket error${event?.error?.message ? `: ${event.error.message}` : ""})`));
+    const onAbort = () => {
+      finish(reject, signal.reason);
+      if (closeOnAbort) void closeSocket(socket);
+    };
+    const onMessage = (event) => {
+      let message;
+      try { message = JSON.parse(event.data); } catch (_) { return; }
+      if (message.id !== id) return;
+      if (message.error) finish(reject, Object.assign(new Error(`CDP ${method}: ${message.error.message || JSON.stringify(message.error)}`), { cdpProtocolError: true }));
+      else {
+        if (target) {
+          lastSuccess.delete(target.targetId);
+          lastSuccess.set(target.targetId, Date.now());
+          if (lastSuccess.size > 1000) lastSuccess.delete(lastSuccess.keys().next().value);
+        }
+        finish(resolve, message.result);
+      }
+    };
+    socket.addEventListener("message", onMessage);
+    socket.addEventListener("close", onClose);
+    socket.addEventListener("error", onError);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (socket.readyState !== SOCKET_OPEN) {
+      finish(reject, new CdpCommandNotSentError(method, new Error("Target closed (socket not open)")));
+      return;
+    }
+    let message;
+    try { message = JSON.stringify({ id, method, params }); }
+    catch (error) { finish(reject, new CdpCommandNotSentError(method, error)); return; }
+    try {
+      socket.send(message);
+      if (method === 'Runtime.evaluate') scriptDispatched = true;
+    } catch (error) {
+      finish(reject, error);
+    }
+  }).catch(async error => {
+    // The tool's cancellation owns cleanup and its error identity. Diagnostic
+    // probes here would delay transport teardown behind that shared deadline.
+    if (!diagnoseFailure || signal?.aborted && error === signal.reason) throw error;
+    await diagnoseCdpFailure(error, 'command', socket.url || DEFAULT_CDP_ENDPOINT, timeoutMs);
+    if (!target || error.cdpFailure !== 'timeout') emit('cdp', 'cdp.command', { ok: false,
+      props: { ...errorProps(error), cdpMethod: method }, error });
+    throw error;
+  });
+}
+
+const idleSockets = new Map(), pooledSockets = new WeakMap();
+export async function openSocket(url, label, timeoutMs = SOCKET_OPEN_TIMEOUT_MS, options = {}) {
+  if (!currentOwner().sessionId || label === 'download events') return openFreshSocket(url, label, timeoutMs, options);
+  let socket;
+  for (const [candidate, entry] of idleSockets) if (entry.url === url) {
+    idleSockets.delete(candidate); clearTimeout(entry.timer);
+    if (candidate.readyState === 1) { socket = candidate; break; }
+    destroySocket(candidate);
+  }
+  socket ||= await openFreshSocket(url, label, timeoutMs, options);
+  pooledSockets.set(socket, { url, borrowed: true });
+  return socket;
+}
+function closeSocket(socket) {
+  const pooled = pooledSockets.get(socket);
+  if (!pooled) return destroySocket(socket);
+  if (!pooled.borrowed) return;
+  pooled.borrowed = false;
+  // A cancelled call destroys its exclusive lease; it never interrupts a peer.
+  // A sibling branch can fail before its CDP command settles. Destroy that
+  // lease now so its cancellation listener can never reach a later borrower.
+  if (socket.readyState !== 1 || pendingCommands.get(socket) > 0 || inventoryCall.getStore()?.signal?.aborted) { pooledSockets.delete(socket); return destroySocket(socket); }
+  const timer = setTimeout(() => { idleSockets.delete(socket); pooledSockets.delete(socket); destroySocket(socket); }, 30_000);
+  timer.unref(); idleSockets.set(socket, { url: pooled.url, timer });
+  while (idleSockets.size > 8) {
+    const [oldest, entry] = idleSockets.entries().next().value;
+    clearTimeout(entry.timer); idleSockets.delete(oldest); pooledSockets.delete(oldest); destroySocket(oldest);
+  }
+}
+function destroySocket(socket) {
+  if (socket.readyState === SOCKET_CLOSED) return;
+  // CDP sockets are disposable. A graceful close can wait forever for a stuck
+  // browser's handshake; terminate destroys the transport, including during open.
+  const ignoreError = () => {};
+  const closed = () => {
+    socket.removeEventListener("error", ignoreError);
+    socket.removeEventListener("close", closed);
+  };
+  socket.addEventListener("error", ignoreError);
+  socket.addEventListener("close", closed, { once: true });
+  try { socket.terminate(); }
+  catch { closed(); }
+}
+
+export async function getBrowserContexts() {
+  const socket = await openBrowserSocket();
+  try {
+    return await cdpCall(socket, "Target.getBrowserContexts");
+  } finally {
+    await closeSocket(socket);
+  }
+}
+
+// Sampling must never trigger browser recovery. One shared deadline includes
+// HTTP body consumption, socket setup and the optional browser command.
+export async function getSystemProcessInfo({ signal } = {}) {
+  const controller = new AbortController();
+  const abort = () => controller.abort(signal.reason);
+  if (signal?.aborted) abort();
+  signal?.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(() => controller.abort(new Error('Process info deadline')), 3000);
+  let socket;
+  try {
+    return await inventoryCall.run({ ...inventoryCall.getStore(), signal: controller.signal, noAutoHeal: true }, async () => {
+      const version = await observeHttp(`${DEFAULT_CDP_ENDPOINT}/json/version`, 3000, async () => {
+        const response = await fetch(`${DEFAULT_CDP_ENDPOINT}/json/version`, { signal: controller.signal });
+        if (!response.ok) throw new Error('Process info unavailable');
+        return response.json();
+      }, { signal });
+      throwIfCancelled();
+      socket = await openSocket(version.webSocketDebuggerUrl, 'Dia process info', 3000);
+      return await cdpCall(socket, 'SystemInfo.getProcessInfo', {}, 3000);
+    });
+  } finally {
+    clearTimeout(timer); signal?.removeEventListener('abort', abort);
+    if (socket) await closeSocket(socket);
+  }
+}
+
+// Diagnostic callers get only a browser socket and cannot invoke recovery.
+export async function withBrowserDiagnostics(operation, { signal, step = (_name, run) => run() } = {}) {
+  return inventoryCall.run({ ...inventoryCall.getStore(), signal, noAutoHeal: true }, async () => {
+    const socket = await step('browser.connect', async () => {
+      throwIfCancelled();
+      const deadline = AbortSignal.timeout(2000);
+      const fetchSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+      const version = await observeHttp(`${DEFAULT_CDP_ENDPOINT}/json/version`, 2000, async () => {
+        const response = await fetch(`${DEFAULT_CDP_ENDPOINT}/json/version`, { signal: fetchSignal });
+        if (!response.ok) throw new Error('Browser diagnostics unavailable');
+        return response.json();
+      }, { signal });
+      if (!/\/devtools\/browser\//.test(version.webSocketDebuggerUrl || '')) throw new Error('Browser socket unavailable');
+      return openSocket(version.webSocketDebuggerUrl, 'Dia browser diagnostics', 2000);
+    }, { retry: true });
+    const allowed = new Set(['Target.getTargets', 'SystemInfo.getProcessInfo', 'Browser.getWindowForTarget', 'Tracing.start', 'Tracing.end', 'IO.read', 'IO.close']);
+    try {
+      return await operation({
+        call(method, params = {}) {
+          if (!allowed.has(method)) throw new Error('Non-diagnostic CDP method');
+          return cdpCall(socket, method, params, 2000, { closeOnAbort: false, diagnoseFailure: false });
+        },
+        onMessage(listener) {
+          const receive = event => { try { listener(JSON.parse(event.data)); } catch { /* Ignore unrelated malformed events. */ } };
+          socket.addEventListener('message', receive);
+          return () => socket.removeEventListener('message', receive);
+        },
+        // Keep cancellation cleanup on the same browser connection, with the
+        // caller's remaining finalization budget rather than a fresh deadline.
+        cleanup(method, params = {}, timeoutMs = 500) {
+          if (!['Tracing.end', 'IO.close'].includes(method)) throw new Error('Non-cleanup CDP method');
+          return inventoryCall.run({ ...inventoryCall.getStore(), signal: undefined }, () => cdpCall(socket, method, params, Math.max(1, Math.min(500, timeoutMs)), { diagnoseFailure: false }));
+        }
+      });
+    } finally { closeSocket(socket); }
+  });
+}
+
+export async function getWindowForTarget(targetId) {
+  const socket = await openBrowserSocket();
+  try { return await cdpCall(socket, "Browser.getWindowForTarget", { targetId }); }
+  finally { await closeSocket(socket); }
+}
+
+export async function getBrowserTargets() {
+  const socket = await openBrowserSocket();
+  try {
+    const [result, listedTargets] = await Promise.all([
+      cdpCall(socket, "Target.getTargets"),
+      getTargets()
+    ]);
+    const listedById = new Map(listedTargets.map(target => [target.id, target]));
+    return (result.targetInfos || []).map(target => ({
+      ...listedById.get(target.targetId),
+      ...target,
+      targetId: target.targetId,
+      webSocketDebuggerUrl: listedById.get(target.targetId)?.webSocketDebuggerUrl
+    }));
+  } finally {
+    await closeSocket(socket);
+  }
+}
+
+// Observe short-lived replacement/crashed targets that polling can never see.
+// The browser subscription lives only for this one creation attempt.
+export async function observeWindowTargets({ beforeTargetIds = [] } = {}) {
+  const socket = await openBrowserSocket();
+  const events = [], known = new Map();
+  const before = new Set(beforeTargetIds);
+  const receive = message => {
+    let event;
+    try { event = JSON.parse(message.data); } catch { return; }
+    const kind = { 'Target.targetCreated': 'created', 'Target.targetDestroyed': 'destroyed', 'Target.targetInfoChanged': 'changed', 'Target.targetCrashed': 'crashed' }[event.method];
+    if (!kind) return;
+    const info = event.params?.targetInfo || known.get(event.params?.targetId) || { targetId: event.params?.targetId };
+    const { targetId, url, browserContextId, openerId, type } = info;
+    if (typeof targetId !== 'string') return;
+    known.set(targetId, { targetId, url, browserContextId, openerId, type });
+    if (kind === 'created' && before.has(targetId)) return;
+    if (events.length < 128) events.push({ event: kind, targetId, url, browserContextId, openerId, type });
+  };
+  const stop = () => { socket.removeEventListener('message', receive); closeSocket(socket); };
+  socket.addEventListener('message', receive);
+  try { await cdpCall(socket, 'Target.setDiscoverTargets', { discover: true }, 2000); }
+  catch (error) { stop(); throw error; }
+  return { events, stop };
+}
+
+export function resolveProfileContexts(inventory, targetInfos, bindings = new Map(), memory = {}) {
+  const pages = targetInfos.filter(target => target.type === "page");
+  const rows = inventory.flatMap(window => window.profiles.map(profile => ({ windowId: window.id, ...profile })));
+  const owners = new Map();
+  const groups = new Map();
+  for (const row of rows) {
+    if (!groups.has(row.name)) groups.set(row.name, { urls: new Set(), bound: new Set(), evidence: new Map() });
+    const group = groups.get(row.name);
+    for (const tab of row.tabs) {
+      const binding = bindings.get(tab.id);
+      const target = binding?.profileName === row.name && pages.find(t => t.targetId === binding.targetId && (t.browserContextId || "default") === binding.browserContextId);
+      if (target) group.bound.add(target.browserContextId || "default");
+      // Blank/new tabs, titles and URL prefixes cannot establish profile identity.
+      if (!/^(https?|file):/.test(tab.url || "")) continue;
+      const url = normalizeUrl(tab.url);
+      group.urls.add(url);
+      if (!owners.has(url)) owners.set(url, new Set());
+      owners.get(url).add(row.name);
+    }
+  }
+  const contextUrls = new Map();
+  for (const page of pages) {
+    const url = normalizeUrl(page.url);
+    if (!contextUrls.has(url)) contextUrls.set(url, new Set());
+    contextUrls.get(url).add(page.browserContextId || "default");
+  }
+  for (const group of groups.values()) {
+    for (const url of group.urls) {
+      const contexts = contextUrls.get(url);
+      // A URL must belong to just one native profile AND one live context.
+      if (owners.get(url).size !== 1 || contexts?.size !== 1) continue;
+      const [context] = contexts;
+      group.evidence.set(context, (group.evidence.get(context) || 0) + 1);
+    }
+    const candidates = group.bound.size ? group.bound : new Set(group.evidence.keys());
+    group.context = candidates.size === 1 ? [...candidates][0] : null;
+  }
+  // Do not make independent guesses that assign the same context to two profiles.
+  const claims = new Map();
+  for (const group of groups.values()) {
+    if (!group.context) continue;
+    if (!claims.has(group.context)) claims.set(group.context, []);
+    claims.get(group.context).push(group);
+  }
+  for (const claimants of claims.values()) {
+    if (claimants.length < 2) continue;
+    const bound = claimants.filter(group => group.bound.size === 1);
+    for (const group of claimants) {
+      if (bound.length !== 1 || group !== bound[0]) group.context = null;
+    }
+  }
+  // Memory cannot settle conflicting live evidence, or steal a context from it.
+  const liveContexts = new Set(pages.map(page => page.browserContextId || "default"));
+  const reserved = new Set([...groups.values()].flatMap(group => [...group.bound, ...group.evidence.keys()]));
+  const rememberedClaims = new Map();
+  for (const [name, group] of groups) {
+    if (group.bound.size || group.evidence.size) continue;
+    const context = Object.hasOwn(memory, name) ? memory[name]?.browserContextId : null;
+    if (typeof context !== "string" || !liveContexts.has(context) || reserved.has(context)) continue;
+    if (!rememberedClaims.has(context)) rememberedClaims.set(context, []);
+    rememberedClaims.get(context).push(group);
+  }
+  for (const [context, claimants] of rememberedClaims) {
+    if (claimants.length !== 1) continue;
+    claimants[0].context = context;
+    claimants[0].remembered = true;
+  }
+  return rows.map(row => {
+    const group = groups.get(row.name);
+    return {
+      windowId: row.windowId, profile: row.name, index: row.index, tabCount: row.tabs.length,
+      browserContextId: group.context,
+      mappingStatus: group.context ? "mapped" : "unresolved",
+      mappingSource: group.context ? (group.remembered ? "remembered" : group.bound.size ? "created_tab_binding" : "exclusive_url") : null,
+      evidence: Object.fromEntries(group.evidence),
+      tabs: row.tabs.map(tab => ({ ...tab, targetMatches: pages.filter(target =>
+        group.context && (target.browserContextId || "default") === group.context &&
+        (bindings.get(tab.id)?.targetId === target.targetId || (tab.url && normalizeUrl(target.url) === normalizeUrl(tab.url)))
+      ).map(target => ({ targetId: target.targetId, browserContextId: target.browserContextId || "default", url: target.url, title: target.title })) }))
+    };
+  });
+}
+
+// Native inventory has one row per window, not one row per logical profile.
+// Merge the tabs only after all rows agree on a mapped context. Keeping the full
+// union lets resolveTabTarget detect duplicate URLs across windows as well.
+export function resolvePageProfile(profiles, profileName) {
+  const matches = profiles.filter(profile => profile.profile === profileName);
+  if (!matches.length) throw new Error(`Unknown Dia profile: ${profileName}`);
+  const contexts = new Set(matches.map(profile => profile.browserContextId));
+  if (contexts.size !== 1 || matches.some(profile => profile.mappingStatus !== "mapped" || !profile.browserContextId)) {
+    const detail = matches.map(profile => `window ${profile.windowId} (context ${profile.browserContextId || "unmapped"})`).join(", ");
+    throw new Error(`Dia profile ${profileName} could not be mapped to a unique CDP browser context: ${detail}. Refresh profile inventory and resolve duplicate or missing tabs first; run dia_tab_create for this profile once to bind it.`);
+  }
+  const tabs = new Map();
+  for (const profile of matches) {
+    for (const tab of profile.tabs) {
+      const previous = tabs.get(tab.id);
+      if (previous && previous.url !== tab.url) {
+        throw new Error(`Tab ${tab.id} in Dia profile ${profileName} has conflicting URLs across windows. Refresh profile inventory first.`);
+      }
+      tabs.set(tab.id, tab);
+    }
+  }
+  return { ...matches[0], tabs: [...tabs.values()], tabCount: tabs.size };
+}
+
+export function resolveTabTarget({ profile, targetInfos, tabId, targetId, bindings = new Map(), history }) {
+  const pages = targetInfos.filter(target => target.type === "page" && (target.browserContextId || "default") === profile.browserContextId);
+  const tab = tabId ? profile.tabs.find(candidate => candidate.id === tabId) : null;
+  if (tabId && !tab) throw tabLookupError(`Unknown tab ${tabId} in Dia profile ${profile.profile}`, 'unknown_tab_id');
+  const binding = bindings.get(tabId);
+  const bound = binding?.profileName === profile.profile && pages.find(target => target.targetId === binding.targetId && (target.browserContextId || "default") === binding.browserContextId);
+  if (binding?.profileName === profile.profile && !bound) throw tabLookupError(`Bound CDP target for tab ${tabId} is gone`, 'target_closed');
+  let candidates = [];
+  if (tab) {
+    candidates = bound ? [bound] : pages.filter(target => tab.url && target.url === tab.url);
+    if (!candidates.length) candidates = pages.filter(target => tab.url && normalizeUrl(target.url) === normalizeUrl(tab.url));
+  }
+  if (targetId) {
+    const target = pages.find(candidate => candidate.targetId === targetId);
+    if (!target) throw tabLookupError(`Target ${targetId} is not in Dia profile ${profile.profile}`);
+    if (tab && !candidates.some(candidate => candidate.targetId === targetId)) throw new Error(`Target ${targetId} does not match tab ${tabId}`);
+    return { tab, target };
+  }
+  if (!tabId) throw new Error("Provide tabId or targetId");
+  // One live target can still belong to either of two native tabs if one is
+  // dormant. A unique CDP match alone is not enough to distinguish those tabs.
+  if (!bound && profile.tabs.some(other => other.id !== tabId && other.url && normalizeUrl(other.url) === normalizeUrl(tab.url))) {
+    throw new Error(`Tab ${tabId} in profile ${profile.profile} shares its URL with another native tab; provide targetId to disambiguate`);
+  }
+  if (candidates.length !== 1) {
+    const message = `Tab ${tabId} in profile ${profile.profile} does not resolve to exactly one CDP page target`;
+    if (!candidates.length) throw tabLookupError(message, history?.failureClass(tabId) || 'target_not_found');
+    throw new Error(message);
+  }
+  return { tab, target: candidates[0] };
+}
+
+export function resolveTarget({ targetInfos, browserContextId, targetId }) {
+  const pages = targetInfos.filter(target => target.type === "page");
+  const target = targetId ? pages.find(candidate => candidate.targetId === targetId) : pages.find(candidate => (candidate.browserContextId || "default") === browserContextId);
+  if (!target) {
+    throw tabLookupError(targetId ? `Unknown CDP page target: ${targetId}` : `No page target found for browser context: ${browserContextId}`);
+  }
+  return target;
+}
+
+async function openTargetSocket(target) {
+  if (!target.webSocketDebuggerUrl) throw await diagnoseCdpFailure(new Error(`Target ${target.targetId} has no WebSocket debugger URL`), "ws_open", DEFAULT_CDP_ENDPOINT);
+  setLogTarget(target);
+  const socket = await openSocket(target.webSocketDebuggerUrl, `target ${target.targetId}`);
+  pageSockets.set(socket, target);
+  return socket;
+}
+
+// Fresh transport, no observer setup or wake/heal hooks, and one budget shared
+// by connect and evaluate. An expired original command cannot answer this probe.
+async function probePage(target) {
+  const started = performance.now();
+  let socket, connected = false;
+  try {
+    socket = await openSocket(target.webSocketDebuggerUrl, 'page liveness probe', 2000, { diagnoseFailure: false });
+    connected = true;
+    const remaining = 2000 - (performance.now() - started);
+    if (remaining <= 0) return { ok: false, ms: performance.now() - started, outcome: 'timeout' };
+    const result = await cdpCall(socket, 'Runtime.evaluate', { expression: '1', awaitPromise: false, returnByValue: true }, remaining, { diagnoseFailure: false });
+    return { ok: result.result?.value === 1 && !result.exceptionDetails, ms: performance.now() - started,
+      outcome: result.result?.value === 1 && !result.exceptionDetails ? 'answered' : 'unreachable' };
+  } catch (error) {
+    throwIfCancelled();
+    return { ok: false, ms: performance.now() - started, outcome: connected && /Timed out/.test(error.message) ? 'timeout' : 'unreachable' };
+  } finally { if (socket) closeSocket(socket); }
+}
+
+async function classifyPageTimeout(target, error) {
+  error.targetId = target.targetId;
+  error.lastSuccessAgeMs = lastSuccess.has(target.targetId) ? Date.now() - lastSuccess.get(target.targetId) : null;
+  error.livenessProbe = { ok: false, ms: 0, outcome: 'skipped' };
+  let listed;
+  try {
+    const targets = await fetchJson(`${DEFAULT_CDP_ENDPOINT}/json/list`, {}, 2000);
+    if (!Array.isArray(targets)) throw new Error("Invalid target list");
+    listed = targets.find(page => (page.id || page.targetId) === target.targetId);
+    error.tag = listed ? "renderer_unresponsive" : "tab_not_found";
+  } catch { error.tag = "cdp_unreachable"; }
+  throwIfCancelled();
+  const frozenForMs = inventoryCall.getStore()?.frozenWakeFailures?.get(target.targetId);
+  if (error.tag === 'renderer_unresponsive' && frozenForMs !== undefined) {
+    error.tag = 'frozen_wake_failed';
+    error.frozenForMs = frozenForMs;
+    error.message = frozenWakeError(frozenForMs, error).message;
+  } else {
+    if (error.tag === 'renderer_unresponsive' && error.cdpMethod === 'Runtime.evaluate' && target.type === 'page') {
+      error.livenessProbe = await probePage({ ...target, webSocketDebuggerUrl: listed.webSocketDebuggerUrl || target.webSocketDebuggerUrl });
+      if (error.livenessProbe.outcome === 'answered') error.tag = 'evaluate_pending';
+      else if (error.livenessProbe.outcome === 'unreachable') {
+        try {
+          const targets = await fetchJson(`${DEFAULT_CDP_ENDPOINT}/json/list`, {}, 2000);
+          error.tag = Array.isArray(targets) && !targets.some(page => (page.id || page.targetId) === target.targetId) ? 'tab_not_found' : 'cdp_unreachable';
+        } catch { error.tag = 'cdp_unreachable'; }
+      }
+    }
+    if (error.tag === 'evaluate_pending') error.message += `; evaluate_pending: the page is responsive, but your script${error.awaitPromise ? "'s promise did not settle" : ' did not return'} within ${error.timeoutMs / 1000} s. It keeps running in the page. No restart needed.`;
+    else if (error.tag === 'renderer_unresponsive') error.message += "; renderer_unresponsive: this page is not responding while Dia is fine. No restart is needed. Use dia_tab_recreate in your own agent window and rebind. For a busy script, use dia_page_state with breakHang:true, then dia_tab_close.";
+    else if (error.tag === 'cdp_unreachable') error.message += '; Dia CDP is unreachable';
+  }
+  if (error.scriptDispatched) {
+    error.message += '; The script was already dispatched. Any request it made (fetch/POST) may have reached the server and may still complete; side effects may have happened. Reconcile server state or read the late result before you retry.';
+    const callId = error.evaluateCapture?.callId || logContext.getStore()?.callId;
+    if (callId) {
+      error.message += ` CallId: ${callId}.`;
+      if (error.evaluateCapture?.available) error.message += ` Read late result: globalThis.__diaEval?.[${JSON.stringify(callId)}]`;
+      else error.message += ' Late-result capture unavailable for this script; reconcile server-side.';
+    }
+  }
+  applyCdpDiagnosis(error);
+  emit("cdp", "cdp.command", { ok: false, ids: { targetId: target.targetId }, props: {
+    ...errorProps(error), host: safeHost(target.url), cdpMethod: error.cdpMethod, timeoutMs: error.timeoutMs, lastSuccessAgeMs: error.lastSuccessAgeMs
+  }, error });
+  return error;
+}
+
+export async function breakTargetHang(target, { probe = true } = {}) {
+  // Opt-in only: terminating execution may interrupt a form submit or checkout.
+  // Reuse an already attached session: a new inspector session can itself wait
+  // for the busy renderer before it dispatches terminateExecution.
+  const socket = downloadSubscriptions.get(target.targetId)?.socket;
+  if (socket?.readyState === SOCKET_OPEN) {
+    await cdpCall(socket, "Runtime.terminateExecution", {}, 2000);
+  } else {
+    await callTarget(target, "Runtime.terminateExecution", {}, 2000);
+  }
+  if (!probe) return { terminated: true };
+  const result = await callTarget(target, "Runtime.evaluate", { expression: "1", returnByValue: true }, 2000);
+  if (result.exceptionDetails || result.result?.value !== 1) throw new Error("Page did not answer the recovery probe");
+  emit("cdp", "cdp.command", { kind: "perf", ok: true, ids: { targetId: target.targetId }, props: { host: safeHost(target.url), cdpMethod: "Runtime.terminateExecution", recovered: true } });
+  return { recovered: true };
+}
+
+export async function closeTargetViaBrowser(targetId, { waitForDestroyed = false, authorize } = {}) {
+  // Browser-level command, independent of the page's blocked renderer session.
+  const version = await fetchJson(`${DEFAULT_CDP_ENDPOINT}/json/version`, {}, 2000);
+  const socket = await openSocket(version.webSocketDebuggerUrl, "Dia browser close", 2000);
+  let stopWaiting = () => {};
+  try {
+    let destroyed;
+    if (waitForDestroyed) {
+      // The close acknowledgement precedes target destruction, especially for
+      // busy renderers. Subscribe before sending so a fast close cannot race us.
+      const signal = inventoryCall.getStore()?.signal;
+      destroyed = new Promise((resolve, reject) => {
+        const finish = error => { stopWaiting(); error ? reject(error) : resolve(); };
+        const receive = event => {
+          let message;
+          try { message = JSON.parse(event.data); } catch { return; }
+          if (message.method === 'Target.targetDestroyed' && message.params?.targetId === targetId) finish();
+        };
+        const abort = () => finish(signal.reason);
+        const timer = setTimeout(() => finish(new Error('Old target close acknowledged but destruction was not confirmed')), 5000);
+        stopWaiting = () => { clearTimeout(timer); socket.removeEventListener('message', receive); signal?.removeEventListener('abort', abort); };
+        socket.addEventListener('message', receive);
+        signal?.addEventListener('abort', abort, { once: true });
+        if (signal?.aborted) abort();
+      });
+      destroyed.catch(() => {});
+      await cdpCall(socket, 'Target.setDiscoverTargets', { discover: true }, 2000);
+    }
+    if (authorize) {
+      // Connection/discovery can take seconds. Refresh on this ready socket,
+      // then authorize synchronously with no await before the destructive send.
+      const location = await cdpCall(socket, 'Browser.getWindowForTarget', { targetId }, 2000);
+      const { targetInfos = [] } = await cdpCall(socket, 'Target.getTargets', {}, 2000);
+      const authorized = authorize(targetInfos, location);
+      if (authorized?.then) throw new Error('Browser close authorization must be synchronous');
+    }
+    const result = await cdpCall(socket, "Target.closeTarget", { targetId }, 2000);
+    if (!result.success) throw new Error("Browser refused to close target");
+    if (destroyed) await destroyed;
+    downloadSubscriptions.get(targetId)?.close();
+    lastSuccess.delete(targetId);
+    return { targetId, closed: true };
+  } finally { markInventoryChanged(); stopWaiting(); closeSocket(socket); }
+}
+
+export async function callBrowser(method, params = {}, timeoutMs = 2000) {
+  const socket = await openBrowserSocket();
+  try { return await cdpCall(socket, method, params, timeoutMs); }
+  finally { closeSocket(socket); }
+}
+
+export async function callTarget(target, method, params = {}, timeoutMs = CALL_TIMEOUT_MS, { measurePhases = false, reuseSession = false, evaluateCapture } = {}) {
+  const attached = reuseSession && downloadSubscriptions.get(target.targetId)?.socket;
+  // A wake borrows the observer. Keep it available for terminateExecution when
+  // an expired lifecycle command cannot make a busy renderer answer.
+  if (attached?.readyState === SOCKET_OPEN) return cdpCall(attached, method, params, timeoutMs, { closeOnAbort: false });
+  let download;
+  const call = async () => {
+    // Keep timing on the existing await boundaries: extra Promise wrappers can
+    // defer socket teardown past the tool's hard deadline reply.
+    const endAttach = measurePhases ? startEvaluatePhase('cdpAttach') : () => {};
+    let socket;
+    try { socket = await openTargetSocket(target); }
+    catch (error) { endAttach(); throw error; }
+    const existingObserver = downloadSubscriptions.get(target.targetId);
+    let navigation, navigationObserver, endScript;
+    try {
+      await ensureDownloadSubscription(target);
+      endAttach();
+      if (method === "Page.navigate") {
+        recordNavigationIntent(target.targetId, params.url);
+        navigationObserver = downloadSubscriptions.get(target.targetId);
+        navigation = { downloadStarted: false, owner: currentOwner(), context: logContext.getStore() };
+        if (navigationObserver) navigationObserver.navigation = navigation;
+      }
+      // Timeout classification stays in scriptRun, alongside the expired round trip.
+      endScript = measurePhases ? startEvaluatePhase('scriptRun') : () => {};
+      const result = await cdpCall(socket, method, params, timeoutMs, { evaluateCapture });
+      endScript();
+      if (evaluateCapture?.available) await writeEvaluateResult(socket, evaluateCapture, result);
+      const abortedNavigation = result.errorText?.replace(/^Navigation failed:\s*/, '') === 'net::ERR_ABORTED';
+      if (method === 'Page.navigate' && (result.isDownload === true || navigation.downloadStarted || abortedNavigation)) {
+        // Dia can send ERR_ABORTED just before downloadWillBegin on the observer
+        // session. Wait for that event once, bounded and cancellable, never retry.
+        if (navigationObserver && !navigation.downloadStarted) {
+          let timer;
+          try {
+            await withinCall(new Promise(resolve => {
+              navigation.notify = resolve;
+              timer = setTimeout(resolve, 500);
+            }));
+          } finally { clearTimeout(timer); delete navigation.notify; }
+        }
+        throwIfCancelled();
+        download = { errorClass: 'download_navigation', step: 'navigate', downloadStarted: navigation?.downloadStarted === true,
+          tabClosedAfter: false, fileExtension: navigation?.fileExtension || safeFileExtension(params.url) };
+        if (download.downloadStarted && (!result.errorText || abortedNavigation)) {
+          const { errorText: _, ...success } = result;
+          return { ...success, downloadStarted: true };
+        }
+      }
+      if (method === "Page.navigate" && result.errorText) throw Object.assign(new Error(`Navigation failed: ${result.errorText}`), navigationMetadata(new Error(result.errorText), 'navigate', result));
+      if (download && !download.downloadStarted) throw Object.assign(new Error('Navigation failed: net::ERR_ABORTED'), download);
+      return result;
+    } catch (error) {
+      throwIfCancelled();
+      if (evaluateCapture?.available && error.cdpProtocolError) {
+        endScript?.();
+        await writeEvaluateResult(socket, evaluateCapture, { error: true });
+      }
+      if (!error.errorClass) {
+        const metadata = navigationMetadata(error);
+        if (method === 'Page.navigate') Object.assign(error, metadata);
+        else if (metadata.errorClass === 'target_closed') Object.assign(error, { ...metadata, step: 'tab_lookup' });
+      }
+      throw error;
+    } finally {
+      endAttach(); endScript?.();
+      const observer = downloadSubscriptions.get(target.targetId);
+      if (navigationObserver && navigationObserver.navigation === navigation) delete navigationObserver.navigation;
+      if (inventoryCall.getStore()?.signal?.aborted && observer !== existingObserver) {
+        observer?.owners.delete(downloadOwnerKey(currentOwner()));
+        if (observer && !observer.owners.size) observer.close();
+      }
+      if (!retainedEvaluates.has(socket)) await closeSocket(socket);
+    }
+  };
+  // dia_cdp reaches Page.navigate directly as well as through dia_navigate.
+  if (method !== 'Page.navigate') return call();
+  const started = performance.now();
+  let error;
+  try { return await call(); }
+  catch (failure) { error = failure; throw failure; }
+  finally {
+    const fields = { kind: error ? 'error' : 'perf', ok: !error, durationMs: performance.now() - started,
+      ids: { targetId: target.targetId }, props: { host: safeHost(params.url), ...(error ? errorProps(error) : {}), ...download },
+      ...(error ? { error: { tag: errorTag(error) } } : {}) };
+    if (download) recordDownloadNavigation({ ...fields, props: { ...fields.props, resultToCaller: error ? 'error' : 'ok' } });
+    else emit('tabs', 'tab.navigate', fields);
+  }
+}
+
+export async function evaluateTarget(target, expression, awaitPromise = true, returnByValue = true, { measurePhases = false } = {}) {
+  const callId = logContext.getStore()?.callId || randomUUID();
+  const captured = awaitPromise ? captureEvaluate(expression, callId) : null;
+  const result = await callTarget(target, "Runtime.evaluate", { expression: captured || expression, awaitPromise, returnByValue, userGesture: true }, CALL_TIMEOUT_MS,
+    { measurePhases, evaluateCapture: { callId, available: Boolean(captured) } });
+  if (measurePhases) recordEvaluateResult(result);
+  return result;
+}
+
+export async function attachToTarget(target) {
+  const browserSocket = await openBrowserSocket();
+  try {
+    return await cdpCall(browserSocket, "Target.attachToTarget", { targetId: target.targetId, flatten: true });
+  } finally {
+    await closeSocket(browserSocket);
+  }
+}
+
+export async function createTarget({ browserContextId, url }) {
+  const socket = await openBrowserSocket();
+  try {
+    return await cdpCall(socket, "Target.createTarget", {
+      url,
+      browserContextId: browserContextId === "default" ? undefined : browserContextId,
+      newWindow: false,
+      background: true
+    });
+  } finally {
+    markInventoryChanged();
+    await closeSocket(socket);
+  }
+}
+
+// A new top-level window in Dia's default browser context. Chromium opens it behind the
+// current window and does not activate Dia (verified on Dia 1.50 / Chrome 156).
+export async function createWindowTarget(url) {
+  let socket;
+  try { socket = await openBrowserSocket(); }
+  catch (error) { throw new CdpCommandNotSentError("Target.createTarget", error); }
+  try {
+    return await cdpCall(socket, "Target.createTarget", { url, newWindow: true, background: true });
+  } finally {
+    markInventoryChanged();
+    await closeSocket(socket);
+  }
+}
+
+// Selects the tab inside its own window. In a background agent window this makes the tab
+// the visible one there without activating Dia or raising the window.
+export async function activateTarget(targetId) {
+  return changesInventory(() => fetchWithTimeout(`${DEFAULT_CDP_ENDPOINT}/json/activate/${encodeURIComponent(targetId)}`, {}, HTTP_TIMEOUT_MS, async response => {
+    const text = await response.text();
+    if (!response.ok) throw new Error(`Unable to activate Dia tab: CDP HTTP ${response.status}: ${text.slice(0, 500)}`);
+    return { targetId, result: text };
+  }));
+}
+
+export async function closeTarget(targetId) {
+  return changesInventory(() => fetchWithTimeout(`${DEFAULT_CDP_ENDPOINT}/json/close/${encodeURIComponent(targetId)}`, {}, HTTP_TIMEOUT_MS, async response => {
+    const text = await response.text();
+    if (!response.ok) throw new Error(`Unable to close Dia tab: CDP HTTP ${response.status}: ${text.slice(0, 500)}`);
+    return { targetId, result: text };
+  }));
+}
+
+export async function navigateTarget(target, url) {
+  return callTarget(target, "Page.navigate", { url });
+}
+
+export async function screenshotTarget(target, format = "png", quality) {
+  const params = { format };
+  if (format === "jpeg" && quality !== undefined) params.quality = quality;
+  const result = await callTarget(target, "Page.captureScreenshot", params);
+  return result.data;
+}
+
+export async function uploadFilesTarget(target, selector, paths) {
+  let bytes = 0;
+  const started = performance.now();
+  try {
+  const expression = `(() => {
+  const input = document.querySelector(${JSON.stringify(selector)});
+  if (!input || input.tagName !== "INPUT" || input.type !== "file") {
+    throw new Error("Selector did not resolve to an input[type=file]");
+  }
+  return { found: true, multiple: input.multiple, name: input.name || "" };
+})()`;
+  const check = await evaluateTarget(target, expression, true, true);
+  if (check.exceptionDetails) throw new Error(`File input lookup failed: ${check.exceptionDetails.text || "unknown exception"}`);
+  if (!check.result?.value?.found) throw new Error("File input was not found");
+
+  const socket = await openTargetSocket(target);
+  try {
+    const evaluated = await cdpCall(socket, "Runtime.evaluate", { expression: `document.querySelector(${JSON.stringify(selector)})`, returnByValue: false });
+    const objectId = evaluated.result?.objectId;
+    if (!objectId) throw new Error("Could not obtain file input object");
+    const files = [];
+    for (const path of paths) {
+      if (!isAbsolute(path)) throw new Error(`Upload path must be absolute: ${path}`);
+      const info = await stat(path);
+      if (!info.isFile()) throw new Error(`Upload path is not a regular file: ${path}`);
+      await readFile(path);
+      bytes += info.size;
+      files.push(path);
+    }
+    const result = await cdpCall(socket, "DOM.setFileInputFiles", { objectId, files });
+    emit("transfer", "transfer.upload", { kind: "perf", ok: true, durationMs: performance.now() - started, ids: { targetId: target.targetId }, props: { bytes, host: safeHost(target.url) } });
+    return result;
+  } finally {
+    await closeSocket(socket);
+  }
+  } catch (error) {
+    emit("transfer", "transfer.upload", { ok: false, durationMs: performance.now() - started, ids: { targetId: target.targetId }, props: { bytes, host: safeHost(target.url) }, error });
+    throw error;
+  }
+}

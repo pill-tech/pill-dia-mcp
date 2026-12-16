@@ -1,0 +1,304 @@
+import { observed, emit, logProfileName, recordEvaluateInventoryReuse } from "./toollog.js";
+import { createTabHistory, tabLookupError } from './error-metadata.js';
+import { inventoryCall, inventoryEpoch, isScriptTimeout, logInventory, throwIfCancelled, withinCall } from "./inventory-context.js";
+export { inventoryCall, isScriptTimeout } from "./inventory-context.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { getDiaInventory } from "./dia.js";
+import { getBrowserTargets, resolvePageProfile, resolveProfileContexts, resolveTabTarget } from "./cdp.js";
+import { pruneTabBindings, tabBindings } from "./tabs.js";
+
+import { recordInventoryCounts, inventoryFallbackMetadata } from "./osascript-metadata.js";
+import { inventorySnapshotFile, loadInventorySnapshot, saveInventorySnapshot, inventorySnapshot } from './inventory-snapshot.js';
+
+const isScriptError = error => /osascript|Dia scripting|invalid JSON/.test(error?.message || "");
+
+export const isCachedInventory = state => Boolean(state.inventoryStale || state.inventoryShared || state.inventoryReused);
+
+export function inventoryNote(state) {
+  return state.inventoryStale ? { inventory: `stale (${Math.round(state.inventoryAgeMs / 1000)}s), ${state.inventoryTimeout ? "AppleScript timed out" : "AppleScript failed"}` } : {};
+}
+
+export function createInventoryReader({ read = getDiaInventory, now = Date.now, wait = delay, log = logInventory,
+  staleMs = Number(process.env.DIA_INVENTORY_STALE_MS) || 1_800_000,
+  hotMs = Number(process.env.DIA_INVENTORY_HOT_MS ?? 2000), file = inventorySnapshotFile() } = {}) {
+  const logFailure = (fields, error) => log({ ...fields, step: error?.step || 'read_inventory',
+    errorClass: error?.errorClass || (isScriptTimeout(error) ? 'apple_event_timeout' : 'other'),
+    causeErrorClass: error?.errorClass || (isScriptTimeout(error) ? 'apple_event_timeout' : 'other'),
+    errorName: error?.name ?? null, errorCode: error?.code ?? null });
+  let lastGood;
+  let source = 'memory';
+  let lastFresh, lastFreshEpoch, inFlight, inFlightEpoch;
+  async function readInventory({ allowStale = false, retry = false, tool = inventoryCall.getStore()?.tool || "unknown" } = {}) {
+    const call = inventoryCall.getStore();
+    const guarded = Boolean(call?.trackMutation) || Number.isInteger(call?.mutationGuardFd);
+    const shareable = allowStale && !retry && !guarded;
+    const fresh = async () => {
+      const started = now();
+      const epoch = inventoryEpoch();
+      throwIfCancelled();
+      const result = await withinCall(read());
+      throwIfCancelled();
+      const inventory = Array.isArray(result) ? result : result.inventory;
+      const durationMs = now() - started;
+      const snapshot = inventorySnapshot(inventory, now());
+      const freshResult = { inventory, readAt: snapshot.readAt, ...inventoryFallbackMetadata(result) };
+      lastGood = snapshot;
+      source = 'memory';
+      await saveInventorySnapshot(snapshot, file, now);
+      throwIfCancelled();
+      lastFresh = freshResult;
+      lastFreshEpoch = epoch;
+      recordInventoryCounts(inventory);
+      if (result.bulkFallback) log({ tool, durationMs, event: "bulk_to_walk", recovered: true });
+      if (durationMs > 5000) log({ tool, durationMs, event: "slow_read", recovered: true });
+      return freshResult;
+    };
+    const attempt = async () => {
+      const started = now();
+      const fields = { props: { shared: null, sharedAgeMs: null, postKillMs: null } };
+      try {
+        const result = await observed("inventory", "inventory.read", async () => { try {
+          throwIfCancelled();
+          let result;
+          if (shareable && inFlight && inFlightEpoch === inventoryEpoch()) {
+            fields.props.shared = 'inflight';
+            result = await withinCall(inFlight);
+          } else {
+            const age = lastFresh ? now() - lastFresh.readAt : Infinity;
+            if (shareable && lastFreshEpoch === inventoryEpoch() && age >= 0 && age < hotMs) {
+              fields.props.shared = 'hot';
+              result = lastFresh;
+            } else if (shareable) {
+              // Only read-only work is published. Native work retains its starter's
+              // signal/deadline; joiners race it against their own signal below.
+              inFlightEpoch = inventoryEpoch();
+              const pending = fresh();
+              inFlight = pending;
+              try { result = await pending; }
+              finally { if (inFlight === pending) inFlight = undefined; }
+            } else result = await fresh();
+          }
+          throwIfCancelled();
+          const age = Math.max(0, now() - result.readAt);
+          fields.props.sharedAgeMs = fields.props.shared ? age : null;
+          return { ...result, inventoryStale: false, inventoryAgeMs: age, inventoryShared: Boolean(fields.props.shared) };
+        } catch (error) {
+          // Time from the killed osascript's rejection to this line (#74).
+          if (Number.isFinite(error?.osascriptRejectedAt)) fields.props.postKillMs = Math.max(0, Math.round(now() - error.osascriptRejectedAt));
+          throw error;
+        } }, fields);
+        return result;
+      } catch (error) {
+        throwIfCancelled();
+        if (error.bulkFallback || /bulk_to_walk/.test(error.message)) logFailure({ tool, durationMs: now() - started, event: "bulk_to_walk", recovered: false }, error);
+        return { error, durationMs: now() - started };
+      }
+    };
+    const first = await attempt();
+    if (!first.error) return first;
+    let recovery = { recovery: 'none' };
+    const stale = () => {
+      if (!shareable || !isScriptError(first.error)) return null;
+      const shared = loadInventorySnapshot(file);
+      if (shared && (!lastGood || shared.readAt > lastGood.readAt)) { lastGood = shared; source = 'shared_file'; }
+      const age = lastGood ? now() - lastGood.readAt : Infinity;
+      if (!lastGood) { recovery.reason = 'no_snapshot'; return null; }
+      if (age < 0 || age >= staleMs) { recovery = { ...recovery, reason: 'too_old', ageMs: Math.max(0, age) }; return null; }
+      recovery = { recovery: 'stale', source, ageMs: age };
+      return { inventory: lastGood.inventory, inventoryStale: true, inventoryAgeMs: age, inventoryTimeout: isScriptTimeout(first.error) };
+    };
+    const fallback = stale();
+    if (retry && isScriptTimeout(first.error)) {
+      try { await withinCall(wait(2000)); } catch (error) {
+        logFailure({ tool, durationMs: first.durationMs, event: "timeout", recovered: false, recovery: "cancelled" }, first.error);
+        throw error;
+      }
+      let second;
+      try { second = await attempt(); } catch (error) {
+        logFailure({ tool, durationMs: first.durationMs, event: "timeout", recovered: false, recovery: "cancelled" }, first.error);
+        throw error;
+      }
+      logFailure({ tool, durationMs: first.durationMs, event: "timeout", recovered: !second.error, recovery: "retry" }, first.error);
+      if (!second.error) return second;
+      if (isScriptTimeout(second.error)) logFailure({ tool, durationMs: second.durationMs, event: "timeout", recovered: false }, second.error);
+    } else if (isScriptError(first.error)) {
+      logFailure({ tool, durationMs: first.durationMs, event: isScriptTimeout(first.error) ? "timeout" : "script_error", recovered: Boolean(fallback), ...recovery }, first.error);
+    }
+    if (fallback) {
+      const call = inventoryCall.getStore();
+      if (call) call.stale = fallback;
+      return fallback;
+    }
+    throw first.error;
+  }
+  // Shared-file recovery must never qualify as a native read by this process.
+  readInventory.freshSnapshot = () => lastFresh && ({ inventory: lastFresh.inventory, inventoryAgeMs: now() - lastFresh.readAt });
+  return readInventory;
+}
+
+// Keep a fast in-memory snapshot and share a private last-good file with new bridges.
+export const readInventory = createInventoryReader();
+
+export function createMappedStateReader({ inventory = readInventory, targets = getBrowserTargets, bindings = tabBindings, prune = pruneTabBindings, observe = () => {}, memoryStore, history = createTabHistory(),
+  freshSnapshot = () => inventory.freshSnapshot?.(),
+  reuseMs = Number(process.env.DIA_EVALUATE_INVENTORY_REUSE_MS ?? 20_000) } = {}) {
+  let lastMapped, mappingInFlight;
+  async function readMappedState(options = {}) {
+    const previous = mappingInFlight;
+    const pending = mapState(options, previous);
+    if (!previous) mappingInFlight = pending;
+    try { return await pending; }
+    finally { if (mappingInFlight === pending) mappingInFlight = undefined; }
+  }
+  async function mapState({ mutation = false, reusedInventory, requireMappingProof = true }, previousMapping) {
+    const state = reusedInventory || await inventory({ allowStale: !mutation, retry: mutation });
+    const cached = isCachedInventory(state);
+    // Inventory can finish before its starter proves the native/CDP identity.
+    // Joiners wait for that proof, retaining their own cancellation and result.
+    if (state.inventoryShared && previousMapping) await withinCall(previousMapping.catch(() => {}));
+    for (const tabId of bindings.keys()) history.record(tabId);
+    if (!cached) history.inventory(state.inventory);
+    const targetInfos = await withinCall(targets());
+    if (!cached) { observe(state.inventory); prune(state.inventory, targetInfos, bindings, history); }
+    const mappingStarted = performance.now();
+    let profiles;
+    if (cached) {
+      // A cached URL must never establish profile identity. Keep identities proved
+      // with fresh native data, even if a sibling inventory read replaced the cache.
+      const withoutUrls = state.inventory.map(window => ({ ...window, profiles: window.profiles.map(profile => ({
+        ...profile, tabs: profile.tabs.map(tab => ({ ...tab, url: "" }))
+      })) }));
+      profiles = resolveProfileContexts(withoutUrls, targetInfos, bindings).map(profile => {
+        const previous = lastMapped?.filter(p => p.profile === profile.profile && p.mappingStatus === "mapped") || [];
+        const contexts = new Set(previous.map(p => p.browserContextId));
+        if (profile.browserContextId) contexts.add(profile.browserContextId);
+        const context = contexts.size === 1 ? [...contexts][0] : null;
+        return { ...profile, browserContextId: context, mappingStatus: context ? "mapped" : "unresolved",
+          mappingSource: context ? (profile.mappingSource || previous[0]?.mappingSource) : null,
+          tabs: profile.tabs.map(tab => {
+            const original = state.inventory.flatMap(w => w.profiles).filter(p => p.name === profile.profile).flatMap(p => p.tabs).find(t => t.id === tab.id);
+            const priorTargets = previous.flatMap(p => p.tabs).filter(t => t.id === tab.id).flatMap(t => t.targetMatches);
+            const binding = bindings.get(tab.id);
+            return { ...tab, url: original?.url || "", targetMatches: targetInfos.filter(target =>
+              target.type === "page" && (target.browserContextId || "default") === context &&
+              ((binding?.profileName === profile.profile && binding.targetId === target.targetId && binding.browserContextId === context) ||
+                priorTargets.some(match => match.targetId === target.targetId && match.browserContextId === context))
+            ).map(target => ({ targetId: target.targetId, browserContextId: context, url: target.url, title: target.title })) };
+          }) };
+      });
+      if (requireMappingProof && state.inventoryShared && profiles.some(profile => {
+        const proved = lastMapped?.some(previous => previous.profile === profile.profile && previous.windowId === profile.windowId &&
+          profile.tabs.every(tab => previous.tabs.some(prior => prior.id === tab.id)));
+        return !proved && (profile.mappingStatus !== 'mapped' || profile.tabs.some(tab => !tab.targetMatches.length));
+      })) {
+        // Raw inventory consumers (e.g. dia_windows) may leave no mapping proof.
+        // Obtain fresh native evidence rather than matching cached URLs to CDP.
+        return readMappedState({ mutation: true });
+      }
+    } else {
+      let memory = {};
+      try { memory = memoryStore?.load() || {}; } catch { /* Live mapping does not depend on storage. */ }
+      profiles = resolveProfileContexts(state.inventory, targetInfos, bindings, memory);
+      try { await memoryStore?.remember(profiles); } catch { /* A store failure must not fail the tool. */ }
+      lastMapped = profiles;
+    }
+    let mapped = 0, remembered = 0;
+    const mappedProfiles = new Set(), unmappedProfiles = new Set(), rememberedProfiles = new Set();
+    for (const profile of profiles) {
+      const hit = profile.mappingStatus === "mapped";
+      if (hit) mapped++;
+      if (hit && profile.mappingSource === "remembered") {
+        remembered++;
+        rememberedProfiles.add(logProfileName(profile.profile));
+      }
+      (hit ? mappedProfiles : unmappedProfiles).add(logProfileName(profile.profile));
+    }
+    emit("profiles", "profile.lookup", { kind: "perf", ok: true, durationMs: performance.now() - mappingStarted,
+      props: { entries: profiles.length, mapped, unmapped: profiles.length - mapped, remembered,
+        mappedProfiles: [...mappedProfiles].sort().join(","), unmappedProfiles: [...unmappedProfiles].sort().join(","),
+        rememberedProfiles: [...rememberedProfiles].sort().join(",") } });
+    return { ...state, targetInfos, profiles };
+  }
+  async function tabTarget({ profileName, tabId, targetId }, options) {
+    return observed("profiles", "profile.lookup", async () => {
+      const boundTabId = tabId || [...bindings].find(([, candidate]) => candidate.profileName === profileName && candidate.targetId === targetId)?.[0];
+      let reusedInventory, reusedBinding;
+      if (options?.reuseInventoryForBoundTab && !options.mutation) {
+        const binding = bindings.get(boundTabId);
+        let reason = 'fresh';
+        if (!Number.isFinite(reuseMs) || reuseMs <= 0) reason = 'disabled';
+        else if (!binding) reason = 'no_binding';
+        else if (binding.profileName !== profileName || (targetId && targetId !== binding.targetId)) reason = 'mismatch';
+        else {
+          const snapshot = freshSnapshot();
+          if (snapshot) {
+            if (!Number.isFinite(snapshot.inventoryAgeMs) || snapshot.inventoryAgeMs < 0 || snapshot.inventoryAgeMs > reuseMs) reason = 'too_old';
+            else if (!snapshot.inventory.some(window => window.profiles.some(profile => profile.name === profileName && profile.tabs.some(tab => tab.id === boundTabId)))) reason = 'not_in_snapshot';
+            else {
+              reusedInventory = { ...snapshot, inventoryStale: false, inventoryReused: true };
+              reusedBinding = { ...binding };
+              reason = 'reused';
+            }
+          }
+        }
+        recordEvaluateInventoryReuse(reason, reusedInventory?.inventoryAgeMs);
+      }
+      // A bound page lookup proves its selected target below, without refreshing
+      // unrelated cached rows that might predate this tab's creation.
+      let state = await readMappedState({ ...options, reusedInventory, requireMappingProof: false });
+      const assertOriginalTarget = () => {
+        if (reusedBinding && !state.targetInfos.some(target => target.type === 'page' && target.targetId === reusedBinding.targetId &&
+          (target.browserContextId || 'default') === reusedBinding.browserContextId)) {
+          throw tabLookupError(tabId ? `Bound CDP target for tab ${tabId} is gone` : `Bound CDP target ${targetId} (tab ${boundTabId || "unknown"}) is gone`, 'target_closed');
+        }
+      };
+      assertOriginalTarget();
+      if (reusedInventory && ['profileName', 'targetId', 'browserContextId', 'windowId'].some(key => bindings.get(boundTabId)?.[key] !== reusedBinding[key])) {
+        // Another tool may prune or change ownership while Target.getTargets is
+        // in flight. Re-check with native data rather than resolving by URL.
+        recordEvaluateInventoryReuse('mismatch');
+        state = await readMappedState({ ...options, mutation: true });
+        assertOriginalTarget();
+        // Preserve the target selected before the await, even when pruning
+        // removed its binding and the fresh inventory offers a URL match.
+        targetId ||= reusedBinding.targetId;
+      }
+      if (state.inventoryShared) {
+        const binding = bindings.get(boundTabId);
+        const rows = state.profiles.filter(profile => profile.profile === profileName);
+        const proved = rows.length && rows.every(profile => profile.mappingStatus === 'mapped');
+        const tabProved = !tabId || rows.some(profile => profile.tabs.some(tab => tab.id === tabId && tab.targetMatches.length));
+        // A new binding proves its target even if the cache predates creation.
+        // Unbound tabs need fresh evidence when no earlier mapping proves them.
+        if (binding?.profileName !== profileName && (!proved || !tabProved)) state = await readMappedState({ mutation: true });
+      }
+      const cached = isCachedInventory(state);
+      const profiles = state.profiles;
+      const binding = bindings.get(boundTabId);
+      if (!cached && tabId && profiles.some(profile => profile.profile === profileName) && !profiles.some(profile => profile.profile === profileName && profile.tabs.some(tab => tab.id === tabId))) {
+        throw tabLookupError(`Unknown tab ${tabId} in Dia profile ${profileName}`, 'unknown_tab_id');
+      }
+      if (!tabId && targetId && !state.targetInfos.some(target => target.type === "page" && target.targetId === targetId)) {
+        throw tabLookupError(`Bound CDP target ${targetId} (tab ${boundTabId || "unknown"}) is gone`, boundTabId ? 'target_closed' : 'target_not_found', boundTabId);
+      }
+      if (cached && binding?.profileName === profileName) {
+        const live = state.targetInfos.find(t => t.type === "page" && t.targetId === binding.targetId && (t.browserContextId || "default") === binding.browserContextId);
+        if (!live) throw tabLookupError(tabId ? `Bound CDP target for tab ${tabId} is gone` : `Bound CDP target ${targetId} (tab ${boundTabId || "unknown"}) is gone`, 'target_closed');
+        if (targetId && targetId !== live.targetId) throw new Error(`Target ${targetId} does not match tab ${tabId}`);
+        return { ...state, tab: tabId ? { id: tabId } : null, target: live };
+      }
+      const profile = resolvePageProfile(profiles, profileName);
+      if (cached && tabId) {
+        const tab = profile.tabs.find(t => t.id === tabId);
+        if (!tab) throw tabLookupError(`Unknown tab ${tabId} in Dia profile ${profileName}`, 'unknown_tab_id');
+        const candidates = state.targetInfos.filter(target => target.type === "page" &&
+          (target.browserContextId || "default") === profile.browserContextId &&
+          tab.targetMatches.some(match => match.targetId === target.targetId) && (!targetId || target.targetId === targetId));
+        if (candidates.length !== 1 || (!targetId && profile.tabs.some(other => other.id !== tabId && other.targetMatches.some(match => match.targetId === candidates[0].targetId)))) throw new Error(`Tab ${tabId} in profile ${profileName} does not resolve to exactly one live CDP page target; provide targetId for shared native matches`);
+        return { ...state, profile, tab, target: candidates[0] };
+      }
+      return { ...state, profile, ...resolveTabTarget({ profile, targetInfos: state.targetInfos, tabId, targetId, bindings, history }) };
+    }, { ids: { tabId, targetId }, props: { profile: profileName } });
+  }
+  return { readMappedState, tabTarget };
+}

@@ -1,0 +1,314 @@
+{
+  "source": "Mac #159 browser-only capture, 2026-11-21T00:32:44Z; recorded metadata lacked frame/PID association",
+  "traceEvents": [
+    {
+      "name": "TracingStartedInBrowser",
+      "pid": 90138,
+      "args": {}
+    }
+  ],
+  "before": [
+    {
+      "type": "browser",
+      "id": 90138,
+      "cpuTime": 1327.810487
+    },
+    {
+      "type": "renderer",
+      "id": 24234,
+      "cpuTime": 0.254541
+    },
+    {
+      "type": "renderer",
+      "id": 90756,
+      "cpuTime": 2.200332
+    },
+    {
+      "type": "renderer",
+      "id": 90757,
+      "cpuTime": 2.243362
+    },
+    {
+      "type": "renderer",
+      "id": 90747,
+      "cpuTime": 2.275302
+    },
+    {
+      "type": "renderer",
+      "id": 90748,
+      "cpuTime": 2.280229
+    },
+    {
+      "type": "renderer",
+      "id": 90737,
+      "cpuTime": 2.290968
+    },
+    {
+      "type": "renderer",
+      "id": 90727,
+      "cpuTime": 2.293709
+    },
+    {
+      "type": "renderer",
+      "id": 90711,
+      "cpuTime": 2.30905
+    },
+    {
+      "type": "renderer",
+      "id": 90709,
+      "cpuTime": 2.378695
+    },
+    {
+      "type": "renderer",
+      "id": 90710,
+      "cpuTime": 2.351296
+    },
+    {
+      "type": "renderer",
+      "id": 90692,
+      "cpuTime": 2.360028
+    },
+    {
+      "type": "renderer",
+      "id": 90680,
+      "cpuTime": 3.800833
+    },
+    {
+      "type": "renderer",
+      "id": 90765,
+      "cpuTime": 6.079478
+    },
+    {
+      "type": "renderer",
+      "id": 90707,
+      "cpuTime": 4.200683
+    },
+    {
+      "type": "renderer",
+      "id": 90769,
+      "cpuTime": 3.485209
+    },
+    {
+      "type": "renderer",
+      "id": 90611,
+      "cpuTime": 3.831537
+    },
+    {
+      "type": "renderer",
+      "id": 90204,
+      "cpuTime": 15.631888
+    },
+    {
+      "type": "renderer",
+      "id": 90612,
+      "cpuTime": 3.714751
+    },
+    {
+      "type": "renderer",
+      "id": 90896,
+      "cpuTime": 3.340088
+    },
+    {
+      "type": "renderer",
+      "id": 90760,
+      "cpuTime": 41.457478
+    },
+    {
+      "type": "renderer",
+      "id": 90770,
+      "cpuTime": 2.193239
+    },
+    {
+      "type": "renderer",
+      "id": 90203,
+      "cpuTime": 9.567806
+    },
+    {
+      "type": "GPU",
+      "id": 90166,
+      "cpuTime": 29024.137711
+    },
+    {
+      "type": "network.mojom.NetworkService",
+      "id": 90169,
+      "cpuTime": 386.621362
+    },
+    {
+      "type": "storage.mojom.StorageService",
+      "id": 90172,
+      "cpuTime": 4.665678
+    },
+    {
+      "type": "ai.mojom.AIService",
+      "id": 90899,
+      "cpuTime": 6.845716
+    },
+    {
+      "type": "audio.mojom.AudioService",
+      "id": 90965,
+      "cpuTime": 3.602563
+    },
+    {
+      "type": "video_capture.mojom.VideoCaptureService",
+      "id": 90966,
+      "cpuTime": 4.445536
+    },
+    {
+      "type": "tracing.mojom.TracingService",
+      "id": 5915,
+      "cpuTime": 0.418858
+    }
+  ],
+  "after": [
+    {
+      "type": "browser",
+      "id": 90138,
+      "cpuTime": 1327.889023
+    },
+    {
+      "type": "renderer",
+      "id": 24234,
+      "cpuTime": 0.258941
+    },
+    {
+      "type": "renderer",
+      "id": 90756,
+      "cpuTime": 2.204725
+    },
+    {
+      "type": "renderer",
+      "id": 90757,
+      "cpuTime": 2.247932
+    },
+    {
+      "type": "renderer",
+      "id": 90747,
+      "cpuTime": 2.279534
+    },
+    {
+      "type": "renderer",
+      "id": 90748,
+      "cpuTime": 2.284336
+    },
+    {
+      "type": "renderer",
+      "id": 90737,
+      "cpuTime": 2.295356
+    },
+    {
+      "type": "renderer",
+      "id": 90727,
+      "cpuTime": 2.297685
+    },
+    {
+      "type": "renderer",
+      "id": 90711,
+      "cpuTime": 2.313498
+    },
+    {
+      "type": "renderer",
+      "id": 90709,
+      "cpuTime": 2.383449
+    },
+    {
+      "type": "renderer",
+      "id": 90710,
+      "cpuTime": 2.355376
+    },
+    {
+      "type": "renderer",
+      "id": 90692,
+      "cpuTime": 2.364475
+    },
+    {
+      "type": "renderer",
+      "id": 90680,
+      "cpuTime": 3.805109
+    },
+    {
+      "type": "renderer",
+      "id": 90765,
+      "cpuTime": 6.085114
+    },
+    {
+      "type": "renderer",
+      "id": 90707,
+      "cpuTime": 4.20651
+    },
+    {
+      "type": "renderer",
+      "id": 90769,
+      "cpuTime": 3.490057
+    },
+    {
+      "type": "renderer",
+      "id": 90611,
+      "cpuTime": 3.835957
+    },
+    {
+      "type": "renderer",
+      "id": 90204,
+      "cpuTime": 15.637737
+    },
+    {
+      "type": "renderer",
+      "id": 90612,
+      "cpuTime": 3.718852
+    },
+    {
+      "type": "renderer",
+      "id": 90896,
+      "cpuTime": 3.345147
+    },
+    {
+      "type": "renderer",
+      "id": 90760,
+      "cpuTime": 41.46175
+    },
+    {
+      "type": "renderer",
+      "id": 90770,
+      "cpuTime": 2.197316
+    },
+    {
+      "type": "renderer",
+      "id": 90203,
+      "cpuTime": 9.571777
+    },
+    {
+      "type": "GPU",
+      "id": 90166,
+      "cpuTime": 29024.140993
+    },
+    {
+      "type": "network.mojom.NetworkService",
+      "id": 90169,
+      "cpuTime": 386.628929
+    },
+    {
+      "type": "storage.mojom.StorageService",
+      "id": 90172,
+      "cpuTime": 4.669692
+    },
+    {
+      "type": "ai.mojom.AIService",
+      "id": 90899,
+      "cpuTime": 6.849236
+    },
+    {
+      "type": "audio.mojom.AudioService",
+      "id": 90965,
+      "cpuTime": 3.605566
+    },
+    {
+      "type": "video_capture.mojom.VideoCaptureService",
+      "id": 90966,
+      "cpuTime": 4.448983
+    },
+    {
+      "type": "tracing.mojom.TracingService",
+      "id": 5915,
+      "cpuTime": 0.461573
+    }
+  ]
+}

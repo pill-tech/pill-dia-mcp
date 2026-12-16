@@ -1,0 +1,849 @@
+{
+ "source": "Live auto captures, 22 Nov 2026 (card #76). PIDs, CPU and process identity only; window ids and hosts replaced.",
+ "identity_after_byte_cap": {
+  "file": "2026-11-22T01-55-59.418Z-auto.json",
+  "trigger": {
+   "gpuPcpu": 63.4,
+   "windowServerPcpu": 23.5,
+   "streak": 10
+  },
+  "traceBytes": 20971520,
+  "loggedReason": "renderer_identity_unavailable",
+  "attribution": {
+   "attribution": "unavailable",
+   "attributionReason": "trace_byte_cap",
+   "perRenderer": [
+    {
+     "pid": 28294,
+     "type": "renderer",
+     "cpuSecDelta": null,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 76590,
+     "type": "renderer",
+     "cpuSecDelta": 0.003058000000000005,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 21688,
+     "type": "renderer",
+     "cpuSecDelta": 0.002615000000000034,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 33145,
+     "type": "renderer",
+     "cpuSecDelta": 2.6150019999995493,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 9336,
+     "type": "renderer",
+     "cpuSecDelta": 0.0028609999999993363,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 9337,
+     "type": "renderer",
+     "cpuSecDelta": 0.003492999999998858,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 9334,
+     "type": "renderer",
+     "cpuSecDelta": 0.00293499999999991,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    }
+   ],
+   "perWindow": []
+  },
+  "psBefore": [
+   {
+    "pid": 9334,
+    "startTime": 1795256167000,
+    "cpuTime": 1.88,
+    "type": "renderer"
+   },
+   {
+    "pid": 9336,
+    "startTime": 1795256167000,
+    "cpuTime": 12.55,
+    "type": "renderer"
+   },
+   {
+    "pid": 9337,
+    "startTime": 1795256167000,
+    "cpuTime": 44.33,
+    "type": "renderer"
+   },
+   {
+    "pid": 11423,
+    "startTime": 1795309904000,
+    "cpuTime": 1709.37,
+    "type": "gpu"
+   },
+   {
+    "pid": 21688,
+    "startTime": 1795264528000,
+    "cpuTime": 0.96,
+    "type": "renderer"
+   },
+   {
+    "pid": 33145,
+    "startTime": 1795289062000,
+    "cpuTime": 7481.71,
+    "type": "renderer"
+   },
+   {
+    "pid": 76590,
+    "startTime": 1795303265000,
+    "cpuTime": 0.2,
+    "type": "renderer"
+   }
+  ],
+  "psAfter": [
+   {
+    "pid": 9334,
+    "startTime": 1795256167000,
+    "cpuTime": 1.88,
+    "type": "renderer"
+   },
+   {
+    "pid": 9336,
+    "startTime": 1795256167000,
+    "cpuTime": 12.55,
+    "type": "renderer"
+   },
+   {
+    "pid": 9337,
+    "startTime": 1795256167000,
+    "cpuTime": 44.33,
+    "type": "renderer"
+   },
+   {
+    "pid": 11423,
+    "startTime": 1795309904000,
+    "cpuTime": 1715.81,
+    "type": "gpu"
+   },
+   {
+    "pid": 21688,
+    "startTime": 1795264528000,
+    "cpuTime": 0.96,
+    "type": "renderer"
+   },
+   {
+    "pid": 28294,
+    "startTime": 1795312567000,
+    "cpuTime": 0.14,
+    "type": "renderer"
+   },
+   {
+    "pid": 33145,
+    "startTime": 1795289062000,
+    "cpuTime": 7484.39,
+    "type": "renderer"
+   },
+   {
+    "pid": 76590,
+    "startTime": 1795303265000,
+    "cpuTime": 0.2,
+    "type": "renderer"
+   }
+  ]
+ },
+ "shared_renderer": {
+  "file": "2026-11-22T15-37-41.835Z-auto.json",
+  "trigger": {
+   "gpuPcpu": 18.2,
+   "windowServerPcpu": 48.2,
+   "streak": 5
+  },
+  "traceBytes": 12006970,
+  "loggedReason": null,
+  "attribution": {
+   "attribution": "ok",
+   "perRenderer": [
+    {
+     "pid": 45057,
+     "type": "renderer",
+     "cpuSecDelta": 0.001898999999999998,
+     "windowIds": [],
+     "hosts": [
+      "host-0.test"
+     ],
+     "unmappedFrames": 1
+    },
+    {
+     "pid": 47673,
+     "type": "renderer",
+     "cpuSecDelta": 0.004085000000000005,
+     "windowIds": [],
+     "hosts": [
+      "host-0.test"
+     ],
+     "unmappedFrames": 1
+    },
+    {
+     "pid": 47615,
+     "type": "renderer",
+     "cpuSecDelta": 0.7033020000000079,
+     "windowIds": [
+      "window-1"
+     ],
+     "hosts": [
+      "host-0.test"
+     ],
+     "unmappedFrames": 1
+    },
+    {
+     "pid": 43025,
+     "type": "renderer",
+     "cpuSecDelta": 0.0024460000000001703,
+     "windowIds": [],
+     "hosts": [
+      "host-0.test"
+     ],
+     "unmappedFrames": 1
+    },
+    {
+     "pid": 62708,
+     "type": "renderer",
+     "cpuSecDelta": 0.002615000000005807,
+     "windowIds": [
+      "window-1"
+     ],
+     "hosts": [
+      "host-0.test"
+     ],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 18541,
+     "type": "renderer",
+     "cpuSecDelta": 0.003253999999999979,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 18514,
+     "type": "renderer",
+     "cpuSecDelta": 0.003058000000000005,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 17520,
+     "type": "renderer",
+     "cpuSecDelta": 0.00480800000000059,
+     "windowIds": [
+      "window-1"
+     ],
+     "hosts": [
+      "host-0.test"
+     ],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 5510,
+     "type": "renderer",
+     "cpuSecDelta": 0.0050480000000003855,
+     "windowIds": [],
+     "hosts": [
+      "host-0.test"
+     ],
+     "unmappedFrames": 1
+    },
+    {
+     "pid": 3723,
+     "type": "renderer",
+     "cpuSecDelta": 0.0038040000000001406,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 1866,
+     "type": "renderer",
+     "cpuSecDelta": 0.0034170000000000034,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 99791,
+     "type": "renderer",
+     "cpuSecDelta": 0.003125999999999962,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 5546,
+     "type": "renderer",
+     "cpuSecDelta": 0.003705999999999765,
+     "windowIds": [],
+     "hosts": [
+      "host-0.test"
+     ],
+     "unmappedFrames": 1
+    },
+    {
+     "pid": 13796,
+     "type": "renderer",
+     "cpuSecDelta": 0.0036989999999996748,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 5252,
+     "type": "renderer",
+     "cpuSecDelta": 0.004744999999999777,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 9337,
+     "type": "renderer",
+     "cpuSecDelta": 0.004623999999992634,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 88875,
+     "type": "renderer",
+     "cpuSecDelta": 0.0036530000000001284,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 13295,
+     "type": "renderer",
+     "cpuSecDelta": 0.0034890000000000754,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 87373,
+     "type": "renderer",
+     "cpuSecDelta": 0.003824999999999079,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 71692,
+     "type": "renderer",
+     "cpuSecDelta": 0.0034130000000001104,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 70461,
+     "type": "renderer",
+     "cpuSecDelta": 0.004204999999999792,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 87472,
+     "type": "renderer",
+     "cpuSecDelta": 0.003573999999999966,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 5554,
+     "type": "renderer",
+     "cpuSecDelta": 0.005669000000000146,
+     "windowIds": [],
+     "hosts": [
+      "host-0.test"
+     ],
+     "unmappedFrames": 2
+    },
+    {
+     "pid": 31994,
+     "type": "renderer",
+     "cpuSecDelta": 0.0016760000000000039,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 78635,
+     "type": "renderer",
+     "cpuSecDelta": 0.00542900000000035,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 1
+    },
+    {
+     "pid": 85358,
+     "type": "renderer",
+     "cpuSecDelta": 0.0036829999999996588,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 18558,
+     "type": "renderer",
+     "cpuSecDelta": 0.006481000000007953,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 21688,
+     "type": "renderer",
+     "cpuSecDelta": 0.0037629999999997388,
+     "windowIds": [],
+     "hosts": [
+      "host-0.test"
+     ],
+     "unmappedFrames": 1
+    },
+    {
+     "pid": 9336,
+     "type": "renderer",
+     "cpuSecDelta": 0.0045999999999999375,
+     "windowIds": [],
+     "hosts": [],
+     "unmappedFrames": 0
+    },
+    {
+     "pid": 9334,
+     "type": "renderer",
+     "cpuSecDelta": 0.00572700000000026,
+     "windowIds": [],
+     "hosts": [
+      "host-0.test"
+     ],
+     "unmappedFrames": 1
+    }
+   ],
+   "perWindow": [
+    {
+     "windowId": "window-1",
+     "owner": "user",
+     "keepOpen": false,
+     "profile": null,
+     "hosts": [
+      "host-0.test",
+      "host-1.test",
+      "host-2.test"
+     ],
+     "frozen": null,
+     "rendererPids": [
+      47615,
+      62708,
+      17520
+     ],
+     "cpuSecDelta": null
+    }
+   ]
+  },
+  "psBefore": [
+   {
+    "pid": 1866,
+    "startTime": 1795345784000,
+    "cpuTime": 1.71,
+    "type": "renderer"
+   },
+   {
+    "pid": 3723,
+    "startTime": 1795345792000,
+    "cpuTime": 3.32,
+    "type": "renderer"
+   },
+   {
+    "pid": 5252,
+    "startTime": 1795356807000,
+    "cpuTime": 13.45,
+    "type": "renderer"
+   },
+   {
+    "pid": 5510,
+    "startTime": 1795337761000,
+    "cpuTime": 8.43,
+    "type": "renderer"
+   },
+   {
+    "pid": 5546,
+    "startTime": 1795337762000,
+    "cpuTime": 2.29,
+    "type": "renderer"
+   },
+   {
+    "pid": 5554,
+    "startTime": 1795337762000,
+    "cpuTime": 5.26,
+    "type": "renderer"
+   },
+   {
+    "pid": 9334,
+    "startTime": 1795256167000,
+    "cpuTime": 5.93,
+    "type": "renderer"
+   },
+   {
+    "pid": 9336,
+    "startTime": 1795256167000,
+    "cpuTime": 17.57,
+    "type": "renderer"
+   },
+   {
+    "pid": 9337,
+    "startTime": 1795256167000,
+    "cpuTime": 104.41,
+    "type": "renderer"
+   },
+   {
+    "pid": 11423,
+    "startTime": 1795309904000,
+    "cpuTime": 6933.48,
+    "type": "gpu"
+   },
+   {
+    "pid": 13295,
+    "startTime": 1795345829000,
+    "cpuTime": 1.99,
+    "type": "renderer"
+   },
+   {
+    "pid": 13796,
+    "startTime": 1795345831000,
+    "cpuTime": 2.46,
+    "type": "renderer"
+   },
+   {
+    "pid": 17520,
+    "startTime": 1795345845000,
+    "cpuTime": 11.76,
+    "type": "renderer"
+   },
+   {
+    "pid": 18514,
+    "startTime": 1795345849000,
+    "cpuTime": 0.88,
+    "type": "renderer"
+   },
+   {
+    "pid": 18541,
+    "startTime": 1795345849000,
+    "cpuTime": 0.94,
+    "type": "renderer"
+   },
+   {
+    "pid": 18558,
+    "startTime": 1795345849000,
+    "cpuTime": 243.97,
+    "type": "renderer"
+   },
+   {
+    "pid": 21688,
+    "startTime": 1795264528000,
+    "cpuTime": 3.37,
+    "type": "renderer"
+   },
+   {
+    "pid": 31994,
+    "startTime": 1795361717000,
+    "cpuTime": 0.06,
+    "type": "renderer"
+   },
+   {
+    "pid": 43025,
+    "startTime": 1795361250000,
+    "cpuTime": 1.69,
+    "type": "renderer"
+   },
+   {
+    "pid": 45057,
+    "startTime": 1795361747000,
+    "cpuTime": 0.07,
+    "type": "renderer"
+   },
+   {
+    "pid": 47615,
+    "startTime": 1795361262000,
+    "cpuTime": 75.53999999999999,
+    "type": "renderer"
+   },
+   {
+    "pid": 47673,
+    "startTime": 1795361262000,
+    "cpuTime": 0.71,
+    "type": "renderer"
+   },
+   {
+    "pid": 62708,
+    "startTime": 1795358155000,
+    "cpuTime": 122.1,
+    "type": "renderer"
+   },
+   {
+    "pid": 70461,
+    "startTime": 1795340122000,
+    "cpuTime": 6.05,
+    "type": "renderer"
+   },
+   {
+    "pid": 71692,
+    "startTime": 1795340129000,
+    "cpuTime": 2.89,
+    "type": "renderer"
+   },
+   {
+    "pid": 78635,
+    "startTime": 1795340158000,
+    "cpuTime": 6.21,
+    "type": "renderer"
+   },
+   {
+    "pid": 85358,
+    "startTime": 1795340184000,
+    "cpuTime": 2.62,
+    "type": "renderer"
+   },
+   {
+    "pid": 87373,
+    "startTime": 1795340193000,
+    "cpuTime": 23.83,
+    "type": "renderer"
+   },
+   {
+    "pid": 87472,
+    "startTime": 1795340194000,
+    "cpuTime": 2.78,
+    "type": "renderer"
+   },
+   {
+    "pid": 88875,
+    "startTime": 1795340199000,
+    "cpuTime": 1.12,
+    "type": "renderer"
+   },
+   {
+    "pid": 99791,
+    "startTime": 1795340252000,
+    "cpuTime": 1.14,
+    "type": "renderer"
+   }
+  ],
+  "psAfter": [
+   {
+    "pid": 1866,
+    "startTime": 1795345784000,
+    "cpuTime": 1.71,
+    "type": "renderer"
+   },
+   {
+    "pid": 3723,
+    "startTime": 1795345792000,
+    "cpuTime": 3.32,
+    "type": "renderer"
+   },
+   {
+    "pid": 5252,
+    "startTime": 1795356807000,
+    "cpuTime": 13.46,
+    "type": "renderer"
+   },
+   {
+    "pid": 5510,
+    "startTime": 1795337761000,
+    "cpuTime": 8.44,
+    "type": "renderer"
+   },
+   {
+    "pid": 5546,
+    "startTime": 1795337762000,
+    "cpuTime": 2.29,
+    "type": "renderer"
+   },
+   {
+    "pid": 5554,
+    "startTime": 1795337762000,
+    "cpuTime": 5.26,
+    "type": "renderer"
+   },
+   {
+    "pid": 9334,
+    "startTime": 1795256167000,
+    "cpuTime": 5.94,
+    "type": "renderer"
+   },
+   {
+    "pid": 9336,
+    "startTime": 1795256167000,
+    "cpuTime": 17.57,
+    "type": "renderer"
+   },
+   {
+    "pid": 9337,
+    "startTime": 1795256167000,
+    "cpuTime": 104.41,
+    "type": "renderer"
+   },
+   {
+    "pid": 11423,
+    "startTime": 1795309904000,
+    "cpuTime": 6934.07,
+    "type": "gpu"
+   },
+   {
+    "pid": 13295,
+    "startTime": 1795345829000,
+    "cpuTime": 1.99,
+    "type": "renderer"
+   },
+   {
+    "pid": 13796,
+    "startTime": 1795345831000,
+    "cpuTime": 2.46,
+    "type": "renderer"
+   },
+   {
+    "pid": 17520,
+    "startTime": 1795345845000,
+    "cpuTime": 11.77,
+    "type": "renderer"
+   },
+   {
+    "pid": 18514,
+    "startTime": 1795345849000,
+    "cpuTime": 0.88,
+    "type": "renderer"
+   },
+   {
+    "pid": 18541,
+    "startTime": 1795345849000,
+    "cpuTime": 0.95,
+    "type": "renderer"
+   },
+   {
+    "pid": 18558,
+    "startTime": 1795345849000,
+    "cpuTime": 243.98,
+    "type": "renderer"
+   },
+   {
+    "pid": 21688,
+    "startTime": 1795264528000,
+    "cpuTime": 3.38,
+    "type": "renderer"
+   },
+   {
+    "pid": 31994,
+    "startTime": 1795361717000,
+    "cpuTime": 0.06,
+    "type": "renderer"
+   },
+   {
+    "pid": 43025,
+    "startTime": 1795361250000,
+    "cpuTime": 1.7,
+    "type": "renderer"
+   },
+   {
+    "pid": 45057,
+    "startTime": 1795361747000,
+    "cpuTime": 0.08,
+    "type": "renderer"
+   },
+   {
+    "pid": 47615,
+    "startTime": 1795361262000,
+    "cpuTime": 76.5,
+    "type": "renderer"
+   },
+   {
+    "pid": 47673,
+    "startTime": 1795361262000,
+    "cpuTime": 0.71,
+    "type": "renderer"
+   },
+   {
+    "pid": 62708,
+    "startTime": 1795358155000,
+    "cpuTime": 122.1,
+    "type": "renderer"
+   },
+   {
+    "pid": 70461,
+    "startTime": 1795340122000,
+    "cpuTime": 6.05,
+    "type": "renderer"
+   },
+   {
+    "pid": 71692,
+    "startTime": 1795340129000,
+    "cpuTime": 2.89,
+    "type": "renderer"
+   },
+   {
+    "pid": 78635,
+    "startTime": 1795340158000,
+    "cpuTime": 6.21,
+    "type": "renderer"
+   },
+   {
+    "pid": 85358,
+    "startTime": 1795340184000,
+    "cpuTime": 2.63,
+    "type": "renderer"
+   },
+   {
+    "pid": 87373,
+    "startTime": 1795340193000,
+    "cpuTime": 23.84,
+    "type": "renderer"
+   },
+   {
+    "pid": 87472,
+    "startTime": 1795340194000,
+    "cpuTime": 2.78,
+    "type": "renderer"
+   },
+   {
+    "pid": 88875,
+    "startTime": 1795340199000,
+    "cpuTime": 1.13,
+    "type": "renderer"
+   },
+   {
+    "pid": 99791,
+    "startTime": 1795340252000,
+    "cpuTime": 1.14,
+    "type": "renderer"
+   }
+  ]
+ }
+}

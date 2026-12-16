@@ -1,0 +1,684 @@
+import { emit, errorTag, errorProps, setLogProfile, logContext } from "./toollog.js";
+import { changesInventory, inventoryCall, logInventory, throwIfCancelled } from "./inventory-context.js";
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
+import { StringDecoder } from "node:string_decoder";
+
+import { SCRIPT_STEPS, SCRIPT_STEP_MARKER, SCRIPT_CALLERS, JXA_STEP, scriptFailureMetadata, wrappedScriptMetadata, recordInventoryCounts, inventoryCounts } from "./osascript-metadata.js";
+import { scriptTracker } from './osascript-inflight.js';
+import { BULK_METADATA_MARKER, FALLBACK_REASONS, inventoryFallbackMetadata, automationDeniedMessage, killMetadata } from './osascript-metadata.js';
+import { screenLocked } from './screen-lock.js';
+
+const execFileDefault = promisify(execFile);
+// execFile does not forward extra stdio descriptors. A dispatched mutation must
+// inherit the flock's open file description so SIGKILL of the bridge cannot
+// release leadership while its native child is still running.
+export function execFileAsync(file, args, options = {}) {
+  const guardFd = inventoryCall.getStore()?.mutationGuardFd;
+  if (!Number.isInteger(guardFd)) {
+    const pending = execFileDefault(file, args, options);
+    // execFile hands its AbortSignal to spawn without killSignal, so an abort only
+    // sends SIGTERM (which a wedged or trapping child survives) and cancels
+    // execFile's own timeout kill. Deliver the requested killSignal as well.
+    const { signal, killSignal } = options;
+    if (signal && killSignal && pending.child) {
+      const kill = () => { try { pending.child.kill(killSignal); } catch { /* Already exited. */ } };
+      if (signal.aborted) kill();
+      else {
+        signal.addEventListener('abort', kill, { once: true });
+        pending.child.once('exit', () => signal.removeEventListener('abort', kill));
+      }
+    }
+    return pending;
+  }
+  const child = spawn(file, args, { ...options, stdio: ['pipe', 'pipe', 'pipe', guardFd] });
+  const chunks = { stdout: [], stderr: [] }, sizes = { stdout: 0, stderr: 0 };
+  let failure;
+  const pending = new Promise((resolve, reject) => {
+    const finish = error => {
+      const output = Object.fromEntries(Object.entries(chunks).map(([key, buffers]) => [key, Buffer.concat(buffers).toString('utf8')]));
+      if (error) reject(Object.assign(error, output));
+      else resolve(output);
+    };
+    for (const key of ['stdout', 'stderr']) child[key].on('data', chunk => {
+      const room = Math.max(0, (options.maxBuffer ?? 1024 * 1024) - sizes[key]);
+      if (room) chunks[key].push(chunk.subarray(0, room));
+      sizes[key] += chunk.length;
+      if (chunk.length > room && !failure) {
+        failure = Object.assign(new Error('Native output exceeded maxBuffer'), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', killed: true });
+        child.kill(options.killSignal || 'SIGTERM');
+      }
+    });
+    child.once('error', finish);
+    child.once('close', (code, signal) => finish(failure || (code === 0 ? null :
+      Object.assign(new Error('Native command failed'), { code, signal, killed: child.killed }))));
+  });
+  pending.child = child;
+  return pending;
+}
+const DIA_BUNDLE_ID = "company.thebrowser.dia";
+const BULK_FALLBACK_MARKER = "DIA_INVENTORY_BULK_TO_WALK";
+const PROFILE_MARKER = "DIA_PROFILE_METADATA:";
+function consumeProfileMetadata(stderr) {
+  if (typeof stderr !== 'string') return stderr;
+  return stderr.split('\n').filter(line => {
+    if (!line.startsWith(PROFILE_MARKER)) return true;
+    try { setLogProfile(JSON.parse(line.slice(PROFILE_MARKER.length))); } catch {}
+    return false;
+  }).join('\n');
+}
+const OSASCRIPT_TIMEOUT_MS = Number(process.env.DIA_OSASCRIPT_TIMEOUT_MS) || 15_000;
+export const BULK_RETRY_MAX_FIRST_MS = Number(process.env.DIA_BULK_RETRY_MAX_FIRST_MS) || 5_000;
+
+// execFile's timeout only sends a signal; its promise still waits for the child's stdio
+// to close, which took 1–2.6 s on a loaded Mac (#74). The deadline below rejects at
+// timeoutMs itself and kills the child through the AbortSignal, so execute's own
+// killSignal applies. osascript shares the bridge's process group, so there is no
+// separate group to signal. Leadership tracking still waits for the real exit.
+export async function runOsascript(args, maxBuffer, timeoutMs = OSASCRIPT_TIMEOUT_MS, operation = "osascript", execute = execFileAsync, initialStep = "other", tracker = scriptTracker) {
+  throwIfCancelled();
+  const started = Date.now();
+  const controller = new AbortController();
+  const signal = inventoryCall.getStore()?.signal;
+  let step = SCRIPT_STEPS.has(initialStep) ? initialStep : "other";
+  let bulk = ['bulk_read', 'inventory_walk'].includes(step) ? inventoryFallbackMetadata() : null;
+  // The deadline rejects before stderr is complete, so remember the marker as it streams.
+  let sawBulkFallback = false;
+  const consumeMetadata = stderr => {
+    const detail = consumeProfileMetadata(stderr);
+    if (typeof detail !== 'string') return detail;
+    return detail.split('\n').filter(line => {
+      if (line.includes(BULK_FALLBACK_MARKER)) sawBulkFallback = true;
+      if (line.startsWith(BULK_METADATA_MARKER)) {
+        try {
+          if (line.length <= 256) {
+            const value = JSON.parse(line.slice(BULK_METADATA_MARKER.length));
+            if (bulk && (value?.fallbackReason === null || FALLBACK_REASONS.has(value?.fallbackReason))) bulk = inventoryFallbackMetadata(value);
+          }
+        } catch {}
+        return false;
+      }
+      if (!line.startsWith(SCRIPT_STEP_MARKER)) return true;
+      const next = line.slice(SCRIPT_STEP_MARKER.length);
+      if (SCRIPT_STEPS.has(next)) step = next;
+      return false;
+    }).join('\n');
+  };
+  let timer, warmTimer, dispatch, dispatchedAt, detachMetadata = () => {};
+  let cancel;
+  const cancelled = new Promise((_, reject) => {
+    cancel = () => { controller.abort(signal.reason); reject(signal.reason); };
+    signal?.addEventListener("abort", cancel, { once: true });
+  });
+  let deadlineReject;
+  const deadline = new Promise((_, reject) => { deadlineReject = reject; });
+  try {
+    dispatch = tracker.start();
+    const caller = inventoryCall.getStore()?.caller || (logContext.getStore()?.tool ? 'tool' : 'other');
+    dispatch.props.caller = SCRIPT_CALLERS.has(caller) ? caller : 'other';
+    dispatchedAt = Date.now();
+    timer = setTimeout(() => {
+      // Reject first: nothing after this line can delay the caller.
+      deadlineReject(Object.assign(new Error(`osascript timed out after ${timeoutMs}ms (Dia may be unresponsive or showing a modal dialog)`), { deadline: true }));
+      controller.abort();
+    }, timeoutMs);
+    // A slow call refreshes the lock reading in the background, so its timeout
+    // line carries a current value without probing on the failure path.
+    if (timeoutMs >= 1000) {
+      warmTimer = setTimeout(() => { try { screenLocked.warm?.(); } catch {} }, Math.floor(timeoutMs / 2));
+      warmTimer.unref?.();
+    }
+    const running = execute("osascript", args, { timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer, signal: controller.signal });
+    // A sweep must retain leadership until the native child exits, even when
+    // this wrapper returns its outer deadline before execFile settles.
+    const trackMutation = inventoryCall.getStore()?.trackMutation;
+    trackMutation?.(running);
+    if (trackMutation && running.child?.once) {
+      trackMutation(new Promise(resolve => running.child.once('close', resolve)));
+    }
+    // JXA emits only the resolved profile before execution. Consume it immediately
+    // so a hung execute still has identity when the outer deadline returns.
+    const context = logContext.getStore(), decoder = new StringDecoder('utf8');
+    let pending = '';
+    const metadata = chunk => {
+      try {
+        pending += typeof chunk === 'string' ? chunk : decoder.write(chunk);
+        const lines = pending.split('\n'); pending = lines.pop().slice(-4096);
+        logContext.run(context, () => { for (const line of lines) consumeMetadata(line); });
+      } catch {}
+    };
+    try { running.child?.stderr?.on('data', metadata); } catch {}
+    detachMetadata = () => { try { running.child?.stderr?.removeListener('data', metadata); } catch {} };
+    const result = await Promise.race([running, deadline, cancelled]);
+    const stderr = consumeMetadata(result.stderr);
+    emit("osascript", "osascript.call", { kind: "perf", ok: true, durationMs: Date.now() - started, props: { ...dispatch.props, ...bulk, exitCode: 0, step, ...killMetadata() } });
+    return { ...result, ...bulk, stderr };
+  } catch (error) {
+    const rejectedAt = Date.now();
+    consumeMetadata(error?.stderr);
+    // A maxBuffer kill also sets killed; it is an output failure, not a timeout.
+    const timedOut = !signal?.aborted && error?.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' && (error?.deadline === true || error?.killed || error?.signal === "SIGKILL" || error?.name === "AbortError" || /osascript timed out/.test(error?.message || ""));
+    const killPath = signal?.aborted ? 'abort' : timedOut ? 'exec_timeout' : null;
+    const kill = killMetadata({ killPath, killLagMs: timedOut && dispatchedAt !== undefined ? rejectedAt - (dispatchedAt + timeoutMs) : null });
+    const metadata = { ...scriptFailureMetadata(error, step, timedOut), ...bulk, ...(timedOut || signal?.aborted ? inventoryCounts() : {}), ...kill };
+    // Our deadline does not wait for the killed child, so the signal is the one it was sent.
+    if (error?.deadline === true) metadata.signal = 'SIGKILL';
+    if (bulk?.nativeCode === -1743) Object.assign(metadata, { ppid: process.ppid, execPath: process.execPath });
+    const failure = signal?.aborted ? signal.reason : timedOut
+      ? Object.assign(new Error(`osascript timed out after ${timeoutMs}ms (Dia may be unresponsive or showing a modal dialog)`), { bulkFallback: sawBulkFallback || Boolean(error?.stderr?.includes(BULK_FALLBACK_MARKER)) })
+      : error;
+    // Lets inventory.read measure the time from this rejection to its own result.
+    if (kill.killPath === 'exec_timeout' && failure && typeof failure === 'object') failure.osascriptRejectedAt = rejectedAt;
+    Object.assign(failure, metadata);
+    // execFile's message echoes the entire JXA source, including lookup errors
+    // that did not occur. Only stderr describes the native failure.
+    const diagnostic = Object.assign(new Error(typeof error?.stderr === 'string' ? error.stderr : failure.message), metadata);
+    Object.assign(metadata, errorProps(diagnostic));
+    if (metadata.errorClass === 'other') Object.assign(metadata, { errorName: error?.name ?? null, errorCode: error?.code ?? null });
+    Object.assign(failure, metadata);
+    Object.assign(diagnostic, metadata);
+    emit("osascript", "osascript.call", { ok: false, durationMs: Date.now() - started, error: { tag: errorTag(diagnostic) }, props: { ...dispatch?.props, ...metadata } });
+    if (timedOut && operation !== "read profile inventory") logInventory({ durationMs: Date.now() - started, event: "timeout", recovered: false, ...metadata, causeErrorClass: metadata.errorClass });
+    throw failure;
+  } finally {
+    clearTimeout(timer);
+    clearTimeout(warmTimer);
+    signal?.removeEventListener("abort", cancel);
+    detachMetadata();
+    dispatch?.finish();
+  }
+}
+
+// The same pure zipper runs inside JXA and in Node tests. Validate dimensions so a
+// window closing between bulk reads cannot silently attach tabs to the wrong row.
+export function zipInventory(raw) {
+  const array = (value, length) => {
+    if (!Array.isArray(value) || value.length !== length) throw Object.assign(new Error("Inconsistent Dia bulk inventory shape"), { bulkFailure: 'identity_changed' });
+    return value;
+  };
+  const ids = raw.ids;
+  array(ids, ids.length);
+  for (const key of ["names", "profileNames", "profileIndexes", "tabIds", "titles", "urls", "loading", "activeProfiles", "activeTabs"]) array(raw[key], ids.length);
+  return ids.map((id, w) => {
+    const names = raw.profileNames[w];
+    array(names, names.length);
+    for (const key of ["profileIndexes", "tabIds", "titles", "urls", "loading"]) array(raw[key][w], names.length);
+    const profiles = names.map((name, p) => {
+      const tabs = raw.tabIds[w][p];
+      array(tabs, tabs.length);
+      for (const key of ["titles", "urls", "loading"]) array(raw[key][w][p], tabs.length);
+      return { name: String(name), index: Number(raw.profileIndexes[w][p]), tabs: tabs.map((tabId, t) => {
+        const url = raw.urls[w][p][t];
+        return { id: String(tabId), title: String(raw.titles[w][p][t]),
+          url: url === null || url === undefined || String(url) === "null" ? "" : String(url),
+          loading: Boolean(raw.loading[w][p][t]) };
+      }) };
+    });
+    return { id: String(id), name: String(raw.names[w]), activeProfile: String(raw.activeProfiles[w]), activeTabId: String(raw.activeTabs[w]), profiles,
+      ...(raw.windowIndexes ? { frontmost: raw.appFrontmost === true && Number(raw.windowIndexes[w]) === 1 } : {}) };
+  });
+}
+
+export const JXA_INVENTORY_WALK = String.raw`
+${JXA_STEP}
+scriptStep("inventory_walk");
+const Dia = Application("${DIA_BUNDLE_ID}");
+const appFrontmost = (() => { try { ObjC.import('AppKit'); return ObjC.unwrap($.NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier) === "${DIA_BUNDLE_ID}"; } catch { return false; } })();
+const out = [];
+for (const w of Dia.windows()) {
+  const profiles = [];
+  for (const p of w.profiles()) {
+    const tabs = [];
+    for (const t of p.tabs()) {
+      let url = "";
+      try {
+        const rawUrl = t.url();
+        if (rawUrl !== null && rawUrl !== undefined && String(rawUrl) !== "null") url = String(rawUrl);
+      } catch (_) {}
+      tabs.push({
+        id: String(t.id()),
+        title: String(t.title()),
+        url,
+        loading: Boolean(t.loading())
+      });
+    }
+    profiles.push({ name: String(p.name()), index: Number(p.index()), tabs });
+  }
+  let activeProfile = "";
+  let activeTabId = "";
+  try { activeProfile = String(w.activeProfile().name()); } catch (_) {}
+  try { activeTabId = String(w.activeTab().id()); } catch (_) {}
+  let windowIndex;
+  try { windowIndex = Number(w.index()); } catch {}
+  out.push({
+    id: String(w.id()),
+    name: String(w.name()),
+    ...(Number.isInteger(windowIndex) ? { frontmost: appFrontmost && windowIndex === 1 } : {}),
+    activeProfile,
+    activeTabId,
+    profiles
+  });
+}
+JSON.stringify(out);
+`;
+
+export const JXA_INVENTORY = String.raw`
+const startedAt = Date.now();
+${JXA_STEP}
+scriptStep("bulk_read");
+const Dia = Application("${DIA_BUNDLE_ID}");
+const zipInventory = ${zipInventory.toString()};
+let bulkMetadata = { fallbackReason: null, bulkRetried: false, nativeCode: null, bulkFirstMs: null, bulkRetrySkipped: false };
+function recordBulkMetadata() {
+  console.log(${JSON.stringify(BULK_METADATA_MARKER)} + JSON.stringify(bulkMetadata));
+}
+function classifyBulkFailure(error) {
+  const code = error && error.errorNumber;
+  if (code === -1743) return 'automation_denied';
+  if ([-1712, -600, -609].indexOf(code) !== -1) return 'native_timeout';
+  if (error && error.bulkFailure === 'identity_changed') return 'identity_changed';
+  if ([-1700, -1708].indexOf(code) !== -1 || error instanceof TypeError) return 'unsupported_shape';
+  return 'native_error';
+}
+function recordBulkFailure(error, reason, retried) {
+  const code = error && error.errorNumber;
+  bulkMetadata = { ...bulkMetadata, fallbackReason: reason, bulkRetried: retried,
+    nativeCode: Number.isInteger(code) && code >= -2147483648 && code <= 2147483647 ? code : null };
+  recordBulkMetadata();
+}
+function activeValues(W, key, property, count) {
+  try {
+    const values = W[key][property]();
+    if (Array.isArray(values) && values.length === count && values.every(v => v !== null && v !== undefined && !Array.isArray(v))) return values;
+  } catch (error) { if (classifyBulkFailure(error) !== 'unsupported_shape') throw error; }
+  return W().map(w => {
+    try { return String(w[key]()[property]()); }
+    catch (error) {
+      if ([-1728, -1719].indexOf(error.errorNumber) === -1 && classifyBulkFailure(error) !== 'unsupported_shape') throw error;
+      return "";
+    }
+  });
+}
+function identity(W) {
+  return { ids: W.id(), profileNames: W.profiles.name(), profileIndexes: W.profiles.index(), tabIds: W.profiles.tabs.id() };
+}
+function readBulk() {
+  const W = Dia.windows;
+  const before = identity(W);
+  const raw = { ...before, names: W.name(), titles: W.profiles.tabs.title(),
+    urls: W.profiles.tabs.url(), loading: W.profiles.tabs.loading(),
+    activeProfiles: activeValues(W, "activeProfile", "name", before.ids.length),
+    activeTabs: activeValues(W, "activeTab", "id", before.ids.length),
+    windowIndexes: typeof W.index === 'function' ? W.index() : undefined,
+    appFrontmost: (() => { try { ObjC.import('AppKit'); return ObjC.unwrap($.NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier) === "${DIA_BUNDLE_ID}"; } catch { return false; } })()
+  };
+  // Counts alone miss same-size reordering. Discard the bulk snapshot when any
+  // window/profile/tab identity moved while its properties were being collected.
+  if (JSON.stringify(before) !== JSON.stringify(identity(W))) throw Object.assign(new Error("Dia collections changed during bulk inventory"), { bulkFailure: 'identity_changed' });
+  return { inventory: zipInventory(raw), bulkFallback: false };
+}
+let result;
+for (let attempt = 0; attempt < 2; attempt++) {
+  try {
+    result = readBulk();
+    if (attempt === 0) { bulkMetadata.bulkFirstMs = Date.now() - startedAt; recordBulkMetadata(); }
+    break;
+  }
+  catch (error) {
+    if (attempt === 0) bulkMetadata.bulkFirstMs = Date.now() - startedAt;
+    const reason = classifyBulkFailure(error);
+    bulkMetadata.bulkRetrySkipped = reason === 'identity_changed' && attempt === 0 && bulkMetadata.bulkFirstMs > ${BULK_RETRY_MAX_FIRST_MS};
+    const retry = reason === 'identity_changed' && attempt === 0 && !bulkMetadata.bulkRetrySkipped;
+    recordBulkFailure(error, reason, retry || attempt > 0);
+    if (retry) { delay(0.1); continue; }
+    if (reason !== 'unsupported_shape') throw new Error('bulk_failed:' + reason);
+    console.log("${BULK_FALLBACK_MARKER}");
+    try { result = { inventory: (function () { ${JXA_INVENTORY_WALK.replace('const Dia = Application("' + DIA_BUNDLE_ID + '");', '').replace('JSON.stringify(out);', 'return out;')} })(), bulkFallback: true }; } catch (error) { throw new Error("bulk_to_walk: " + error.message); }
+    break;
+  }
+}
+JSON.stringify({ ...result, ...bulkMetadata });
+`;
+
+// Dia orders windows newest-first, not front-to-back, so callers pass the exact window
+// (normally the user's main window) instead of assuming windows()[0].
+function jxaActiveProfile(windowId) {
+  return String.raw`
+const Dia = Application("${DIA_BUNDLE_ID}");
+const wanted = ${JSON.stringify(windowId || "")};
+const w = wanted ? Dia.windows().find(x => String(x.id()) === wanted) : Dia.windows()[0];
+if (!w) throw new Error("Unknown Dia window: " + wanted);
+const p = (() => { try { return w.activeProfile(); } catch (_) { return null; } })();
+const t = (() => { try { return w.activeTab(); } catch (_) { return null; } })();
+JSON.stringify({
+  windowId: String(w.id()),
+  profile: p ? String(p.name()) : null,
+  tabId: t ? String(t.id()) : null
+});
+`;
+}
+
+function parseJxaJson(stdout, operation) {
+  const text = stdout.trim();
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    throw new Error(`Dia ${operation} returned invalid JSON: ${error.message}`);
+  }
+}
+
+async function runJxa(source, operation, step = "other") {
+  try {
+    const { stdout, stderr, ...metadata } = await runOsascript(["-l", "JavaScript", "-e", source], 8 * 1024 * 1024, OSASCRIPT_TIMEOUT_MS, operation, execFileAsync, step);
+    const detail = consumeProfileMetadata(stderr).replaceAll(BULK_FALLBACK_MARKER, "").trim();
+    if (detail) throw Object.assign(new Error(detail), { bulkFallback: stderr.includes(BULK_FALLBACK_MARKER) });
+    const parsed = parseJxaJson(stdout, operation);
+    return step === 'bulk_read' ? Object.assign(parsed, inventoryFallbackMetadata(metadata)) : parsed;
+  } catch (error) {
+    const detail = consumeProfileMetadata(error?.stderr)?.replaceAll(BULK_FALLBACK_MARKER, "").trim() || error?.message || String(error);
+    const message = error.nativeCode === -1743 || error.errorNumber === -1743 ? automationDeniedMessage(operation) : `Unable to ${operation} through Dia scripting: ${detail}`;
+    throw Object.assign(new Error(message), { ...wrappedScriptMetadata(error, step), bulkFallback: Boolean(error.bulkFallback || error?.stderr?.includes(BULK_FALLBACK_MARKER)) });
+  }
+}
+
+async function runAppleScript(source, operation, step = "other") {
+  try {
+    const { stdout, stderr } = await runOsascript(["-e", source], 2 * 1024 * 1024, OSASCRIPT_TIMEOUT_MS, operation, execFileAsync, step);
+    if (stderr.trim()) throw new Error(stderr.trim());
+    return stdout.trim();
+  } catch (error) {
+    const detail = error?.stderr?.trim() || error?.message || String(error);
+    throw Object.assign(new Error(error.errorNumber === -1743 ? automationDeniedMessage(operation) : `Unable to ${operation} through Dia scripting: ${detail}`), { ...wrappedScriptMetadata(error, step) });
+  }
+}
+
+export async function getDiaInventory() {
+  const { inventory, bulkFallback, ...metadata } = await runJxa(JXA_INVENTORY, "read profile inventory", "bulk_read");
+  recordInventoryCounts(inventory);
+  Object.defineProperty(inventory, "bulkFallback", { value: bulkFallback });
+  for (const [key, value] of Object.entries(inventoryFallbackMetadata(metadata))) Object.defineProperty(inventory, key, { value });
+  return inventory;
+}
+
+// The inventory has one profile row per window. A profile open in several windows
+// shares native tab IDs, so rows with the same name and an overlapping tab ID are
+// one profile. Same-name rows with disjoint tabs stay separate and are reported.
+export function findDiaProfiles(inventory, profileName) {
+  const rows = inventory.flatMap(window => window.profiles.map(profile => ({ window, profile }))).filter(row => row.profile.name === profileName);
+  const clusters = [];
+  for (const row of rows) {
+    const tabIds = row.profile.tabs.map(tab => tab.id);
+    const cluster = clusters.find(candidate => candidate.tabIds.some(id => tabIds.includes(id)));
+    if (!cluster) {
+      clusters.push({ rows: [row], tabIds: [...tabIds], tabs: [...row.profile.tabs] });
+      continue;
+    }
+    cluster.rows.push(row);
+    for (const tab of row.profile.tabs) {
+      if (!cluster.tabIds.includes(tab.id)) {
+        cluster.tabIds.push(tab.id);
+        cluster.tabs.push(tab);
+      }
+    }
+  }
+  return clusters.map(cluster => {
+    const [first] = cluster.rows;
+    return {
+      ...first.profile,
+      tabs: cluster.tabs,
+      windowId: first.window.id,
+      windowIds: cluster.rows.map(row => row.window.id)
+    };
+  });
+}
+
+export function describeDiaProfiles(profiles) {
+  return profiles.map(profile => `index ${profile.index} in window ${profile.windowId} (${profile.tabs.length} tabs)`).join("; ");
+}
+
+export function findDiaProfileForTab(inventory, profileName, tabId) {
+  const profiles = findDiaProfiles(inventory, profileName);
+  if (!profiles.length) throw new Error(`Unknown Dia profile: ${profileName}`);
+  const matches = profiles.filter(profile => profile.tabs.some(tab => tab.id === tabId));
+  if (!matches.length) throw new Error(`Unknown tab ${tabId} in Dia profile ${profileName}`);
+  if (matches.length !== 1) throw new Error(`Expected exactly one Dia profile named ${profileName}, found ${matches.length}: ${describeDiaProfiles(matches)}`);
+  return matches[0];
+}
+
+export async function getDiaActiveProfile(windowId, run = runJxa) {
+  return run(jxaActiveProfile(windowId), "read active profile", "read_active_profile");
+}
+
+// The window-create seed lookup reads only what seed matching uses: window IDs,
+// profile names, tab IDs and URLs (no titles, loading or active state). Like the
+// bulk inventory, it pairs collections by index, so it reports unstable when the
+// window or tab identities moved while it read.
+export function jxaSeedLookup() {
+  return String.raw`
+${JXA_STEP}
+scriptStep("poll_window_list");
+const Dia = Application("${DIA_BUNDLE_ID}");
+const W = Dia.windows;
+const text = value => value === null || value === undefined || String(value) === "null" ? "" : String(value);
+const ids = W.id().map(String);
+const names = W.profiles.name();
+const tabIds = W.profiles.tabs.id();
+const urls = W.profiles.tabs.url();
+const stable = JSON.stringify(ids) === JSON.stringify(W.id().map(String)) && JSON.stringify(tabIds) === JSON.stringify(W.profiles.tabs.id())
+  && [names, tabIds, urls].every(list => Array.isArray(list) && list.length === ids.length);
+JSON.stringify({ stable, windows: stable ? ids.map((id, w) => ({ id, profiles: (names[w] || []).map((name, p) => ({ name: String(name),
+  tabs: ((tabIds[w] || [])[p] || []).map((tabId, t) => ({ id: String(tabId), url: text(((urls[w] || [])[p] || [])[t]) })) })) })) : [] });
+`;
+}
+
+export async function findDiaSeedWindows(run = runJxa) {
+  return run(jxaSeedLookup(), "find agent seed window", "poll_window_list");
+}
+
+function quoteAppleScript(value) {
+  return `"${String(value).replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("\n", "\\n").replaceAll("\r", "\\r")}"`;
+}
+
+export async function createDiaTab(profileName, url, windowId) {
+  const source = `
+tell application id "${DIA_BUNDLE_ID}"
+  tell ${windowId ? `window id ${quoteAppleScript(windowId)}` : "first window"}
+    set p to profile ${quoteAppleScript(profileName)}
+    set t to make new tab at end of tabs of p with properties {URL:${quoteAppleScript(url)}}
+    return (id of t as text) & (ASCII character 31) & (title of t as text) & (ASCII character 31) & (URL of t as text)
+  end tell
+end tell
+`;
+  const [tabId, title, tabUrl] = (await changesInventory(() => runAppleScript(source, `create tab in profile ${profileName}`, "create_seed"))).split("\x1f");
+  return { tabId, title, url: tabUrl, profileName, route: "native_profile_seed", mayChangeActiveProfile: true };
+}
+
+function quoteAppleScriptString(value) {
+  return JSON.stringify(value);
+}
+
+export async function focusDiaProfile(profileName, windowId) {
+  const source = `
+const Dia = Application(${quoteAppleScriptString(DIA_BUNDLE_ID)});
+${JXA_STEP}
+scriptStep("find_window");
+const wantedWindow = ${quoteAppleScriptString(windowId || "")};
+const w = wantedWindow ? Dia.windows().find(x => String(x.id()) === wantedWindow) : Dia.windows()[0];
+if (!w) throw new Error("Unknown Dia window: " + wantedWindow);
+const wanted = ${quoteAppleScriptString(profileName)};
+scriptStep("find_profile");
+const profile = w.profiles().find(p => String(p.name()) === wanted);
+if (!profile) throw new Error("Unknown Dia profile: " + wanted);
+scriptStep("activate");
+profile.focus();
+JSON.stringify({ profile: String(profile.name()), focused: true });
+`;
+  return changesInventory(() => runJxa(source, `focus profile ${profileName}`, "find_window"));
+}
+
+function diaTabLookupJxa(wantedExpr) {
+  return `
+${JXA_STEP}
+scriptStep("find_tab");
+const wanted = ${wantedExpr};
+let found = null;
+let position = null;
+let bulkRead = false;
+try {
+  scriptStep("bulk_read");
+  const ids = Dia.windows.profiles.tabs.id();
+  // Dia returns [window][profile][tab], including empty collections. Other shapes
+  // cannot safely identify collection offsets; use the dictionary walk below.
+  if (!Array.isArray(ids) || !ids.every(w => Array.isArray(w) && w.every(p => Array.isArray(p) && p.every(id => !Array.isArray(id))))) throw new Error("Unexpected Dia bulk tab id shape");
+  bulkRead = true;
+  lookup: for (let wi = 0; wi < ids.length; wi++) {
+    for (let pi = 0; pi < ids[wi].length; pi++) {
+      for (let ti = 0; ti < ids[wi][pi].length; ti++) {
+        if (String(ids[wi][pi][ti]) === wanted) {
+          position = [wi, pi, ti];
+          break lookup;
+        }
+      }
+    }
+  }
+} catch (_) {}
+scriptStep("find_tab");
+if (bulkRead && !position) throw new Error("Unknown Dia tab: " + wanted);
+if (position) {
+  try {
+    const [wi, pi, ti] = position;
+    const w = Dia.windows[wi], p = w.profiles[pi], t = p.tabs[ti];
+    // A tab or window may move between the bulk read and resolving its offsets.
+    if (String(t.id()) === wanted) found = { window: w, profile: p, tab: t };
+  } catch (_) {}
+}
+if (!found) {
+  walk: for (const w of Dia.windows()) {
+    for (const p of w.profiles()) {
+      for (const t of p.tabs()) {
+        if (String(t.id()) === wanted) {
+          found = { window: w, profile: p, tab: t };
+          break walk;
+        }
+      }
+    }
+  }
+}
+if (!found) throw new Error("Unknown Dia tab: " + wanted);
+`;
+}
+
+export async function focusDiaTab(tabId, { run = runJxa } = {}) {
+  const source = `
+const Dia = Application(${quoteAppleScriptString(DIA_BUNDLE_ID)});
+${diaTabLookupJxa(quoteAppleScriptString(tabId))}
+scriptStep("activate");
+found.tab.focus();
+JSON.stringify({ tabId: wanted, profile: String(found.profile.name()), focused: true });
+`;
+  return changesInventory(() => run(source, `focus tab ${tabId}`, "find_tab"));
+}
+
+export async function closeDiaTab(tabId, { run = runJxa } = {}) {
+  const source = `
+const Dia = Application(${quoteAppleScriptString(DIA_BUNDLE_ID)});
+${diaTabLookupJxa(quoteAppleScriptString(tabId))}
+const profileName = String(found.profile.name());
+const title = String(found.tab.title());
+let url = "";
+try { url = String(found.tab.url()); } catch (_) {}
+scriptStep("close");
+found.tab.close();
+JSON.stringify({ tabId: wanted, profileName, title, url, closed: true, route: "native_tab_close" });
+`;
+  return changesInventory(() => run(source, `close Dia tab ${tabId}`, "find_tab"));
+}
+
+export async function executeDiaJavascript(tabId, javascript, { run = runJxa } = {}) {
+  const source = `
+const Dia = Application(${quoteAppleScriptString(DIA_BUNDLE_ID)});
+${diaTabLookupJxa(quoteAppleScriptString(tabId))}
+const code = ${quoteAppleScriptString(javascript)};
+const profileName = String(found.profile.name());
+console.log(${JSON.stringify(PROFILE_MARKER)} + JSON.stringify(profileName));
+let response;
+scriptStep("execute");
+try { response = { tabId: wanted, result: String(found.tab.execute({ javascript: code })) }; }
+catch (error) { response = { error: String(error.message || error) }; }
+JSON.stringify({ profileName, response });
+`;
+  const { profileName, response } = await run(source, `execute JavaScript in Dia tab ${tabId}`, "find_tab");
+  // Capture identity before surfacing execution failures; no extra inventory read.
+  setLogProfile(profileName);
+  if (response.error !== undefined) throw new Error(`Unable to execute JavaScript in Dia tab ${tabId} through Dia scripting: ${response.error}`);
+  return response;
+}
+
+export async function closeDiaWindow(windowId) {
+  await changesInventory(() => runAppleScript(`tell application id "${DIA_BUNDLE_ID}" to close window id ${quoteAppleScript(windowId)}`, `close Dia window ${windowId}`, "close"));
+  return { windowId, closed: true };
+}
+
+// Fallback window creation through Dia's dictionary. The CDP route is preferred
+// because Chromium shows that window without activating it.
+export async function makeDiaWindow() {
+  const windowId = await changesInventory(() => runAppleScript(`tell application id "${DIA_BUNDLE_ID}"
+  set w to make new window
+  return id of w
+end tell`, "create Dia window", "create_window"));
+  return { windowId };
+}
+
+// Which app is in front. Native Dia calls (profile tab creation) occasionally bring Dia
+// forward, so callers snapshot this first and restore it afterwards.
+const LSAPPINFO = "/usr/bin/lsappinfo";
+const LSAPPINFO_TIMEOUT_MS = 2_000;
+const ASN_PATTERN = /^ASN:0x[0-9a-f]+-0x[0-9a-f]+:$/i;
+
+// The focus guard's read. lsappinfo asks LaunchServices for the same front
+// application NSWorkspace reports, without osascript, JXA or the AppKit bridge
+// (~35 ms vs ~275 ms p50 locally, and the JXA start-up is what grows under load;
+// #78 measurement). It needs two calls, so the info row must still carry
+// "(in front)"; otherwise, or on any failure, the JXA read decides.
+export async function frontmostApp({ execute = execFileDefault, jxa = jxaFrontmostApp } = {}) {
+  throwIfCancelled();
+  try {
+    const options = { timeout: LSAPPINFO_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 64 * 1024 };
+    const asn = String((await execute(LSAPPINFO, ["front"], options)).stdout).trim();
+    if (ASN_PATTERN.test(asn)) {
+      const app = parseLsappinfoFront((await execute(LSAPPINFO, ["info", "-only", "name", "-only", "bundleID", "-only", "pid", asn], options)).stdout);
+      if (app) return { ...app, source: "lsappinfo" };
+    }
+  } catch (_) { throwIfCancelled(); }
+  return { ...await jxa(), source: "jxa" };
+}
+
+export function parseLsappinfoFront(text) {
+  if (typeof text !== "string") return null;
+  const header = /^\s*(?:"(.*)"|\[ NULL \])\s+ASN:0x[0-9a-f]+-0x[0-9a-f]+:\s*\(in front\)/im.exec(text);
+  const pid = Number(/^\s*pid = (\d+)\b/m.exec(text)?.[1]);
+  if (!header || !Number.isSafeInteger(pid) || pid <= 0) return null;
+  return { pid, bundleId: /^\s*bundleID="([^"]*)"/m.exec(text)?.[1] ?? "", name: header[1] ?? "" };
+}
+
+async function jxaFrontmostApp() {
+  const source = String.raw`
+ObjC.import("AppKit");
+const app = $.NSWorkspace.sharedWorkspace.frontmostApplication;
+JSON.stringify({ pid: Number(app.processIdentifier), bundleId: ObjC.unwrap(app.bundleIdentifier) || "", name: ObjC.unwrap(app.localizedName) || "" });
+`;
+  return runJxa(source, "read frontmost app", "read_frontmost_app");
+}
+
+export async function activateApp(pid) {
+  const source = String.raw`
+ObjC.import("AppKit");
+const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(${Number(pid)});
+JSON.stringify({ activated: Boolean(app && !app.isNil() && app.activateWithOptions($.NSApplicationActivateIgnoringOtherApps)) });
+`;
+  return runJxa(source, `activate app ${pid}`, "activate");
+}
+
+export function isDiaApp(app) {
+  return app?.bundleId === DIA_BUNDLE_ID;
+}

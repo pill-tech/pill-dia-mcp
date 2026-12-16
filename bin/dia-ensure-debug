@@ -1,0 +1,153 @@
+#!/bin/bash
+# Make sure Dia is running with CDP (remote debugging) on 127.0.0.1:$DIA_CDP_PORT.
+#
+#   dia-ensure-debug [--mode heal|login|guard] [--force]
+#
+#   heal  (default) used by pill-dia-mcp and `pill-dia-mcp --ensure-debug`: launch Dia with the flag
+#         if it is not running; if it runs without CDP, wait briefly for the user to
+#         pause, then gracefully quit (tabs restore) and relaunch with the flag.
+#   login for an optional LaunchAgent at login: launch Dia in debug mode if it is not running.
+#   guard for an optional interval LaunchAgent: only heal a running Dia without CDP, and only when the
+#         user has been idle (never launches Dia if the user quit it).
+#
+# Exit 0 = CDP reachable, 3 = skipped (busy/locked/not running in guard mode), 1 = failed.
+set -u
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+# A source checkout logs through src/; the release bundle ships dist/ only.
+if [ -f "$ROOT_DIR/src/log-launcher.js" ]; then LOG_LAUNCHER="$ROOT_DIR/src/log-launcher.js"; else LOG_LAUNCHER="$ROOT_DIR/dist/log-launcher.mjs"; fi
+# A LaunchAgent's PATH may have no node: DIA_LOG_NODE wins, then ~/.bun/bin/bun, then PATH.
+LOG_NODE="${DIA_LOG_NODE:-}"
+if [ -z "$LOG_NODE" ] && [ -x "$HOME/.bun/bin/bun" ]; then LOG_NODE="$HOME/.bun/bin/bun"; fi
+[ -n "$LOG_NODE" ] || LOG_NODE="$(command -v bun || command -v node || true)"
+LOG_STARTED=$SECONDS
+LOG_RELAUNCHED=0
+PROBE_FILE=""
+# Set only when a flagged Dia missed the probe, so the structured log can count busy vs down.
+LOG_PROBE_CAUSE="" LOG_PROBE_MS="" LOG_WAIT_OUTCOME="" LOG_WAIT_MS="" LOG_WAIT_CAUSE=""
+log_finish() {
+  [ -z "$PROBE_FILE" ] || rm -f "$PROBE_FILE"
+  [ -n "$LOG_NODE" ] || return 0
+  "$LOG_NODE" "$LOG_LAUNCHER" "$MODE" "$1" "$(( (SECONDS - LOG_STARTED) * 1000 ))" "$LOG_RELAUNCHED" \
+    "$LOG_PROBE_CAUSE" "$LOG_PROBE_MS" "$LOG_WAIT_OUTCOME" "$LOG_WAIT_MS" "$LOG_WAIT_CAUSE" >/dev/null 2>&1 || true
+}
+trap 'log_finish $?' EXIT
+PORT="${DIA_CDP_PORT:-9222}"
+APP="/Applications/Dia.app"
+LOCK="${TMPDIR:-/tmp}/dia-ensure-debug.lock"
+LOG="${DIA_ENSURE_LOG:-$HOME/Library/Logs/pill-dia-mcp-debug.log}"
+MODE="heal"; FORCE=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --mode) MODE="$2"; shift 2 ;;
+    --force) FORCE=1; shift ;;
+    *) echo "unknown arg $1" >&2; exit 2 ;;
+  esac
+done
+
+log() { printf '%s [%s] %s\n' "$(date '+%F %T')" "$MODE" "$*" | tee -a "$LOG" >&2; }
+cdp_up() {
+  local info
+  info=$(curl -s -o "$PROBE_FILE" -w '%{http_code} %{time_total}' -m 2 "http://127.0.0.1:$PORT/json/version" 2>/dev/null)
+  PROBE_CURL=$?
+  read -r PROBE_HTTP PROBE_SECONDS <<< "$info"
+  case "$PROBE_CURL" in
+    28) PROBE_FAILURE=timeout ;;
+    7) PROBE_FAILURE=refused ;;
+    0)
+      if [ "$PROBE_HTTP" = 200 ] && grep -q webSocketDebuggerUrl "$PROBE_FILE"; then
+        PROBE_FAILURE=""; return 0
+      fi
+      PROBE_FAILURE=bad_response ;;
+    *) PROBE_FAILURE=other ;;
+  esac
+  return 1
+}
+now_ms() { perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.0f", clock_gettime(CLOCK_MONOTONIC) * 1000'; }
+seconds() { awk -v ms="$1" 'BEGIN {printf "%.1f", ms / 1000}'; }
+dia_pid() { pgrep -x Dia | head -1; }
+idle_secs() { ioreg -c IOHIDSystem | awk '/HIDIdleTime/ {print int($NF/1000000000); exit}'; }
+dia_front() { lsappinfo info -only bundleid "$(lsappinfo front)" 2>/dev/null | grep -q company.thebrowser.dia; }
+# Agent windows sit behind the user's windows; these keep Chromium from throttling them
+# (occluded-window backgrounding, renderer backgrounding, background timer clamping).
+AGENT_FLAGS=(--disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling --hide-crash-restore-bubble)
+launch() { LOG_RELAUNCHED=1; log "launching Dia with --remote-debugging-port=$PORT --enable-applescript-javascript ${AGENT_FLAGS[*]}"; open -a "$APP" --args --remote-debugging-port="$PORT" --enable-applescript-javascript "${AGENT_FLAGS[@]}"; }
+wait_cdp() { for _ in $(seq 1 40); do cdp_up && return 0; sleep 0.5; done; return 1; }
+
+PROBE_FILE=$(mktemp "${TMPDIR:-/tmp}/dia-cdp-probe.XXXXXX") || exit 1
+cdp_up && exit 0
+
+# One restart at a time across all MCP processes, the guard, and manual runs.
+if ! mkdir "$LOCK" 2>/dev/null; then
+  age=$(( $(date +%s) - $(stat -f %m "$LOCK" 2>/dev/null || date +%s) ))
+  if [ "$age" -lt 90 ]; then
+    log "another restart in progress (lock ${age}s old); waiting for CDP"
+    wait_cdp && exit 0; exit 3
+  fi
+  rm -rf "$LOCK"; mkdir "$LOCK" 2>/dev/null || exit 3
+fi
+trap 'log_status=$?; rm -rf "$LOCK"; log_finish "$log_status"' EXIT
+
+pid="$(dia_pid)"
+if [ -z "$pid" ]; then
+  [ "$MODE" = "guard" ] && exit 3
+  launch; wait_cdp && { log "CDP up"; exit 0; }; log "CDP did not come up after launch"; exit 1
+fi
+
+uptime_secs() { ps -o etime= -p "$1" | awk -F'[:-]' '{s=0; for(i=1;i<=NF;i++) s=s*60+$i; if(NF==4) s=$1*86400+$2*3600+$3*60+$4; print s}'; }
+up="$(uptime_secs "$pid")"
+# Dia was just (re)started by someone else: give it a moment before judging.
+if [ "${up:-999}" -lt 20 ]; then
+  wait_cdp && exit 0
+  up="$(uptime_secs "$pid")"
+fi
+if ps -o command= -p "$pid" | grep -q -- "--remote-debugging-port"; then
+  probe_seconds=$(awk -v seconds="$PROBE_SECONDS" 'BEGIN {printf "%.1f", seconds}')
+  case "$PROBE_FAILURE" in
+    timeout) cause="timed out after ${probe_seconds}s (Dia busy?)" ;;
+    refused) cause="was refused after ${probe_seconds}s (CDP down)" ;;
+    bad_response) cause="returned a bad response (HTTP $PROBE_HTTP) after ${probe_seconds}s" ;;
+    *) cause="failed (curl $PROBE_CURL) after ${probe_seconds}s" ;;
+  esac
+  # Forty sleeps total 20s, but slow probes can extend the existing wait.
+  log "CDP probe $cause; waiting (40 probes, 0.5s apart)"
+  LOG_PROBE_CAUSE=$PROBE_FAILURE
+  LOG_PROBE_MS=$(awk -v seconds="$PROBE_SECONDS" 'BEGIN {printf "%.0f", seconds * 1000}')
+  wait_started=$(now_ms)
+  if wait_cdp; then
+    LOG_WAIT_OUTCOME=answered LOG_WAIT_MS=$(( $(now_ms) - wait_started ))
+    log "CDP answered after $(seconds "$LOG_WAIT_MS")s"
+    exit 0
+  fi
+  LOG_WAIT_OUTCOME=unreachable LOG_WAIT_MS=$(( $(now_ms) - wait_started )) LOG_WAIT_CAUSE=$PROBE_FAILURE
+  log "CDP still unreachable after $(seconds "$LOG_WAIT_MS")s ($PROBE_FAILURE)"
+fi
+
+if [ "$FORCE" -eq 0 ]; then
+  case "$MODE" in
+    guard|login)
+      # Opened from Dock/Spotlight/a link (no flag) within the last ~2 min: fix it right
+      # away while the session restore is still cheap. Otherwise wait for an idle user.
+      if [ "${up:-999}" -ge 120 ]; then
+        idle="$(idle_secs)"
+        if dia_front && [ "$idle" -lt 300 ]; then exit 3; fi
+        if [ "$idle" -lt 60 ]; then exit 3; fi
+      fi ;;
+    *)
+      # An agent asked for CDP. Wait up to ~30s for a 10s input pause.
+      for _ in $(seq 1 30); do [ "$(idle_secs)" -ge 10 ] && break; sleep 1; done ;;
+  esac
+fi
+
+log "Dia (pid $pid) running without CDP; quitting gracefully to relaunch in debug mode (idle $(idle_secs)s)"
+if ! perl -e "alarm 15; exec @ARGV" osascript -e 'tell application id "company.thebrowser.dia" to quit' >/dev/null 2>&1; then
+  # No Automation permission for this caller (e.g. launchd): SIGTERM is also a clean
+  # Chromium shutdown that keeps the session for restore.
+  log "osascript quit failed; sending SIGTERM"
+  kill -TERM "$pid" 2>/dev/null
+fi
+for _ in $(seq 1 40); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+if kill -0 "$pid" 2>/dev/null; then log "Dia did not quit within 20s (dialog?); leaving it alone"; exit 1; fi
+sleep 1
+launch
+wait_cdp && { log "CDP up"; exit 0; }
+log "CDP did not come up after relaunch"; exit 1

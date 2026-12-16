@@ -1,0 +1,338 @@
+import { logContext, safeLine } from "../src/toollog.js";
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { runInNewContext } from "node:vm";
+import { zipInventory, JXA_INVENTORY, JXA_INVENTORY_WALK, BULK_RETRY_MAX_FIRST_MS } from "../src/dia.js";
+import { createInventoryReader, createMappedStateReader, inventoryCall, inventoryNote } from "../src/inventory.js";
+import { logInventory } from "../src/inventory-context.js";
+
+const inventory = [{ id: "w", name: "window", activeProfile: "Alpha", activeTabId: "native", profiles: [{ name: "Alpha", index: 1, tabs: [{ id: "native", title: "page", url: "https://example.test/", loading: false }] }] }];
+const target = { type: "page", targetId: "live", browserContextId: "alpha", url: "https://example.test/" };
+const timeout = () => new Error("Unable to read profile inventory through Dia scripting: osascript timed out after 15000ms");
+
+function readerFixture() {
+  let time = 0, error, reads = 0;
+  const logs = [], waits = [];
+  const read = createInventoryReader({ hotMs: 0, file: null, read: async () => { reads++; if (error) throw error; return inventory; }, now: () => time, wait: async ms => waits.push(ms), log: line => logs.push(line) });
+  return { read, logs, waits, reads: () => reads, time: v => time = v, fail: e => error = e };
+}
+
+test("zipInventory preserves order, empty tabs, coercions, null URLs and failed active tab", () => {
+  const raw = { ids: [2, 1], names: ["new", "old"], profileNames: [["Alpha", "Empty"], ["Kilo"]], profileIndexes: [["1", 2], [3]], tabIds: [[[9, 10], []], [[11]]], titles: [[["a", "b"], []], [["c"]]], urls: [[[null, "null"], []], [["https://example.test/"]]], loading: [[[0, 1], []], [[false]]], activeProfiles: ["Alpha", "Kilo"], activeTabs: [9, ""] };
+  assert.deepEqual(zipInventory(raw), [
+    { id: "2", name: "new", activeProfile: "Alpha", activeTabId: "9", profiles: [
+      { name: "Alpha", index: 1, tabs: [{ id: "9", title: "a", url: "", loading: false }, { id: "10", title: "b", url: "", loading: true }] }, { name: "Empty", index: 2, tabs: [] }] },
+    { id: "1", name: "old", activeProfile: "Kilo", activeTabId: "", profiles: [{ name: "Kilo", index: 3, tabs: [{ id: "11", title: "c", url: "https://example.test/", loading: false }] }] }
+  ]);
+  assert.throws(() => zipInventory({ ...raw, titles: [[]] }), /shape/);
+  assert.deepEqual(zipInventory({ ...raw, windowIndexes: [2, 1], appFrontmost: true }).map(window => window.frontmost), [false, true]);
+  assert.deepEqual(zipInventory({ ...raw, windowIndexes: [2, 1], appFrontmost: false }).map(window => window.frontmost), [false, false]);
+});
+
+test("JXA bulk failure walks, and wrong active bulk shape falls back per window", () => {
+  const tab = { id: () => "t", title: () => "title", url: () => null, loading: () => false };
+  const profile = { name: () => "Alpha", index: () => 1, tabs: () => [tab] };
+  const window = { id: () => "w", name: () => "name", profiles: () => [profile], activeProfile: () => profile, activeTab: () => { throw Object.assign(Error("missing active tab"), { errorNumber: -1728 }); } };
+  const W = () => [window];
+  W.id = () => ["w"]; Object.defineProperty(W, "name", { value: () => ["name"] });
+  W.profiles = { name: () => [["Alpha"]], index: () => [[1]], tabs: { id: () => [[["t"]]], title: () => [[["title"]]], url: () => [[[null]]], loading: () => [[[false]]] } };
+  W.activeProfile = { name: () => [["bad nested shape"]] }; W.activeTab = { id: () => { throw Object.assign(Error("not bulk readable"), { errorNumber: -1700 }); } };
+  const run = () => JSON.parse(runInNewContext(JXA_INVENTORY, { Application: () => ({ windows: W }) }));
+  const bulk = run();
+  assert.equal(bulk.bulkFallback, false);
+  assert.equal(bulk.inventory[0].activeProfile, "Alpha");
+  assert.equal(bulk.inventory[0].activeTabId, "");
+  W.profiles.tabs.title = () => { throw Object.assign(Error("unsupported collection"), { errorNumber: -1700 }); };
+  const walked = run();
+  assert.equal(walked.bulkFallback, true);
+  assert.deepEqual(walked.inventory, bulk.inventory);
+});
+
+test("one-minute cached bound tab resolves with live CDP; missing target cannot resolve or prune bindings", async () => {
+  const f = readerFixture(); await f.read(); f.time(60000); f.fail(timeout());
+  const bindings = new Map([["native", { profileName: "Alpha", targetId: "live", browserContextId: "alpha" }], ["new-tab", { profileName: "Alpha", targetId: "live", browserContextId: "alpha" }]]);
+  let pages = [target], prunes = 0;
+  const state = createMappedStateReader({ inventory: f.read, targets: async () => pages, bindings, prune: () => prunes++ });
+  const found = await state.tabTarget({ profileName: "Alpha", tabId: "new-tab" });
+  assert.equal(found.target, target); assert.equal(found.inventoryStale, true); assert.equal(found.inventoryAgeMs, 60000);
+  assert.match(inventoryNote(found).inventory, /stale \(60s\).*timed out/);
+  assert.equal((await state.tabTarget({ profileName: "Alpha", targetId: "live" })).target, target);
+  pages = [];
+  await assert.rejects(state.tabTarget({ profileName: "Alpha", tabId: "native" }), /gone/);
+  assert.equal(bindings.size, 2); assert.equal(prunes, 0);
+});
+
+for (const stale of [false, true]) for (const knownTab of [false, true]) test(`a missing target requested by targetId names its target and tab (stale=${stale}, knownTab=${knownTab})`, async () => {
+  const f = readerFixture();
+  if (stale) { await f.read(); f.time(60000); f.fail(timeout()); }
+  const bindings = new Map(knownTab ? [["native", { profileName: "Alpha", targetId: "gone-target", browserContextId: "alpha" }]] : []);
+  const state = createMappedStateReader({ inventory: f.read, targets: async () => [], bindings });
+  await assert.rejects(state.tabTarget({ profileName: "Alpha", targetId: "gone-target" }), error => {
+    assert.equal(error.message, `Bound CDP target gone-target (tab ${knownTab ? "native" : "unknown"}) is gone`);
+    assert.doesNotMatch(error.message, /undefined/);
+    return true;
+  });
+  assert.equal(bindings.size, stale && knownTab ? 1 : 0);
+});
+
+for (const age of [null, 1800000, 1800001]) test(`timeout preserves original error without usable cache (age ${age})`, async () => {
+  const f = readerFixture(); if (age !== null) { await f.read(); f.time(age); } const error = timeout(); f.fail(error);
+  await assert.rejects(f.read({ allowStale: true }), e => e === error);
+});
+
+test("other scripting failures may use cache, ordinary errors may not; target failure never uses cached state", async () => {
+  const f = readerFixture(); await f.read(); f.fail(new Error("Unable to read profile inventory through Dia scripting: JXA error"));
+  assert.equal((await f.read({ allowStale: true })).inventoryStale, true);
+  const error = new Error("unrelated failure"); f.fail(error); await assert.rejects(f.read({ allowStale: true }), e => e === error);
+  f.fail(timeout());
+  const cdpError = new Error("CDP unavailable");
+  await assert.rejects(createMappedStateReader({ inventory: f.read, targets: async () => { throw cdpError; } }).readMappedState(), e => e === cdpError);
+});
+
+test("single retry logs each timeout and returns first error on exhaustion", async () => {
+  const f = readerFixture(); const error = timeout(); f.fail(error);
+  await assert.rejects(f.read({ retry: true }), e => e === error);
+  assert.deepEqual(f.waits, [2000]); assert.equal(f.reads(), 2);
+  assert.equal(f.logs.length, 2); assert.ok(f.logs.every(l => l.event === "timeout" && l.recovered === false));
+});
+
+test("slow reads and bulk fallback log once each; log lines contain required fields and no error contents", async () => {
+  let time = 0; const logs = [];
+  const read = createInventoryReader({ hotMs: 0, now: () => time, read: async () => { time += 5001; return { inventory, bulkFallback: true }; }, log: l => logs.push(l) });
+  await read({ tool: "dia_profiles" });
+  assert.deepEqual(logs.map(l => l.event), ["bulk_to_walk", "slow_read"]);
+  const lines = [];
+  logContext.run({ write: value => lines.push(safeLine(value)) }, () => { for (const l of logs) logInventory(l); });
+  assert.equal(lines.length, 2);
+  for (const value of lines) { assert.ok(value.ts); assert.equal(value.tool, "dia"); assert.equal(value.name, "inventory.recovery"); assert.equal(value.props.tool, "dia_profiles"); assert.equal(value.durationMs, 5001); assert.equal(value.props.recovered, true); }
+  assert.deepEqual(lines.map(line => line.props.event), ['bulk_to_walk','slow_read']);
+});
+
+test("stale note is scoped to the current tool call", async () => {
+  const f = readerFixture(); await f.read(); f.time(42000); f.fail(timeout());
+  await inventoryCall.run({ tool: "dia_page_state" }, async () => {
+    await f.read({ allowStale: true });
+    assert.match(inventoryNote(inventoryCall.getStore().stale).inventory, /stale \(42s\)/);
+  });
+  assert.equal(inventoryCall.getStore(), undefined);
+});
+
+test("a previously mapped explicit target survives navigation, while dead target matches disappear", async () => {
+  const f = readerFixture(); let pages = [target];
+  const state = createMappedStateReader({ inventory: f.read, targets: async () => pages, bindings: new Map() });
+  await state.readMappedState(); f.fail(timeout());
+  pages = [{ ...target, url: "https://example.test/after-navigation" }];
+  assert.equal((await state.tabTarget({ profileName: "Alpha", targetId: "live" })).target, pages[0]);
+  pages = [];
+  assert.deepEqual((await state.readMappedState()).profiles[0].tabs[0].targetMatches, []);
+  await assert.rejects(state.tabTarget({ profileName: "Alpha", targetId: "live" }), /Bound CDP target live \(tab unknown\) is gone/);
+});
+
+test("failed bulk-to-walk plus timeout logs each event once without exposing the error payload", async () => {
+  const logs = []; const error = timeout(); error.bulkFallback = true;
+  const read = createInventoryReader({ hotMs: 0, read: async () => { throw error; }, log: v => logs.push(v) });
+  await assert.rejects(read({ tool: "dia_windows" }), e => e === error);
+  assert.deepEqual(logs.map(l => l.event), ["bulk_to_walk", "timeout"]);
+  assert.ok(logs.every(l => l.recovered === false));
+});
+
+test("targetId alone uses a live creation binding absent from the cached dormant profile", async () => {
+  let error;
+  const dormant = [{ id: "w", profiles: [{ name: "Alpha", index: 1, tabs: [] }] }];
+  const inventory = createInventoryReader({ hotMs: 0, read: async () => { if (error) throw error; return dormant; }, log: () => {} });
+  await inventory(); error = timeout();
+  const bindings = new Map([["new-tab", { profileName: "Alpha", targetId: "live", browserContextId: "alpha" }]]);
+  const state = createMappedStateReader({ inventory, targets: async () => [target], bindings });
+  const found = await state.tabTarget({ profileName: "Alpha", targetId: "live" });
+  assert.equal(found.target, target); assert.equal(found.tab, null); assert.equal(found.inventoryStale, true);
+  await assert.rejects(state.tabTarget({ profileName: "Charlie", targetId: "live" }), /Unknown Dia profile/);
+});
+
+for (const siblingRefresh of [false, true]) test(`stale URLs cannot establish new profile identities (sibling refresh ${siblingRefresh})`, async () => {
+  let error;
+  const old = [{ id: "w", profiles: [
+    { name: "Alpha", index: 1, tabs: [{ id: "p", url: "https://example.test/p" }] },
+    { name: "Charlie", index: 2, tabs: [{ id: "e", url: "https://example.test/e" }] }
+  ] }];
+  const inventory = createInventoryReader({ hotMs: 0, read: async () => { if (error) throw error; return structuredClone(old); }, log: () => {} });
+  let pages = [
+    { type: "page", targetId: "alpha-target", browserContextId: "alpha", url: "https://example.test/p" },
+    { type: "page", targetId: "charlie-target", browserContextId: "charlie", url: "https://example.test/e" }
+  ];
+  const state = createMappedStateReader({ inventory, targets: async () => pages, bindings: new Map() });
+  await state.readMappedState();
+  if (siblingRefresh) await inventory();
+  pages = [{ ...pages[0], url: "https://example.test/e" }, { ...pages[1], url: "https://example.test/p" }];
+  error = timeout();
+  await assert.rejects(state.tabTarget({ profileName: "Alpha", targetId: "charlie-target" }), /not in Dia profile/);
+  assert.equal((await state.tabTarget({ profileName: "Alpha", targetId: "alpha-target" })).target.targetId, "alpha-target");
+});
+
+test("stale URLs alone cannot prove a context on the first mapped read", async () => {
+  const f = readerFixture(); await f.read(); f.fail(timeout());
+  const state = createMappedStateReader({ inventory: f.read, targets: async () => [target], bindings: new Map() });
+  await assert.rejects(state.tabTarget({ profileName: "Alpha", targetId: "live" }), /could not be mapped/);
+});
+
+const collectionRaces = [
+  ["stable", () => {}],
+  ["window reorder", windows => windows.reverse()],
+  ["profile reorder", windows => windows[0].profiles.reverse()],
+  ["tab reorder", windows => windows[0].profiles[0].tabs.reverse()],
+  ["window insert", windows => windows.push(structuredClone(windows[0]))],
+  ["profile insert", windows => windows[0].profiles.push(structuredClone(windows[0].profiles[0]))],
+  ["tab insert", windows => windows[0].profiles[0].tabs.push({ id: "added", title: "added", url: "https://example.test/added", loading: false })],
+  ["window delete", windows => windows.pop()],
+  ["profile delete", windows => windows[0].profiles.pop()],
+  ["tab delete", windows => windows[0].profiles[0].tabs.pop()]
+];
+for (const [name, change] of collectionRaces) test(`bulk inventory verifies collection identities: ${name}`, () => {
+  const windows = [0, 1].map(w => ({ id: `w${w}`, name: `window${w}`, profiles: [0, 1].map(p => ({
+    name: `profile${p}`, index: p + 1, tabs: [0, 1].map(t => ({ id: `w${w}p${p}t${t}`, title: `title${t}`, url: `https://example.test/${w}/${p}/${t}`, loading: false }))
+  })) }));
+  const tabRef = tab => Object.fromEntries(Object.entries(tab).map(([key, value]) => [key, () => value]));
+  const profileRef = profile => ({ name: () => profile.name, index: () => profile.index, tabs: () => profile.tabs.map(tabRef) });
+  const windowRef = window => ({ id: () => window.id, name: () => window.name, profiles: () => window.profiles.map(profileRef), activeProfile: () => profileRef(window.profiles[0]), activeTab: () => tabRef(window.profiles[0].tabs[0]) });
+  const W = () => windows.map(windowRef);
+  W.id = () => windows.map(w => w.id); Object.defineProperty(W, "name", { value: () => windows.map(w => w.name) });
+  W.profiles = { name: () => windows.map(w => w.profiles.map(p => p.name)), index: () => windows.map(w => w.profiles.map(p => p.index)), tabs: {} };
+  let changed = false;
+  for (const property of ["id", "title", "url", "loading"]) W.profiles.tabs[property] = () => {
+    if (property === "title" && !changed) { changed = true; change(windows); }
+    return windows.map(w => w.profiles.map(p => p.tabs.map(t => t[property])));
+  };
+  W.activeProfile = { name: () => windows.map(w => w.profiles[0].name) };
+  W.activeTab = { id: () => windows.map(w => w.profiles[0].tabs[0].id) };
+  const context = { Application: () => ({ windows: W }), delay() {} };
+  const bulk = JSON.parse(runInNewContext(JXA_INVENTORY, context));
+  assert.equal(bulk.bulkFallback, false);
+  assert.equal(bulk.bulkRetried, name !== 'stable');
+  assert.deepEqual(bulk.inventory, JSON.parse(runInNewContext(JXA_INVENTORY_WALK, { ...context })));
+});
+
+test("stale shared native target matches still require an explicit targetId", async () => {
+  let error;
+  const duplicated = structuredClone(inventory); duplicated[0].profiles[0].tabs.push({ ...duplicated[0].profiles[0].tabs[0], id: "other-native" });
+  const read = createInventoryReader({ hotMs: 0, read: async () => { if (error) throw error; return duplicated; }, log: () => {} });
+  const state = createMappedStateReader({ inventory: read, targets: async () => [target], bindings: new Map() });
+  await state.readMappedState(); error = timeout();
+  await assert.rejects(state.tabTarget({ profileName: "Alpha", tabId: "native" }), /provide targetId/);
+  assert.equal((await state.tabTarget({ profileName: "Alpha", tabId: "native", targetId: "live" })).target, target);
+});
+
+test("deadline during retry still logs the first inventory timeout exactly once", async () => {
+  const logs = []; let reads = 0, retryStarted;
+  const started = new Promise(resolve => retryStarted = resolve);
+  const first = timeout(); const controller = new AbortController();
+  const read = createInventoryReader({ hotMs: 0, read: async () => { if (++reads === 1) throw first; retryStarted(); return new Promise(() => {}); }, wait: async () => {}, log: line => logs.push(line) });
+  await inventoryCall.run({ tool: "dia_window_create", signal: controller.signal }, async () => {
+    const running = read({ retry: true }); await started; controller.abort(new Error("deadline"));
+    await assert.rejects(running, /deadline/);
+  });
+  assert.equal(logs.length, 1); assert.equal(logs[0].event, "timeout"); assert.equal(logs[0].recovered, false);
+});
+
+function bulkDictionary(mode, nativeCode, tabCount = 205, firstMs = 0) {
+  let ids = Array.from({ length: tabCount }, (_, i) => `t${i}`), passes = 0, perTabCalls = 0, walkCalls = 0, delays = 0;
+  let clock = 1000;
+  const lines = [];
+  const nativeError = () => Object.assign(new Error('PRIVATE https://secret.test/token'), { errorNumber: nativeCode });
+  const tab = id => Object.fromEntries(Object.entries({ id, title: 'title', url: 'https://example.test/', loading: false })
+    .map(([key, value]) => [key, () => { perTabCalls++; return value; }]));
+  const profile = { name: () => 'Alpha', index: () => 1, tabs: () => ids.map(tab) };
+  const window = { id: () => 'w', name: () => 'name', profiles: () => [profile], activeProfile: () => profile, activeTab: () => ({ id: () => ids[0] }) };
+  const W = () => { walkCalls++; return [window]; };
+  W.id = () => ['w']; Object.defineProperty(W, 'name', { value: () => ['name'] });
+  W.profiles = { name: () => [['Alpha']], index: () => [[1]], tabs: {
+    id: () => [[ids]], title: () => {
+      passes++;
+      if (passes === 1) clock += firstMs;
+      if (mode === 'error' || (mode === 'retry_error' && passes > 1)) throw nativeError();
+      if ((['once', 'retry_error'].includes(mode) && passes === 1) || mode === 'twice') ids = ids.map((id, i) => i ? id : `changed${passes}`);
+      return [[ids.map(() => 'title')]];
+    }, url: () => [[ids.map(() => 'https://example.test/')]], loading: () => [[ids.map(() => false)]]
+  } };
+  W.activeProfile = { name: () => ['Alpha'] };
+  W.activeTab = { id: () => { if (mode === 'active_error') throw nativeError(); return [ids[0]]; } };
+  if (mode === 'missing') delete W.profiles.tabs.title;
+  return { run: () => JSON.parse(runInNewContext(JXA_INVENTORY, { Application: () => ({ windows: W }), Date: { now: () => clock },
+    delay: seconds => { assert.equal(seconds, 0.1); delays++; }, console: { log: line => lines.push(line) } })),
+    stats: () => ({ passes, perTabCalls, walkCalls, delays, lines }) };
+}
+
+for (const [mode, code, reason, walk, retried] of [
+  ['stable', null, null, false, false], ['once', null, 'identity_changed', false, true],
+  ['retry_error', -1700, 'unsupported_shape', true, true], ['error', -1700, 'unsupported_shape', true, false],
+  ['error', -1708, 'unsupported_shape', true, false], ['missing', null, 'unsupported_shape', true, false]
+]) test(`200-tab bulk policy ${mode}/${code}: ${reason}`, () => {
+  const f = bulkDictionary(mode, code), result = f.run(), stats = f.stats();
+  assert.equal(result.inventory[0].profiles[0].tabs.length, 205);
+  assert.equal(result.bulkFallback, walk); assert.equal(result.fallbackReason, reason); assert.equal(result.bulkRetried, retried);
+  assert.equal(result.nativeCode, code);
+  assert.equal(result.bulkFirstMs, 0); assert.equal(result.bulkRetrySkipped, false);
+  assert.equal(stats.delays, retried ? 1 : 0);
+  assert.equal(stats.walkCalls, walk ? 1 : 0);
+  assert.equal(stats.perTabCalls, walk ? 205 * 4 : 0);
+  assert.doesNotMatch(stats.lines.join('\n'), /PRIVATE|secret|https/);
+});
+
+test('second identity change fails without walking any of 205 tabs', () => {
+  const f = bulkDictionary('twice');
+  assert.throws(f.run, /bulk_failed:identity_changed/);
+  const stats = f.stats();
+  assert.equal(stats.passes, 2); assert.equal(stats.delays, 1);
+  assert.equal(stats.walkCalls, 0); assert.equal(stats.perTabCalls, 0);
+  assert.deepEqual(JSON.parse(stats.lines.at(-1).slice('DIA_BULK_METADATA:'.length)), {
+    fallbackReason: 'identity_changed', bulkRetried: true, nativeCode: null, bulkFirstMs: 0, bulkRetrySkipped: false
+  });
+});
+
+for (const firstMs of [BULK_RETRY_MAX_FIRST_MS - 1, BULK_RETRY_MAX_FIRST_MS, BULK_RETRY_MAX_FIRST_MS + 1, 14000]) {
+  test(`first identity mismatch at ${firstMs}ms only retries within the first-read budget`, () => {
+    const f = bulkDictionary('once', null, 205, firstMs), skipped = firstMs > BULK_RETRY_MAX_FIRST_MS;
+    if (skipped) assert.throws(f.run, /bulk_failed:identity_changed/);
+    else { const result = f.run(); assert.equal(result.bulkFirstMs, firstMs); assert.equal(result.bulkRetried, true); }
+    const stats = f.stats(), metadata = JSON.parse(stats.lines.at(-1).slice('DIA_BULK_METADATA:'.length));
+    assert.equal(stats.passes, skipped ? 1 : 2); assert.equal(stats.delays, skipped ? 0 : 1);
+    assert.equal(stats.walkCalls, 0); assert.equal(stats.perTabCalls, 0);
+    assert.equal(metadata.bulkFirstMs, firstMs); assert.equal(metadata.bulkRetrySkipped, skipped);
+    assert.equal(metadata.bulkRetried, !skipped); assert.equal(metadata.fallbackReason, 'identity_changed');
+  });
+}
+
+test('slow successful bulk read still logs its first duration without skipping anything', () => {
+  const f = bulkDictionary('stable', null, 205, 9000), result = f.run();
+  assert.equal(result.bulkFirstMs, 9000); assert.equal(result.bulkRetrySkipped, false); assert.equal(result.fallbackReason, null);
+  assert.equal(f.stats().passes, 1); assert.equal(f.stats().walkCalls, 0);
+  assert.equal(JSON.parse(f.stats().lines.at(-1).slice('DIA_BULK_METADATA:'.length)).bulkFirstMs, 9000);
+});
+
+for (const mode of ['error', 'active_error', 'retry_error']) for (const code of [-1712, -600, -609, -1728, -1743, -2700, -12345]) {
+  test(`200-tab ${mode} native code ${code} fails without any per-tab calls`, () => {
+    const f = bulkDictionary(mode, code);
+    const reason = code === -1743 ? 'automation_denied' : [-1712, -600, -609].includes(code) ? 'native_timeout' : 'native_error';
+    assert.throws(f.run, new RegExp(`bulk_failed:${reason}`));
+    const stats = f.stats(); assert.equal(stats.perTabCalls, 0); assert.equal(stats.walkCalls, 0); assert.equal(stats.delays, mode === 'retry_error' ? 1 : 0);
+    assert.doesNotMatch(stats.lines.join('\n'), /PRIVATE|secret|https/);
+    assert.ok(stats.lines.some(line => line.includes(`"nativeCode":${code}`)));
+  });
+}
+
+for (const reason of ['native_timeout', 'native_error', 'identity_changed']) test(`bulk_failed:${reason} allows read-only shared recovery and refuses mutation`, async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const { saveInventorySnapshot, inventorySnapshot } = await import('../src/inventory-snapshot.js');
+  const dir = mkdtempSync(join(tmpdir(), 'dia45-stale-'));
+  try {
+    const file = join(dir, 'last-good.json');
+    await saveInventorySnapshot(inventorySnapshot(inventory, 1000), file, () => 1000);
+    const error = Object.assign(new Error(`Unable to read profile inventory through Dia scripting: bulk_failed:${reason}`),
+      { fallbackReason: reason, bulkRetried: false, nativeCode: reason === 'native_timeout' ? -1712 : -1728 });
+    const read = createInventoryReader({ hotMs: 0, file, now: () => 2000, read: async () => { throw error; }, log() {} });
+    assert.equal((await read({ allowStale: true })).inventoryStale, true);
+    await assert.rejects(read({ retry: true }), e => e === error);
+    const mapped = createMappedStateReader({ inventory: read, targets: async () => [target] });
+    await assert.rejects(mapped.readMappedState({ mutation: true }), e => e === error);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

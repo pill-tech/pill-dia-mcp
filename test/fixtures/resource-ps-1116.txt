@@ -1,0 +1,9 @@
+PID PPID NI %CPU RSS ELAPSED COMMAND
+11798 11790 0 101.1 151024 02:02:31 /Applications/Dia.app/Contents/Frameworks/Aperitif Framework.framework/Helpers/Browser Helper (Aperitif) --type=gpu-process
+12936 12166 0 70.1 2122880 02:02:07 /Applications/Terminal.app/Contents/MacOS/Terminal
+59300 11790 0 35.9 631744 11:50 /Applications/Dia.app/Contents/Frameworks/Aperitif Framework.framework/Helpers/Browser Helper (Aperitif Renderer) --type=renderer
+11928 11790 0 6.8 332576 02:02:25 /Applications/Dia.app/Contents/Frameworks/Aperitif Framework.framework/Helpers/Browser Helper (Aperitif Renderer) --type=renderer
+11790 1 0 1.3 656912 02:02:31 /Applications/Dia.app/Contents/MacOS/Dia --remote-debugging-port=9222 --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling
+54633 12936 0 1.2 336000 41:15 /usr/local/bin/claude
+62003 12936 0 1.1 272416 27:14 /usr/local/bin/claude
+11799 11790 0 0.4 110976 02:02:31 /Applications/Dia.app/Contents/Frameworks/Aperitif Framework.framework/Helpers/Browser Helper (Aperitif) --type=utility

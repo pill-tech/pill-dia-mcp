@@ -1,0 +1,621 @@
+{
+  "source": "Recorded browser-socket-only capture of our own local canvas, 21 Nov 2026; only own target/renderer retained",
+  "traceEvents": [
+    {
+      "name": "FireAnimationFrame",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 803,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "FunctionCall",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 742,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "RequestAnimationFrame",
+      "ph": "I",
+      "pid": 60346,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "SetLayerTreeId",
+      "ph": "I",
+      "pid": 60346,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "PrePaint",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 24,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "Layerize",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 1,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "FireAnimationFrame",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 694,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "FunctionCall",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 667,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "RequestAnimationFrame",
+      "ph": "I",
+      "pid": 60346,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "SetLayerTreeId",
+      "ph": "I",
+      "pid": 60346,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "PrePaint",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 31,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "Layerize",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 2,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "FireAnimationFrame",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 658,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "FunctionCall",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 634,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "RequestAnimationFrame",
+      "ph": "I",
+      "pid": 60346,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "SetLayerTreeId",
+      "ph": "I",
+      "pid": 60346,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "PrePaint",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 29,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "Layerize",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 1,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "FireAnimationFrame",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 585,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "FunctionCall",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 564,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "RequestAnimationFrame",
+      "ph": "I",
+      "pid": 60346,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "SetLayerTreeId",
+      "ph": "I",
+      "pid": 60346,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "PrePaint",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 35,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "Layerize",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 1,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "FireAnimationFrame",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 670,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "FunctionCall",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 652,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "RequestAnimationFrame",
+      "ph": "I",
+      "pid": 60346,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "SetLayerTreeId",
+      "ph": "I",
+      "pid": 60346,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "PrePaint",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 23,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "Layerize",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 1,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "FireAnimationFrame",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 676,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "FunctionCall",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 653,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "RequestAnimationFrame",
+      "ph": "I",
+      "pid": 60346,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "SetLayerTreeId",
+      "ph": "I",
+      "pid": 60346,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "PrePaint",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 31,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "Layerize",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 13,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "FireAnimationFrame",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 653,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "FunctionCall",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 635,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "RequestAnimationFrame",
+      "ph": "I",
+      "pid": 60346,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "SetLayerTreeId",
+      "ph": "I",
+      "pid": 60346,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "PrePaint",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 32,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "Layerize",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 2,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "FireAnimationFrame",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 666,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "FunctionCall",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 649,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "RequestAnimationFrame",
+      "ph": "I",
+      "pid": 60346,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "SetLayerTreeId",
+      "ph": "I",
+      "pid": 60346,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "PrePaint",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 45,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "Layerize",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 2,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "FireAnimationFrame",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 690,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "FunctionCall",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 670,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "RequestAnimationFrame",
+      "ph": "I",
+      "pid": 60346,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "SetLayerTreeId",
+      "ph": "I",
+      "pid": 60346,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "PrePaint",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 31,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    },
+    {
+      "name": "Layerize",
+      "ph": "X",
+      "pid": 60346,
+      "dur": 2,
+      "args": {
+        "data": {
+          "frame": "9CFF3E74A77AE9F503BE69AE719D6B3D"
+        }
+      }
+    }
+  ],
+  "targets": [
+    {
+      "targetId": "9CFF3E74A77AE9F503BE69AE719D6B3D",
+      "type": "page",
+      "browserContextId": "D785434B5892C2E7F15CB3177CC73EE7",
+      "url": "http://127.0.0.1:49615/"
+    }
+  ],
+  "inventory": [
+    {
+      "id": "7B136D1A-5DF7-4FD0-936B-36B8E546E46C",
+      "profiles": [
+        {
+          "name": "Alpha",
+          "index": 1,
+          "tabs": [
+            {
+              "id": "canvas-tab",
+              "url": "http://127.0.0.1:49615/"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "registry": [],
+  "before": [
+    {
+      "type": "renderer",
+      "id": 60346,
+      "cpuTime": 1.508053
+    }
+  ],
+  "after": [
+    {
+      "type": "renderer",
+      "id": 60346,
+      "cpuTime": 1.532213
+    }
+  ]
+}

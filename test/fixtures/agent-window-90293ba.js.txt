@@ -1,0 +1,233 @@
+import { observed } from "./toollog.js";
+import { CdpCommandNotSentError } from "./cdp.js";
+import { trackCreation } from "./creation.js";
+import { inventoryCall, throwIfCancelled, withinCall } from "./inventory-context.js";
+import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { findDiaProfiles } from "./dia.js";
+import { resolveProfileContexts } from "./cdp.js";
+import { assertProfileNotClosing, claimRecoveredWindow, closeRecoveredSeed } from "./windows.js";
+import { matchAgentSeed } from "./window-match.js";
+
+export function createAgentWindowFactory({ readInventory, readRegistry, sweepAgentWindows,
+  closeDiaWindow, createWindowTarget, closeTarget, getBrowserTargets, registerWindow, registerPendingWindow, unregisterPendingWindow, unregisterWindow = () => {}, resolvePendingWindows, getWindowForTarget, wait = delay, attempts = Infinity, pollTimeoutMs = 15_000, now = () => performance.now() }) {
+  return async function createAgentWindow({ profileName, label = "", keepOpen = false }) {
+    const diagnostics = { profile: profileName, attempts: 0, pollMs: 0, inventoryReadMinMs: 0, inventoryReadMaxMs: 0, beforeWindows: 0, beforeTabs: 0, afterWindows: 0, afterTabs: 0, matchMethod: "none", cleanup: "not_needed", polls: [] };
+    const ids = {};
+    return observed("windows", "window.create", async () => {
+      const counts = inventory => {
+        const rows = inventory.flatMap(window => window.profiles.filter(profile => profile.name === profileName).map(profile => ({ window, profile })));
+        return { windows: rows.length, tabs: new Set(rows.flatMap(row => row.profile.tabs.map(tab => tab.id))).size };
+      };
+      let { inventory } = await withinCall(readInventory({ retry: true }));
+      throwIfCancelled();
+      const before = counts(inventory);
+      Object.assign(diagnostics, { beforeWindows: before.windows, beforeTabs: before.tabs, afterWindows: before.windows, afterTabs: before.tabs });
+      let registry = readRegistry();
+      assertProfileNotClosing(profileName, registry);
+      const resolved = resolvePendingWindows ? await withinCall(resolvePendingWindows(inventory, registry, { targets: getBrowserTargets, getWindowForTarget, register: registerWindow, unregisterPending: unregisterPendingWindow, refreshRegistry: readRegistry })) : { registry };
+      registry = resolved.registry;
+      assertProfileNotClosing(profileName, readRegistry());
+      const adopted = claimRecoveredWindow(profileName, inventory, { read: readRegistry, register: registerWindow });
+      if (adopted) {
+        diagnostics.matchMethod = "adopted";
+        Object.assign(ids, { windowId: adopted.windowId, targetId: adopted.seedTargetId });
+        // Recovery borrows an existing window; only the new tab's creation
+        // tracker may clean up on failure, never the recovered page or its peers.
+        const creation = { resource: { identity: { windowId: adopted.windowId, seed: adopted.seed, seedTargetId: adopted.seedTargetId } }, close: async () => { throw new Error("Recovered agent window preserved"); } };
+        return { windowId: adopted.windowId, seedTargetId: adopted.seedTargetId, swept: [], creation, adopted: true,
+          closeSeed: () => closeRecoveredSeed(adopted, { targets: getBrowserTargets, closeTarget }) };
+      }
+      if (registry.some(entry => entry.pending && entry.pid === process.pid && entry.profileName === profileName)) throw new Error("Unresolved agent window for this session/profile; recorded as an agent window (pending); do not repeat window creation blindly");
+      if (!findDiaProfiles(inventory, profileName).length) throw new Error(`Unknown Dia profile: ${profileName}`);
+      const swept = await sweepAgentWindows({ windows: inventory, registry, close: closeDiaWindow, targets: getBrowserTargets, closeTarget, register: registerWindow, unregister: unregisterWindow, unregisterPending: unregisterPendingWindow, refreshRegistry: readRegistry, readWindows: async () => (await withinCall(readInventory({ retry: true }))).inventory }).catch(() => []);
+      throwIfCancelled();
+      // Orphan cleanup can close windows and tabs. Recovery must compare against
+      // the native state immediately before this creation, after those mutations.
+      inventory = (await withinCall(readInventory({ retry: true }))).inventory;
+      const baseline = counts(inventory);
+      Object.assign(diagnostics, { beforeWindows: baseline.windows, beforeTabs: baseline.tabs, afterWindows: baseline.windows, afterTabs: baseline.tabs });
+      const seed = `about:blank#dia-agent-window-${randomUUID()}`;
+      const beforeTargets = await withinCall(getBrowserTargets());
+      const seedProfiles = [...new Map(resolveProfileContexts(inventory, beforeTargets).filter(profile => profile.mappingStatus === "mapped").map(profile => [profile.profile, { profile: profile.profile, browserContextId: profile.browserContextId }])).values()];
+      const pending = registerPendingWindow(seed, { label, profileName, keepOpen, beforeWindowIds: inventory.map(window => window.id), beforeTabsByWindow: inventory.map(window => ({ id: window.id, tabIds: [...new Set(window.profiles.flatMap(profile => profile.tabs.map(tab => tab.id)))] })), beforeTabIds: [...new Set(inventory.flatMap(window => window.profiles.flatMap(profile => profile.tabs.map(tab => tab.id))))], beforeTargetIds: beforeTargets.map(target => target.targetId), seedProfiles });
+      const preserveRecovery = () => {
+        const recovered = readRegistry().find(entry => !entry.pending && entry.recoveredFromPending && entry.seed === seed && entry.pid === pending.pid);
+        if (recovered) {
+          if (!recovered.adopted) registerPendingWindow(seed, { ...recovered, seedTargetId: recovered.seedTargetId || creation.resource.identity.seedTargetId });
+          creation.resource.borrowed = true;
+          Object.assign(creation.resource.identity, { windowId: recovered.windowId, ownership: "recorded as an agent window; recovered window preserved" });
+        }
+        return recovered;
+      };
+      let seedClose;
+      const closeSeed = () => seedClose ||= (async () => {
+        const targetId = creation.resource.identity.seedTargetId;
+        const target = (await getBrowserTargets()).find(target => target.targetId === targetId);
+        if (creation.resource.borrowed || preserveRecovery()) throw new Error("Recovered agent window preserved");
+        if (target && target.url !== seed) throw new Error("Agent seed has navigated; page preserved");
+        const result = await observed("tabs", "tab.close", () => closeTarget(targetId), { ids: { targetId } });
+        if (result?.success === false) throw new Error("Seed target was not closed");
+      })();
+      let creationStarted = false;
+      const creation = trackCreation(async () => {
+        creationStarted = true;
+        try { return await createWindowTarget(seed); }
+        catch (error) {
+          // Observe the original result even after the tool's outer deadline. An
+          // explicit pre-send failure is proof that this seed cannot exist.
+          if (error instanceof CdpCommandNotSentError) {
+            unregisterPendingWindow(seed);
+            creation.resource.identity.ownership = "creation not sent; pending ownership cleared";
+          }
+          throw error;
+        }
+      }, {
+        kind: "agent window", identity: { seed, ownership: "recorded as an agent window (pending)" },
+        identify: result => {
+          const identity = { seedTargetId: result.targetId };
+          Object.assign(creation.resource.identity, identity);
+          registerPendingWindow(seed, { ...pending, ...identity });
+          return identity;
+        },
+        cleanup: async identity => {
+          if (creation.resource.borrowed || preserveRecovery()) throw new Error("Recovered agent window preserved");
+          // A cleanup request can stall until this process exits. Record recovery
+          // identity before sending it, rather than waiting for a rejection.
+          registerPendingWindow(seed, { ...pending, seedTargetId: identity.seedTargetId });
+          identity.ownership = "recorded as an agent window (pending)";
+          try {
+            if (identity.windowId) {
+              try {
+                const owner = readRegistry().find(entry => !entry.pending && entry.windowId === identity.windowId) || pending;
+                // Cancellation can return the caller while the native close is
+                // still running. Recovery must stay blocked until it settles.
+                try {
+                  registerWindow(identity.windowId, { ...owner, seed, seedTargetId: identity.seedTargetId, closing: true });
+                  registerPendingWindow(seed, { ...pending, seedTargetId: identity.seedTargetId, windowId: identity.windowId, closing: true });
+                  await observed("windows", "window.close", () => closeDiaWindow(identity.windowId), { ids: { windowId: identity.windowId } });
+                } catch (error) {
+                  const current = readRegistry().find(entry => !entry.pending && entry.windowId === identity.windowId);
+                  if (current?.closing && current.pid === owner.pid && current.createdAt === owner.createdAt) registerWindow(identity.windowId, { ...current, closing: false });
+                  registerPendingWindow(seed, { ...pending, seedTargetId: identity.seedTargetId, closing: false });
+                  throw error;
+                }
+                unregisterWindow(identity.windowId); unregisterPendingWindow(seed); return;
+              }
+              catch (error) { if (creation.resource.profileTabStarted) throw error; }
+            }
+            await closeSeed();
+            // Cleanup outlives the caller's deadline; the reader keeps its own
+            // bounded scripting timeouts while confirming whether the window survived.
+            const remaining = (await inventoryCall.run({ ...inventoryCall.getStore(), signal: undefined }, () => readInventory({ retry: true }))).inventory;
+            if (identity.windowId) {
+              if (remaining.some(window => window.id === identity.windowId)) {
+                registerWindow(identity.windowId, { ...pending, seed, seedTargetId: identity.seedTargetId, recoveredFromPending: true });
+                throw new Error("Seed closed but agent window still contains tabs; ownership retained");
+              }
+              unregisterWindow(identity.windowId);
+            } else if (remaining.some(window => !inventory.some(original => original.id === window.id))) {
+              throw new Error("Seed closed but a new window remains; pending ownership retained");
+            }
+            unregisterPendingWindow(seed);
+          } catch (error) {
+            if (creation.resource.borrowed || preserveRecovery()) throw error;
+            // Another bridge may already have promoted the seed. Restore pending
+            // identity so its next sweep rechecks navigation before closing it.
+            registerPendingWindow(seed, { ...pending, seedTargetId: identity.seedTargetId });
+            identity.ownership = "recorded as an agent window (pending)";
+            throw error;
+          }
+        }
+      });
+      let created;
+      let window;
+      try {
+        created = await creation.result;
+        ids.targetId = created.targetId;
+        throwIfCancelled();
+        // This inventory read is after CDP created the window. Only the read can be
+        // retried; closing the sole seed target also closes an unidentified window.
+        const started = now();
+        let lastInventory = inventory;
+        let target;
+        for (let attempt = 0; attempt < attempts; attempt++) {
+          const readStarted = now();
+          try {
+            const state = await withinCall(readInventory({ retry: true }));
+            lastInventory = state.inventory;
+          } finally {
+            const readMs = now() - readStarted;
+            diagnostics.attempts++;
+            diagnostics.inventoryReadMinMs = diagnostics.attempts === 1 ? readMs : Math.min(diagnostics.inventoryReadMinMs, readMs);
+            diagnostics.inventoryReadMaxMs = Math.max(diagnostics.inventoryReadMaxMs, readMs);
+            diagnostics.pollMs = now() - started;
+            const after = counts(lastInventory);
+            Object.assign(diagnostics, { afterWindows: after.windows, afterTabs: after.tabs });
+            diagnostics.polls.push({ readMs, windows: after.windows, tabs: after.tabs });
+          }
+          const pages = await withinCall(getBrowserTargets());
+          target = pages.find(target => target.targetId === created.targetId);
+          const match = await withinCall(matchAgentSeed(lastInventory, { ...pending, seed, seedTargetId: created.targetId }, pages, getWindowForTarget)).catch(() => ({ matches: [], method: "none" }));
+          throwIfCancelled();
+          if (match.matches.length === 1) { window = match.matches[0].window; diagnostics.matchMethod = match.method; break; }
+          if (now() - started >= pollTimeoutMs || attempt + 1 >= attempts) break;
+          await withinCall(wait(Math.min(150 * 2 ** Math.min(attempt, 3), 1000, pollTimeoutMs - (now() - started))));
+        }
+        diagnostics.pollMs = now() - started;
+        if (!window) {
+          target = (await withinCall(getBrowserTargets())).find(target => target.targetId === created.targetId);
+          const newWindows = lastInventory.filter(window => !inventory.some(original => original.id === window.id));
+          const seedInExistingWindow = lastInventory.some(window => inventory.some(original => original.id === window.id) && window.profiles.some(profile => profile.tabs.some(tab => tab.url === seed)));
+          diagnostics.diagnosis = seedInExistingWindow ? "seed_in_preexisting_window" : newWindows.length === 0 ? "target_without_native_window" : newWindows.length > 1 ? "ambiguous_native_windows" : "unresolved_seed_identity";
+          const newTabs = newWindows.flatMap(window => window.profiles.flatMap(profile => profile.tabs.filter(tab => !pending.beforeTabIds?.includes(tab.id))));
+          diagnostics.seedSeenAs = newTabs.length !== 1 ? "unknown" : ["", "about:blank", "missing value"].includes(newTabs[0].url ?? "") ? (newTabs[0].url || "empty") : "other";
+          diagnostics.seedState = target ? target.url === seed ? "seed" : "navigated" : "gone";
+          diagnostics.seedUrl = target?.url;
+          diagnostics.seedBrowserContextId = target?.browserContextId;
+          diagnostics.cleanup = "pending_preserved";
+          throw new Error(`Dia opened a new window over CDP, but it did not appear in the native window list (polls=${diagnostics.attempts} pollMs=${Math.round(diagnostics.pollMs)} inventoryWindows=${diagnostics.afterWindows} inventoryTabs=${diagnostics.afterTabs} match=none diagnosis=${diagnostics.diagnosis} seedSeenAs=${JSON.stringify(diagnostics.seedSeenAs)} seedState=${diagnostics.seedState}); recorded as an agent window (pending); do not repeat window creation blindly`);
+        }
+        throwIfCancelled();
+        const current = readRegistry().find(entry => !entry.pending && entry.windowId === window.id);
+        if (current && (current.pid !== pending.pid || current.createdAt !== pending.createdAt)) {
+          diagnostics.cleanup = "pending_preserved";
+          throw new Error("Matched window has conflicting agent ownership; do not repeat window creation blindly");
+        }
+        if (current?.recoveredFromPending) {
+          preserveRecovery();
+          diagnostics.cleanup = "recovered_preserved";
+          if (current.adopted) throw new Error("Agent window already adopted by a concurrent call; recovered agent window preserved; do not repeat window creation blindly");
+          const adopted = claimRecoveredWindow(profileName, [window], { read: readRegistry, register: registerWindow });
+          if (!adopted) throw new Error("Recovered agent window could not be claimed; do not repeat window creation blindly");
+          diagnostics.matchMethod = "adopted";
+          unregisterPendingWindow(seed);
+          return { windowId: window.id, seedTargetId: created.targetId, swept, creation, adopted: true,
+            closeSeed: () => closeRecoveredSeed(adopted, { targets: getBrowserTargets, closeTarget }) };
+        }
+        ids.windowId = window.id;
+        Object.assign(creation.resource.identity, { windowId: window.id });
+        registerWindow(window.id, pending);
+        unregisterPendingWindow(seed);
+        creation.resource.identity.ownership = "recorded as an agent window";
+        return { windowId: window.id, seedTargetId: created.targetId, swept, creation, closeSeed };
+      } catch (error) {
+        if (!created && (!creationStarted || error instanceof CdpCommandNotSentError)) {
+          unregisterPendingWindow(seed);
+          throw error;
+        }
+        if (creation.resource.borrowed || preserveRecovery()) {
+          diagnostics.cleanup = "recovered_preserved";
+          throw new Error(`${error.message}; recovered agent window preserved; recorded as an agent window; do not repeat window creation blindly`, { cause: error });
+        }
+        if (diagnostics.cleanup === "pending_preserved") throw error;
+        // A send attempt can have created a window even if the response was lost.
+        if (!created) { diagnostics.cleanup = "pending_preserved"; throw new Error(`${error.message}; seed=${seed}; recorded as an agent window (pending); do not repeat window creation blindly`, { cause: error }); }
+        diagnostics.cleanup = "failed";
+        try { await creation.close(); diagnostics.cleanup = "closed"; }
+        catch (_) { throw new Error(`${error.message}; agent window cleanup failed (seedTargetId=${created.targetId}, seed=${seed}); recorded as an agent window (pending); do not repeat window creation blindly`, { cause: error }); }
+        throw new Error(`${error.message}; agent window closed`, { cause: error });
+      }
+    }, { ids, props: diagnostics });
+  };
+}

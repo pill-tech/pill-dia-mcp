@@ -1,0 +1,224 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { PassThrough } from 'node:stream';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { runOsascript } from '../src/dia.js';
+import { createInventoryReader } from '../src/inventory.js';
+import { createToolLogger, instrumentTools, logContext, safeLine } from '../src/toollog.js';
+import { scriptFailureMetadata } from '../src/osascript-metadata.js';
+import { logReport } from '../src/log-report.js';
+
+const sentinel = 'PRIVATE_STDERR_SCRIPT_URL_COOKIE_SENTINEL';
+for (const [number, errorClass] of [[-600, 'app_not_running'], [-609, 'app_not_running'], [-1728, 'no_such_window'], [-1719, 'no_such_window'], [-1712, 'apple_event_timeout'], [-2740, 'script_syntax'], [-2741, 'script_syntax'], [-2752, 'script_syntax'], [-2753, 'script_syntax'], [-2760, 'script_syntax'], [-1743, 'permission_denied'], [-10004, 'permission_denied'], [-123456, 'other']]) {
+  test(`native failure ${number}: ${errorClass}, metadata only`, async () => {
+    const lines = [];
+    const failure = Object.assign(new Error(sentinel), { code: 1, signal: null, stderr: `${sentinel}: execution error: ${sentinel} (${number})\n` });
+    await logContext.run({ write: value => lines.push(safeLine(value)) }, async () => {
+      await assert.rejects(runOsascript(['-e', sentinel], 1024, 100, sentinel, async () => { throw failure; }, 'close'), error => {
+        assert.equal(error.step, 'close'); assert.equal(error.errorClass, errorClass); return true;
+      });
+    });
+    assert.equal(lines.length, 1);
+    const { dispatchedAt, inFlightProcess, inFlightMachine, caller, screenLocked, ...failureProps } = lines[0].props;
+    assert.deepEqual(failureProps, { exitCode: 1, signal: null, errorNumber: errorClass === 'other' ? null : number, errorClass, step: 'close', killPath: null, killLagMs: null, ...(errorClass === 'other' ? { errorName: 'Error', errorCode: 1 } : {}) });
+    if (errorClass === 'apple_event_timeout') assert.ok(screenLocked === null || typeof screenLocked === 'boolean');
+    else assert.equal(screenLocked, undefined);
+    assert.ok(Number.isFinite(Date.parse(dispatchedAt))); assert.equal(inFlightProcess, 1);
+    assert.ok(inFlightMachine >= 1); assert.equal(caller, 'other');
+    assert.doesNotMatch(JSON.stringify(lines), new RegExp(sentinel));
+  });
+}
+
+for (const mode of ['outer_deadline', 'child_timeout']) test(`native ${mode} keeps streamed step and last inventory counts`, async t => {
+  const lines = [], stderr = new PassThrough();
+  await createInventoryReader({ read: async () => [{ id: '1', profiles: [{ tabs: [{ id: '2' }, { id: '2' }] }, { tabs: [{ id: '3' }] }] }] })();
+  let ready, rejectChild;
+  const started = new Promise(resolve => { ready = resolve; });
+  const execute = () => {
+    const pending = new Promise((_, reject) => { rejectChild = reject; }); pending.child = { stderr };
+    queueMicrotask(() => {
+      stderr.write(`${sentinel}\nDIA_SCRIPT_ST`); stderr.write('EP:execute\n');
+      ready();
+    });
+    return pending;
+  };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = logContext.run({ write: value => lines.push(safeLine(value)) }, () => runOsascript([], 1024, 100, 'execute', execute, 'find_tab'));
+  const rejected = assert.rejects(pending, error => {
+    assert.equal(error.step, 'execute'); assert.equal(error.windowCount, 1); assert.equal(error.tabCount, 2);
+    assert.equal(error.errorClass, 'apple_event_timeout'); return /osascript timed out/.test(error.message);
+  });
+  await started;
+  if (mode === 'outer_deadline') t.mock.timers.tick(1101);
+  else rejectChild(Object.assign(new Error(sentinel), { killed: true, signal: 'SIGKILL' }));
+  await rejected;
+  const line = lines.find(line => line.name === 'osascript.call');
+  assert.equal(line.props.step, 'execute'); assert.equal(line.props.windowCount, 1); assert.equal(line.props.tabCount, 2);
+  assert.equal(line.error.tag, 'osascript_timeout'); assert.equal(line.props.errorNumber, null);
+  assert.doesNotMatch(JSON.stringify(lines), new RegExp(sentinel));
+  assert.equal(stderr.listenerCount('data'), 0);
+});
+
+test('metadata allow-list rejects arbitrary values and error numbers', () => {
+  const line = safeLine({ component: 'osascript', kind: 'error', name: 'osascript.call', props: {
+    step: sentinel, errorClass: sentinel, signal: sentinel, errorNumber: -123456, stderr: sentinel, source: sentinel
+  } });
+  assert.equal(line.props, undefined);
+});
+
+for (const [stderr, number, errorClass] of [
+  [`execution error: SyntaxError: ${sentinel} (-2700)`, -2700, 'script_syntax'],
+  [`execution error: Error: ${sentinel} (-2700)`, -2700, 'other'],
+  [`execution error: ${sentinel} (-1728)\r\n`, -1728, 'no_such_window'],
+  [`${sentinel} (-1728) trailing text`, null, 'other'],
+  [`${sentinel} (-123456)`, null, 'other'],
+  [undefined, null, 'other']
+]) test(`stderr diagnostic shape: ${String(stderr)}`, () => {
+  const metadata = scriptFailureMetadata({ stderr }, 'find_tab');
+  assert.equal(metadata.errorNumber, number); assert.equal(metadata.errorClass, errorClass);
+  assert.doesNotMatch(JSON.stringify(metadata), new RegExp(sentinel));
+});
+
+test('forced failure writes only metadata to a temp log and reports a resolved window-close', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'dia-native-failure-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const day = '2026-11-13', logger = createToolLogger({ dir, now: () => new Date(`${day}T00:01:00Z`) });
+  t.after(() => logger.close());
+  const handlers = new Map();
+  const server = instrumentTools({ tool: (name, _d, _s, handler) => handlers.set(name, handler) }, {
+    write: logger, resolveProfile: () => ({ profile: 'Alpha', profileSource: 'registry' })
+  });
+  server.tool('dia_window_close', '', {}, () => runOsascript(['-e', sentinel], 1024, 100, sentinel,
+    async () => { throw Object.assign(Error(sentinel), { code: 1, stderr: `${sentinel} (-1728)` }); }, 'close'));
+  await assert.rejects(handlers.get('dia_window_close')({ windowId: '100' }));
+  const raw = readFileSync(join(dir, `${day}.ndjson`), 'utf8');
+  assert.doesNotMatch(raw, new RegExp(sentinel));
+  const lines = raw.trim().split('\n').map(JSON.parse);
+  assert.equal(lines.length, 2);
+  for (const line of lines) {
+    assert.equal(line.props.errorClass, 'no_such_window'); assert.equal(line.props.errorNumber, -1728); assert.equal(line.props.step, 'close');
+  }
+  const report = JSON.parse(await logReport(['--day', day, '--origin', 'all', '--json'], dir));
+  assert.equal(report.unresolvedProfileFailures, 0); assert.equal(report.calls.failed, 1);
+  assert.equal(report.errorDetails[0].count, 1);
+  assert.equal(report.errorWrappers[0].causeErrorClass, 'no_such_window');
+});
+
+for (const [reason, code, retried, skipped] of [[null, null, false, false], ['identity_changed', null, true, false], ['identity_changed', null, false, true], ['unsupported_shape', -1700, false, false], ['native_timeout', -1712, false, false], ['native_error', -1728, true, false]]) {
+  for (const failed of [false, true]) test(`bulk metadata streams through ${failed ? 'failure' : 'success'}: ${reason}`, async () => {
+    const lines = [], stderr = new PassThrough();
+    const marker = 'DIA_BULK_METADATA:' + JSON.stringify({ fallbackReason: reason, nativeCode: code, bulkRetried: retried, bulkFirstMs: 5012, bulkRetrySkipped: skipped, private: sentinel }) + '\n';
+    const execute = () => {
+      const result = new Promise((resolve, reject) => queueMicrotask(() => {
+        stderr.write(marker.slice(0, 12)); stderr.write(marker.slice(12));
+        if (failed) reject(Object.assign(new Error(sentinel), { stderr: 'execution error: bulk_failed:' + reason + ' (-2700)', code: 1 }));
+        else resolve({ stdout: '[]', stderr: marker });
+      })); result.child = { stderr }; return result;
+    };
+    await logContext.run({ write: line => lines.push(safeLine(line)) }, async () => {
+      const promise = runOsascript([], 1024, 100, 'read profile inventory', execute, 'bulk_read');
+      const check = value => { assert.equal(value.fallbackReason, reason); assert.equal(value.bulkRetried, retried); assert.equal(value.nativeCode, code); assert.equal(value.bulkFirstMs, 5012); assert.equal(value.bulkRetrySkipped, skipped); return true; };
+      if (failed) await assert.rejects(promise, check); else check(await promise);
+    });
+    const props = lines[0].props;
+    assert.equal(props.fallbackReason, reason); assert.equal(props.nativeCode, code); assert.equal(props.bulkRetried, retried);
+    assert.equal(props.bulkFirstMs, 5012); assert.equal(props.bulkRetrySkipped, skipped);
+    assert.ok(props.dispatchedAt); assert.equal(props.inFlightProcess, 1); assert.equal(props.caller, 'other');
+    assert.doesNotMatch(JSON.stringify(lines), new RegExp(sentinel));
+    assert.equal(stderr.listenerCount('data'), 0);
+  });
+}
+
+for (const body of ['{', JSON.stringify({ fallbackReason: sentinel, bulkRetried: true, nativeCode: -1712 }),
+  JSON.stringify({ fallbackReason: 'native_error', extra: 'x'.repeat(300) })]) test(`unknown/malformed/oversized bulk marker is ignored (${body.length})`, async () => {
+  const lines = [];
+  await logContext.run({ write: line => lines.push(safeLine(line)) }, () => runOsascript([], 1024, 100, 'read profile inventory',
+    async () => ({ stdout: '[]', stderr: `DIA_BULK_METADATA:${body}\n` }), 'bulk_read'));
+  assert.equal(lines[0].props.fallbackReason, null); assert.equal(lines[0].props.bulkRetried, false); assert.equal(lines[0].props.nativeCode, null);
+  assert.equal(lines[0].props.bulkFirstMs, null); assert.equal(lines[0].props.bulkRetrySkipped, false);
+  assert.doesNotMatch(JSON.stringify(lines), new RegExp(sentinel));
+});
+
+for (const nativeCode of [sentinel, 1.5, 2147483648, -2147483649, NaN, Infinity, {}, null]) test(`bulk nativeCode boundary ${String(nativeCode)}`, () => {
+  const line = safeLine({ component: 'inventory', kind: 'perf', name: 'inventory.read', props: { fallbackReason: 'native_error', nativeCode, bulkRetried: sentinel } });
+  assert.equal(line.props.nativeCode, null); assert.equal(line.props.bulkRetried, false);
+  assert.doesNotMatch(JSON.stringify(line), new RegExp(sentinel));
+});
+
+test('inventory.read gets fallback metadata on both fresh results and native failures', async () => {
+  const lines = [], metadata = { fallbackReason: 'identity_changed', bulkRetried: true, nativeCode: null, bulkFirstMs: 1234, bulkRetrySkipped: false };
+  let fail = false;
+  const read = createInventoryReader({ file: null, read: async () => {
+    if (fail) throw Object.assign(new Error('Unable to read profile inventory through Dia scripting: bulk_failed:identity_changed'), { fallbackReason: 'identity_changed', bulkRetried: false, nativeCode: null, bulkFirstMs: 6000, bulkRetrySkipped: true });
+    return Object.assign([], metadata);
+  }, log() {} });
+  await logContext.run({ write: line => lines.push(safeLine(line)) }, async () => { await read(); fail = true; await assert.rejects(read()); });
+  const reads = lines.filter(line => line.name === 'inventory.read'); assert.equal(reads.length, 2);
+  assert.equal(reads[0].props.fallbackReason, 'identity_changed'); assert.equal(reads[0].props.bulkRetried, true);
+  assert.equal(reads[0].props.bulkFirstMs, 1234); assert.equal(reads[0].props.bulkRetrySkipped, false);
+  assert.equal(reads[1].props.fallbackReason, 'identity_changed'); assert.equal(reads[1].props.nativeCode, null);
+  assert.equal(reads[1].props.bulkFirstMs, 6000); assert.equal(reads[1].props.bulkRetrySkipped, true);
+});
+
+for (const bulkFirstMs of [sentinel, '5000', -1, 1.5, 2147483648, NaN, Infinity, {}, null]) {
+  test(`first bulk duration rejects nonnumeric/out-of-range metadata: ${String(bulkFirstMs)}`, async () => {
+    const props = { fallbackReason: null, bulkFirstMs, bulkRetrySkipped: sentinel };
+    for (const name of ['inventory.read', 'osascript.call']) {
+      const line = safeLine({ component: 'inventory', kind: 'perf', name, props });
+      assert.equal(line.props.bulkFirstMs, null); assert.equal(line.props.bulkRetrySkipped, false);
+      assert.doesNotMatch(JSON.stringify(line), new RegExp(sentinel));
+    }
+    const value = await runOsascript([], 1024, 100, 'read profile inventory',
+      async () => ({ stdout: '[]', stderr: `DIA_BULK_METADATA:${JSON.stringify(props)}\n` }), 'bulk_read');
+    assert.equal(value.bulkFirstMs, null); assert.equal(value.bulkRetrySkipped, false);
+  });
+}
+
+for (const bulkFirstMs of [0, 5000, 2147483647]) test(`first bulk duration accepts integer boundary ${bulkFirstMs}`, () => {
+  const line = safeLine({ component: 'inventory', kind: 'perf', name: 'inventory.read', props: { fallbackReason: null, bulkFirstMs, bulkRetrySkipped: true } });
+  assert.equal(line.props.bulkFirstMs, bulkFirstMs); assert.equal(line.props.bulkRetrySkipped, true);
+});
+
+for (const retryStarted of [false, true]) test(`bulk deadline keeps first duration only after it finishes (retry ${retryStarted})`, async t => {
+  const stderr = new PassThrough(), lines = [];
+  let ready;
+  const reached = new Promise(resolve => { ready = resolve; });
+  const execute = () => {
+    const pending = new Promise(() => {}); pending.child = { stderr };
+    queueMicrotask(() => {
+      if (retryStarted) stderr.write('DIA_BULK_METADATA:{"fallbackReason":"identity_changed","nativeCode":null,"bulkRetried":true,"bulkFirstMs":4500,"bulkRetrySkipped":false}\n');
+      ready();
+    });
+    return pending;
+  };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const read = createInventoryReader({ file: null, log() {}, read: () => runOsascript([], 1024, 100, 'read profile inventory', execute, 'bulk_read') });
+  const pending = logContext.run({ write: line => lines.push(safeLine(line)) }, () => read());
+  const rejected = assert.rejects(pending, error => error.bulkFirstMs === (retryStarted ? 4500 : null));
+  await reached; t.mock.timers.tick(1101); await rejected;
+  for (const name of ['osascript.call', 'inventory.read']) {
+    const props = lines.find(line => line.name === name).props;
+    assert.equal(props.bulkFirstMs, retryStarted ? 4500 : null); assert.equal(props.bulkRetrySkipped, false);
+    assert.equal(props.bulkRetried, retryStarted); assert.equal(props.step, 'bulk_read');
+  }
+  assert.equal(stderr.listenerCount('data'), 0);
+});
+
+test('bulk outer deadline preserves streamed fallback reason without waiting for the child', async t => {
+  const stderr = new PassThrough(), lines = [];
+  let ready;
+  const reached = new Promise(resolve => { ready = resolve; });
+  const execute = () => {
+    const pending = new Promise(() => {}); pending.child = { stderr };
+    queueMicrotask(() => { stderr.write('DIA_BULK_METADATA:{"fallbackReason":"unsupported_shape","nativeCode":-1700,"bulkRetried":false}\nDIA_SCRIPT_STEP:inventory_walk\n'); ready(); });
+    return pending;
+  };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = logContext.run({ write: line => lines.push(safeLine(line)) }, () => runOsascript([], 1024, 100, 'read profile inventory', execute, 'bulk_read'));
+  const rejected = assert.rejects(pending, error => error.fallbackReason === 'unsupported_shape' && error.nativeCode === -1700 && error.step === 'inventory_walk');
+  await reached; t.mock.timers.tick(1101); await rejected;
+  assert.equal(lines[0].props.fallbackReason, 'unsupported_shape'); assert.equal(lines[0].props.nativeCode, -1700);
+  assert.equal(stderr.listenerCount('data'), 0);
+});

@@ -1,0 +1,186 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, utimesSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import * as windows from '../src/windows.js';
+import { completeInventory, reopenTabs, observeWindows, reconcileGoneWindows, recentlyGone, goneRecords, restartEvidence } from '../src/gone-windows.js';
+import { createWindowSweeper } from '../src/window-sweep.js';
+import { createWindowLifecycle } from '../src/window-lifecycle.js';
+import { createBridge } from '../src/server.js';
+import { safeLine } from '../src/toollog.js';
+import { summarizeDay } from '../src/log-rollup.js';
+import { formatReport } from '../src/log-report.js';
+
+const now = Date.now(), seen = now - 3_600_000, createdAt = new Date(seen - 60_000).toISOString();
+const page = { id: 'A123', profiles: [{ name: 'Alpha', tabs: [{ id: 'tab', url: 'https://example.test/capture?token=hidden', title: 'Capture' }] }] };
+function fixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'dia-gone-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const register = (id = page.id, args = {}) => {
+    const entry = windows.registerWindow(id, { dir, pid: process.pid, createdAt, keepOpen: true, profileName: 'Alpha', label: 'capture', ...args });
+    utimesSync(join(dir, `${id}.json`), new Date(seen), new Date(seen));
+    return entry;
+  };
+  register();
+  const logs = [], read = () => windows.readRegistry(dir), unregister = id => windows.unregisterWindow(id, dir);
+  return { dir, register, logs, read, unregister, options: { dir, now, read, unregister,
+    evidence: async () => ({}), log: options => logs.push(safeLine({ component: 'windows', kind: 'event', name: 'window.gone', ...options })) } };
+}
+
+for (const [cause, facts] of [
+  ['host_rebooted', { bootTime: seen + 1000, diaStartTime: seen + 2000 }],
+  ['dia_restarted', { bootTime: seen - 1000, diaStartTime: seen + 2000 }],
+  ['dia_restarted', { diaStartTime: seen - 1000, relaunchedAt: seen + 2000 }],
+  ['closed_outside_bridge', { bootTime: seen - 2000, diaStartTime: seen - 1000 }]
+]) test(`missing keepOpen window becomes ${cause}, once, and both tools expose recovery`, async t => {
+  const f = fixture(t);
+  observeWindows([page], { dir: f.dir, now: seen });
+  const sweep = createWindowSweeper({ dir: f.dir, now: () => now, readRegistry: f.read, unregister: f.unregister,
+    readInventory: async () => ({ inventory: [] }), targets: async () => [], sweepAgentWindows: windows.sweepAgentWindows,
+    goneEvidence: async () => facts, logger: input => f.logs.push(safeLine(input)) });
+  await sweep.run('startup'); await sweep.run('create'); await sweep.stop();
+  assert.deepEqual(f.read(), []);
+  assert.equal(existsSync(join(f.dir, `${page.id}.json`)), false);
+  const [gone] = goneRecords(f.dir);
+  assert.equal(gone.cause, cause); assert.equal(gone.lastSeenAt, new Date(seen).toISOString());
+  assert.deepEqual(gone.tabs, [{ url: 'https://example.test/capture', title: 'Capture' }]);
+  assert.equal(statSync(join(f.dir, `gone-${page.id}.state`)).mode & 0o777, 0o600);
+  const event = f.logs.filter(line => line?.name === 'window.gone');
+  assert.equal(event.length, 1); assert.equal(event[0].props.cause, cause); assert.equal(event[0].ids.ownerPid, process.pid);
+  assert.equal(JSON.stringify(event).includes('example.test'), false);
+  const handlers = new Map();
+  const bridge = createBridge({ server: { tool: (name, _description, _schema, fn) => handlers.set(name, fn) }, logger: () => {},
+    readInventory: async () => ({ inventory: [] }), windows: { readRegistry: f.read }, sweepOptions: { dir: f.dir },
+    cdp: { getBrowserTargets: async () => [], getVersion: async () => ({}), getBrowserContexts: async () => [] } });
+  t.after(() => bridge.stopSweeps());
+  for (const tool of ['dia_windows', 'dia_profiles']) {
+    const reply = await handlers.get(tool)({}); assert.equal(reply.isError, undefined, reply.content[0].text);
+    const result = JSON.parse(reply.content[0].text);
+    assert.equal(result.recentlyGone[0].cause, cause); assert.match(result.recentlyGone[0].note, /Reopen with dia_window_create/);
+    assert.deepEqual(result.recentlyGone[0].tabs, gone.tabs);
+    if (cause === 'host_rebooted') assert.match(result.recentlyGone[0].note, /Mac rebooted.*Dia did not restore/);
+  }
+});
+
+for (const [shape, state] of [
+  ['failed', { ok: false, inventory: [] }], ['stale', { inventoryStale: true, inventory: [] }],
+  ['truncated', { inventory: [], truncated: true }], ['partial', { inventory: [], partial: true }],
+  ['fallback', { inventory: [], fallback: true }], ['native walk fallback', { inventory: Object.assign([], { bulkFallback: true }) }],
+  ['fallback reason', { inventory: Object.assign([], { fallbackReason: 'unsupported_shape' }) }]
+]) test(`${shape} inventory cannot remove or tombstone a record`, async t => {
+  const f = fixture(t); assert.equal(completeInventory(state), false);
+  await reconcileGoneWindows(state, { ...f.options, evidence: async () => assert.fail('must not read evidence') });
+  const sweep = createWindowSweeper({ dir: f.dir, now: () => now, readRegistry: f.read, unregister: f.unregister,
+    readInventory: async () => state, sweepAgentWindows: () => assert.fail('must not sweep'), logger: () => {} });
+  await sweep.run('startup'); await sweep.stop();
+  assert.equal(f.read().length, 1); assert.equal(goneRecords(f.dir).length, 0);
+});
+
+test('pending create, new claims, and sightings after the snapshot remain live', async t => {
+  const f = fixture(t);
+  windows.registerPendingWindow('about:blank#dia-agent-window-pending', { dir: f.dir, pid: process.pid, profileName: 'Alpha', createdAt });
+  await reconcileGoneWindows({ inventory: [] }, f.options);
+  assert.equal(goneRecords(f.dir).length, 0);
+  windows.unregisterPendingWindow('about:blank#dia-agent-window-pending', f.dir);
+  await reconcileGoneWindows({ inventory: [] }, { ...f.options, readAt: seen - 1000 });
+  assert.equal(goneRecords(f.dir).length, 0);
+  await reconcileGoneWindows({ inventory: [] }, { ...f.options, evidence: async () => {
+    observeWindows([page], { dir: f.dir, now: now + 1 }); return {};
+  } });
+  assert.equal(goneRecords(f.dir).length, 0);
+});
+
+test('a native window remains live when CDP has no targets', async t => {
+  const f = fixture(t);
+  await reconcileGoneWindows({ inventory: [page] }, { ...f.options, evidence: async () => assert.fail('not missing') });
+  assert.equal(f.read().length, 1); assert.deepEqual(goneRecords(f.dir), []);
+});
+
+for (const binding of [false, true]) test(`shared native profile tabs require a persisted binding: ${binding}`, t => {
+  const f = fixture(t);
+  if (binding) windows.updateWindowLifecycle(f.read()[0], { lifecycleTargets: [{ tabId: 'tab', targetId: 'target' }] }, f.dir);
+  const exclusive = { id: 'exclusive', url: 'https://example.test/exclusive', title: 'Exclusive' };
+  const inventory = [{ ...page, profiles: [{ name: 'Alpha', tabs: [page.profiles[0].tabs[0], exclusive, exclusive] }] },
+    { ...page, id: 'user' }];
+  observeWindows(inventory, { dir: f.dir, now: seen });
+  assert.deepEqual(f.read()[0].tabs, [
+    ...(binding ? [{ url: 'https://example.test/capture', title: 'Capture' }] : []),
+    { url: exclusive.url, title: exclusive.title }
+  ]);
+});
+
+test('deferred bridge close is classified and successful sweep close removes ownership', async t => {
+  const f = fixture(t); windows.requestWindowClose(f.read()[0], f.dir);
+  await reconcileGoneWindows({ inventory: [] }, f.options);
+  assert.equal(goneRecords(f.dir)[0].cause, 'closed_by_bridge');
+  f.register('B123', { keepOpen: false, pid: 999999 });
+  const sweep = createWindowSweeper({ dir: f.dir, now: () => now, alive: () => false, readRegistry: f.read, unregister: f.unregister,
+    readInventory: async () => ({ inventory: [{ ...page, id: 'B123' }] }), targets: async () => [],
+    close: async () => {}, sweepAgentWindows: windows.sweepAgentWindows, logger: () => {} });
+  await sweep.run('create'); await sweep.stop(); assert.deepEqual(f.read(), []);
+});
+
+test('dia_window_close removes the live record and its captured URLs', async t => {
+  const f = fixture(t), handlers = new Map(), closed = [];
+  const bridge = createBridge({ server: { tool: (name, _description, _schema, fn) => handlers.set(name, fn) }, logger: () => {},
+    readInventory: async () => ({ inventory: [page] }),
+    windows: { readRegistry: f.read, unregisterWindow: f.unregister }, sweepOptions: { dir: f.dir },
+    dia: { closeDiaWindow: async id => closed.push(id) }, cdp: { getBrowserTargets: async () => [] } });
+  t.after(() => bridge.stopSweeps());
+  const reply = await handlers.get('dia_window_close')({ windowId: page.id, force: true });
+  assert.equal(reply.isError, undefined, reply.content[0].text);
+  assert.equal(JSON.parse(reply.content[0].text).closed, true);
+  assert.deepEqual(closed, [page.id]); assert.deepEqual(f.read(), []);
+  assert.equal(existsSync(join(f.dir, `sighting-${page.id}.state`)), false);
+});
+
+test('tab capture filters seeds and chrome, caps tabs/titles/URLs, cuts every secret query name', t => {
+  const secrets = ['token', 'code', 'key', 'secret', 'password', 'session', 'auth', 'ToKeN', '%74oken'];
+  for (const key of secrets) assert.equal(reopenTabs([{ url: `https://e.test/p?safe=1&${key}=hidden#fragment` }])[0].url, 'https://e.test/p');
+  assert.deepEqual(reopenTabs([{ url: 'chrome://settings' }, { url: 'about:blank#dia-agent-window-id' }, { url: 'data:text/html,private' }]), []);
+  const tabs = reopenTabs(Array.from({ length: 25 }, () => ({ url: 'https://e.test/' + 'x'.repeat(3000), title: 'y'.repeat(300) })));
+  assert.equal(tabs.length, 20); assert.equal(tabs[0].url.length, 2048); assert.equal(tabs[0].title.length, 200);
+  assert.ok(Buffer.byteLength(reopenTabs([{ url: 'https://e.test/' + '界'.repeat(3000) }])[0].url) <= 2048);
+  const f = fixture(t); let browserCalls = 0;
+  const lifecycle = createWindowLifecycle({ dir: f.dir, read: f.read, now: () => seen,
+    targets: async () => { browserCalls++; return []; }, callTarget: async () => { browserCalls++; } });
+  return lifecycle.inventory([page]).then(() => {
+    assert.equal(browserCalls, 0); assert.deepEqual(f.read()[0].tabs, [{ url: 'https://example.test/capture', title: 'Capture' }]);
+    assert.equal(windows.registryLastSeen(f.read()[0]), new Date(seen).toISOString());
+  });
+});
+
+test('tombstones expire at seven days; listings use 24h, newest first, ten at most', async t => {
+  const f = fixture(t);
+  for (let i = 0; i < 13; i++) writeFileSync(join(f.dir, `gone-C${i}.state`), JSON.stringify({ windowId: `C${i}`, goneAt: new Date(now - i * 1000).toISOString() }));
+  assert.equal(recentlyGone(f.dir, now).length, 10); assert.equal(recentlyGone(f.dir, now)[0].windowId, 'C0');
+  await reconcileGoneWindows({ inventory: [] }, f.options);
+  assert.equal(recentlyGone(f.dir, now + 86_400_001).length, 0);
+  await reconcileGoneWindows({ inventory: [] }, { ...f.options, now: now + 7 * 86_400_000 });
+  assert.ok(goneRecords(f.dir).some(row => row.windowId === 'C0'));
+  await reconcileGoneWindows({ inventory: [] }, { ...f.options, now: now + 7 * 86_400_000 + 1 });
+  assert.deepEqual(goneRecords(f.dir), []);
+});
+
+test('restart evidence reads boot and real Dia process start without matching shell arguments', async () => {
+  const calls = [];
+  const result = await restartEvidence({ exec: async (bin, args) => {
+    calls.push([bin, args]);
+    return { stdout: bin.endsWith('sysctl') ? '{ sec = 1795255948, usec = 0 }' :
+      'Sat Nov 21 10:16:07 2026 /bin/sh -c /Applications/Dia.app/Contents/MacOS/Dia\nSat Nov 21 10:17:07 2026 /Applications/Dia.app/Contents/MacOS/Dia --remote-debugging-port=9222' };
+  } });
+  assert.equal(result.bootTime, '2026-11-21T10:12:28.000Z');
+  assert.equal(result.diaStartTime, new Date('Sat Nov 21 10:17:07 2026').toISOString());
+  assert.equal(calls.length, 2);
+});
+
+test('gone window logs roll up by cause and keepOpen, and the report includes labels', async t => {
+  const f = fixture(t), day = new Date(now).toISOString().slice(0, 10);
+  await reconcileGoneWindows({ inventory: [] }, f.options);
+  writeFileSync(join(f.dir, `${day}.ndjson`), f.logs.map(line => JSON.stringify(line)).join('\n') + '\n');
+  const result = await summarizeDay(day, f.dir, { now: new Date(now), origin: 'all' });
+  assert.deepEqual(result.resources.goneWindows, { count: 1, keepOpen: 1,
+    byCause: { closed_outside_bridge: { count: 1, keepOpen: 1 } }, labels: ['capture'] });
+  assert.match(formatReport(result), /Gone windows: 1 \(keepOpen 1\).*closed_outside_bridge 1.*capture/);
+});

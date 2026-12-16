@@ -1,0 +1,13 @@
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+// The runner and its children share one directory, including shell launcher helpers.
+if (!process.env.DIA_TOOL_LOG_DIR) {
+  try { process.env.DIA_TOOL_LOG_DIR = mkdtempSync(join(tmpdir(), 'dia-suite-log-')); }
+  catch { /* Test children still have the logger's NODE_TEST_CONTEXT guard. */ }
+}
+if (!process.env.DIA_AGENT_WINDOW_DIR) process.env.DIA_AGENT_WINDOW_DIR = mkdtempSync(join(tmpdir(), 'dia-suite-windows-'));
+if (!process.env.XDG_STATE_HOME) process.env.XDG_STATE_HOME = mkdtempSync(join(tmpdir(), 'dia-suite-state-'));
+// Synthetic fixture profile names are logged verbatim; real installs log every profile as "other" unless opted in.
+if (process.env.DIA_LOG_PROFILES === undefined) process.env.DIA_LOG_PROFILES = 'Alpha,Bravo,Charlie,Kilo,lima';
