@@ -383,7 +383,7 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
       controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(new Error('Sweep deadline exceeded')), 90_000);
       timeout.unref();
-      return inventoryCall.run({ signal: controller.signal, noAutoHeal: true,
+      return inventoryCall.run({ signal: controller.signal, noAutoHeal: true, noLaunch: true,
         caller: trigger === 'startup' ? 'startup_sweep' : trigger === 'timer' ? 'periodic_sweep' : 'tool' }, () => execute(trigger, initial, metadata, changed))
         .finally(() => { clearTimeout(timeout); running = null; controller = null; runMetadata = null; });
     });

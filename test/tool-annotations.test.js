@@ -6,7 +6,7 @@ import { createBridge } from '../src/server.js';
 import { TOOL_ANNOTATIONS, annotateTools } from '../src/tool-annotations.js';
 
 const READ_ONLY = ['dia_profiles', 'dia_windows', 'dia_page_state', 'dia_screenshot'];
-const DESTRUCTIVE = ['dia_window_close', 'dia_tab_close', 'dia_tab_recreate'];
+const DESTRUCTIVE = ['dia_window_close', 'dia_tab_close', 'dia_tab_recreate', 'dia_evaluate', 'dia_tab_execute', 'dia_cdp'];
 const OPEN_WORLD = ['dia_navigate', 'dia_evaluate', 'dia_tab_execute', 'dia_cdp', 'dia_upload'];
 
 test('tools/list returns every tool with its annotations', async t => {

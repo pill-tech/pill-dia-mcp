@@ -11,3 +11,5 @@ if (!process.env.DIA_AGENT_WINDOW_DIR) process.env.DIA_AGENT_WINDOW_DIR = mkdtem
 if (!process.env.XDG_STATE_HOME) process.env.XDG_STATE_HOME = mkdtempSync(join(tmpdir(), 'dia-suite-state-'));
 // Synthetic fixture profile names are logged verbatim; real installs log every profile as "other" unless opted in.
 if (process.env.DIA_LOG_PROFILES === undefined) process.env.DIA_LOG_PROFILES = 'Alpha,Bravo,Charlie,Kilo,lima';
+// Tests stand in for osascript; read-only calls must not look for a real Dia process.
+if (process.env.DIA_ASSUME_RUNNING === undefined) process.env.DIA_ASSUME_RUNNING = '1';

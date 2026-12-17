@@ -4,6 +4,8 @@ const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: t
 const local = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
 const destructive = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
 const openWorld = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
+// Arbitrary page script or DevTools commands can delete, submit or clear data.
+const openWorldDestructive = { ...openWorld, destructiveHint: true };
 
 export const TOOL_ANNOTATIONS = Object.freeze({
   dia_profiles: { title: 'List Dia profiles and tabs', ...readOnly },
@@ -19,11 +21,14 @@ export const TOOL_ANNOTATIONS = Object.freeze({
   dia_tab_close: { title: 'Close a tab', ...destructive },
   dia_tab_recreate: { title: 'Recreate an unresponsive tab', ...destructive },
   dia_navigate: { title: 'Navigate a tab', ...openWorld },
-  dia_evaluate: { title: 'Run JavaScript in a page', ...openWorld },
-  dia_tab_execute: { title: 'Run JavaScript through Dia scripting', ...openWorld },
-  dia_cdp: { title: 'Send a CDP command', ...openWorld },
+  dia_evaluate: { title: 'Run JavaScript in a page', ...openWorldDestructive },
+  dia_tab_execute: { title: 'Run JavaScript through Dia scripting', ...openWorldDestructive },
+  dia_cdp: { title: 'Send a CDP command', ...openWorldDestructive },
   dia_upload: { title: 'Upload files to a page', ...openWorld }
 });
+
+// The tools a Read-only level exposes: they never launch, quit or restart Dia.
+export const READ_ONLY_TOOLS = new Set(Object.entries(TOOL_ANNOTATIONS).filter(([, hints]) => hints.readOnlyHint).map(([name]) => name));
 
 // Wraps a tool registrar so each registered tool carries its annotations.
 export function annotateTools(registrar, annotations = TOOL_ANNOTATIONS) {

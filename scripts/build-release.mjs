@@ -22,6 +22,22 @@ const epoch = Number(process.env.SOURCE_DATE_EPOCH) || (() => {
   try { return Number(execFileSync('git', ['log', '-1', '--format=%ct'], { cwd: root, encoding: 'utf8' }).trim()) || 0; } catch { return 0; }
 })() || Date.UTC(2026, 11, 1) / 1000;
 
+// src/cdp.js loads ws lazily and synchronously through its own createRequire, which
+// esbuild cannot follow, so the bundle would ask for an absent node_modules/ws. Drop
+// that local require here: the free require("ws") then becomes esbuild's own lazy
+// require_ws(), bundled. Fails loudly if the source line ever changes.
+const LAZY_REQUIRE = 'const require = createRequire(import.meta.url);';
+const bundleLazyWs = {
+  name: 'bundle-lazy-ws',
+  setup(build) {
+    build.onLoad({ filter: /[\\/]src[\\/]cdp\.js$/ }, args => {
+      const source = readFileSync(args.path, 'utf8');
+      if (!source.includes(LAZY_REQUIRE) || !source.includes('require("ws")')) throw new Error('src/cdp.js no longer loads ws through createRequire: update bundleLazyWs');
+      return { contents: source.replace(LAZY_REQUIRE, ''), loader: 'js' };
+    });
+  }
+};
+
 rmSync(join(root, 'dist'), { recursive: true, force: true });
 const result = await build({
   absWorkingDir: root,
@@ -38,9 +54,15 @@ const result = await build({
   // CommonJS dependencies call require() for Node built-ins.
   banner: { js: "import { createRequire as __pillDiaCreateRequire } from 'node:module';\nconst require = __pillDiaCreateRequire(import.meta.url);" },
   legalComments: 'none',
+  plugins: [bundleLazyWs],
   metafile: true,
   logLevel: 'warning'
 });
+
+for (const file of ['server.mjs', 'log-rollup.mjs', 'log-launcher.mjs']) {
+  const text = readFileSync(join(root, 'dist', file), 'utf8');
+  if (/\b__require\(["']ws["']\)|\brequire\(["']ws["']\)/.test(text)) throw new Error(`dist/${file} still loads ws from node_modules`);
+}
 
 // Third-party notices for every package that ended up in the bundle.
 const packages = new Set();

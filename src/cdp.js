@@ -12,7 +12,8 @@ import { emit, observed, safeHost, safeFileExtension, recordDownloadNavigation, 
 import { changesInventory, inventoryCall, markInventoryChanged, throwIfCancelled, withinCall } from "./inventory-context.js";
 import { readFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
-import { stat } from "node:fs/promises";
+import { access, stat } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
 import { URL, fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -20,7 +21,17 @@ import { createRequire } from "node:module";
 
 const execFileAsync = promisify(execFile);
 
-const DEFAULT_CDP_ENDPOINT = process.env.DIA_CDP_ENDPOINT || "http://127.0.0.1:9222";
+// DIA_CDP_ENDPOINT wins; otherwise the loopback port from DIA_CDP_PORT (the same variable
+// bin/dia-ensure-debug launches Dia with), default 9222.
+export const CDP_PORT = (() => { const port = Number(process.env.DIA_CDP_PORT); return Number.isInteger(port) && port > 0 && port < 65536 ? port : 9222; })();
+const DEFAULT_CDP_ENDPOINT = process.env.DIA_CDP_ENDPOINT || `http://127.0.0.1:${CDP_PORT}`;
+export const CDP_ENDPOINT = DEFAULT_CDP_ENDPOINT;
+const endpointPort = (() => { try { const url = new URL(DEFAULT_CDP_ENDPOINT); return Number(url.port) || (url.protocol === "https:" ? 443 : 80); } catch { return CDP_PORT; } })();
+export const CDP_DOWN_HINT = "Dia isn't in debug mode; a Standard call or `pill-dia-mcp --ensure-debug` enables it.";
+// Read-only tools never restart Dia: an unreachable endpoint becomes this error instead.
+export function cdpDownError(cause) {
+  return Object.assign(new Error(`Dia's debugging endpoint (${DEFAULT_CDP_ENDPOINT}) is not reachable. ${CDP_DOWN_HINT}`), { tag: "cdp_unreachable", cdpDown: true, cause });
+}
 const HTTP_TIMEOUT_MS = Number(process.env.DIA_CDP_HTTP_TIMEOUT_MS) || 5_000;
 const SOCKET_OPEN_TIMEOUT_MS = Number(process.env.DIA_CDP_OPEN_TIMEOUT_MS) || 5_000;
 const CALL_TIMEOUT_MS = Number(process.env.DIA_CDP_CALL_TIMEOUT_MS) || 30_000;
@@ -145,6 +156,7 @@ let healing = null;
 let lastHealFailedAt = 0;
 
 export function isCdpDownError(error) {
+  if (error?.cdpDown) return true;
   return /fetch failed|ECONNREFUSED|ECONNRESET/i.test(String(error?.message || error) + String(error?.cause?.code || ""));
 }
 
@@ -167,7 +179,7 @@ async function fetchCdpJson(path) {
   try {
     return await fetchJson(`${DEFAULT_CDP_ENDPOINT}${path}`);
   } catch (error) {
-    if (isCdpDownError(error)) emit("cdp", "cdp.port_down", { ok: false, props: { port: 9222 }, error: { tag: "cdp_unreachable" } });
+    if (isCdpDownError(error)) emit("cdp", "cdp.port_down", { ok: false, props: { port: endpointPort }, error: { tag: "cdp_unreachable" } });
     if (!AUTO_HEAL || inventoryCall.getStore()?.noAutoHeal || !isCdpDownError(error)) throw error;
     await healCdp();
     return observed("cdp", "cdp.reconnect", () => fetchJson(`${DEFAULT_CDP_ENDPOINT}${path}`), { props: { reason: "port_down" } });
@@ -1084,7 +1096,7 @@ export async function uploadFilesTarget(target, selector, paths) {
       if (!isAbsolute(path)) throw new Error(`Upload path must be absolute: ${path}`);
       const info = await stat(path);
       if (!info.isFile()) throw new Error(`Upload path is not a regular file: ${path}`);
-      await readFile(path);
+      await access(path, fsConstants.R_OK); // readable, without reading it into memory
       bytes += info.size;
       files.push(path);
     }

@@ -1,5 +1,6 @@
 import { currentOwner, ownerMatches, ownerContext, ownerIds, entryAlive } from "./session-owner.js";
-import { annotateTools } from "./tool-annotations.js";
+import { annotateTools, READ_ONLY_TOOLS } from "./tool-annotations.js";
+import { writeCapture } from "./capture-dir.js";
 import { isMainModule } from "./main-module.js";
 import { checkTargetNavigation, acknowledge, clearOwnerNavigationIntents } from "./navguard.js";
 import { createTabHistory, agentWindowAge } from './error-metadata.js';
@@ -30,6 +31,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import * as cdpDefaults from "./cdp.js";
+import { CDP_ENDPOINT, CDP_DOWN_HINT, cdpDownError, isCdpDownError, resolveProfileContexts } from "./cdp.js";
 import * as diaDefaults from "./dia.js";
 import * as windowsDefaults from "./windows.js";
 import * as tabsDefaults from "./tabs.js";
@@ -170,7 +172,9 @@ async function safely(fn, label = "Dia tool call") {
   const cancel = () => controller.abort(upstream.reason);
   if (upstream?.aborted) cancel(); else upstream?.addEventListener("abort", cancel, { once: true });
   const creation = label === "dia_window_create" || label === "dia_tab_create";
-  const call = { tool: label, caller: "tool", noAutoHeal: label === "dia_tab_recreate" || label === "dia_tab_close" || context?.args?.breakHang === true, stale: null, signal: controller.signal, creations: [], creationLog, windowLeases: new Map(), windowReleases: [] };
+  // Read-only tools never restart Dia (no auto-heal) and never launch it (noLaunch).
+  const readOnly = READ_ONLY_TOOLS.has(label);
+  const call = { tool: label, caller: "tool", noAutoHeal: readOnly || label === "dia_tab_recreate" || label === "dia_tab_close" || context?.args?.breakHang === true, noLaunch: readOnly, stale: null, signal: controller.signal, creations: [], creationLog, windowLeases: new Map(), windowReleases: [] };
   if (context) context.creations = call.creations;
   return inventoryCall.run(call, async () => {
     let timer;
@@ -193,6 +197,7 @@ async function safely(fn, label = "Dia tool call") {
       return textResult({ ...inventoryNote(call.stale || {}), ...value, ...(label === "dia_tab_focus" ? focusAdvisory : {}) });
     } catch (error) {
       error = lifecycle.explainError(error);
+      if (readOnly && !error?.cdpDown && isCdpDownError(error)) error = cdpDownError(error);
       const context = logContext.getStore();
       if (context) { context.error = error; context.deadlineHit = deadlineHit || error.message?.startsWith(`${label} timed out after`); }
       if (creation && controller.signal.aborted) {
@@ -290,9 +295,38 @@ async function prepareNativeTab(tabId) {
   for (const entry of entries) if (entry.lifecycleTargets?.some(ref => ref.tabId === tabId)) lifecycle.unavailable(entry.windowId);
 }
 
-loggedServer.tool("dia_profiles", "List Dia windows, profiles, tabs, and best-effort CDP context mappings. This is read-only.", {}, async () => {
+// dia_profiles without the debugging endpoint: AppleScript inventory only, no
+// context mappings, and never a heal (read-only tools must not restart Dia).
+async function inventoryWithoutCdp() {
+  const state = await readInventory({ allowStale: true });
+  const registry = readRegistry();
+  const mainId = mainWindowId(state.inventory, registry, { targets: [] });
+  const main = state.inventory.find(window => window.id === mainId);
+  return {
+    active: main ? { windowId: mainId, profile: main.activeProfile || null, tabId: main.activeTabId || null } : null,
+    recentlyGone: recentlyGone(sweepOptions.dir || windowsDefaults.WINDOW_STATE_DIR),
+    windows: classifyWindows(state.inventory, registry, { targets: [] }).map(({ profiles, ...window }) => ({ ...window, tabCount: new Set(profiles.flatMap(profile => profile.tabs.map(tab => tab.id))).size })),
+    cdp: { endpoint: CDP_ENDPOINT, reachable: false, hint: CDP_DOWN_HINT },
+    profiles: resolveProfileContexts(state.inventory, [], tabBindings)
+  };
+}
+
+async function cdpSummary() {
+  try { return { endpoint: CDP_ENDPOINT, reachable: true, version: await getVersion(), browserContexts: await getBrowserContexts() }; }
+  catch (error) {
+    if (!isCdpDownError(error)) throw error;
+    return { endpoint: CDP_ENDPOINT, reachable: false, hint: CDP_DOWN_HINT };
+  }
+}
+
+loggedServer.tool("dia_profiles", "List Dia windows, profiles, tabs, and best-effort CDP context mappings. This is read-only: it never launches or restarts Dia. When Dia is not in debug mode, profiles and tabs still come back, with cdp.reachable false and no context mappings.", {}, async () => {
   return safely(async () => {
-    const state = await readMappedState();
+    let state;
+    try { state = await readMappedState(); }
+    catch (error) {
+      if (!isCdpDownError(error)) throw error;
+      return inventoryWithoutCdp(error);
+    }
     const { registry, targets } = await windowRegistry(state.inventory, isCachedInventory(state));
     const mainId = mainWindowId(state.inventory, registry, { targets });
     const main = state.inventory.find(window => window.id === mainId);
@@ -305,7 +339,7 @@ loggedServer.tool("dia_profiles", "List Dia windows, profiles, tabs, and best-ef
       ...active,
       recentlyGone: recentlyGone(sweepOptions.dir || windowsDefaults.WINDOW_STATE_DIR),
       windows: classifyWindows(state.inventory, registry, { targets }).map(({ profiles, ...window }) => ({ ...window, tabCount: new Set(profiles.flatMap(profile => profile.tabs.map(tab => tab.id))).size })),
-      cdp: { endpoint: process.env.DIA_CDP_ENDPOINT || "http://127.0.0.1:9222", version: await getVersion(), browserContexts: await getBrowserContexts() },
+      cdp: await cdpSummary(),
       profiles: state.profiles
     };
   }, "dia_profiles");
@@ -444,12 +478,20 @@ loggedServer.tool("dia_window_create", "Open a separate Dia agent window behind 
   return { windowId: created.window.windowId, ...created.tab, agentWindow: true, swept: created.window.swept, frontAppBefore, focusRestored };
 }, "dia_window_create"));
 
-loggedServer.tool("dia_windows", "List Dia windows with their owner: user (the user's own windows; do not open tabs there), this_session (agent windows this session opened), other_agent (another live agent session) or orphaned_agent (session ended); unknown means unresolved pending ownership and is excluded from main-window routing. Unmatched records appear in pendingAgentWindows. Read-only.", {}, async () => safely(async () => {
+loggedServer.tool("dia_windows", "List Dia windows with their owner: user (the user's own windows; do not open tabs there), this_session (agent windows this session opened), other_agent (another live agent session) or orphaned_agent (session ended); unknown means unresolved pending ownership and is excluded from main-window routing. Unmatched records appear in pendingAgentWindows. Read-only: it never launches or restarts Dia; when Dia is not in debug mode the list comes from scripting alone, with cdp.reachable false.", {}, async () => safely(async () => {
   const state = await readInventory({ allowStale: true });
-  if (state.inventoryStale) await getBrowserTargets();
   const { inventory } = state;
-  const { registry, targets } = await windowRegistry(inventory, isCachedInventory(state));
+  let registry, targets, cdp;
+  try {
+    if (state.inventoryStale) await getBrowserTargets();
+    ({ registry, targets } = await windowRegistry(inventory, isCachedInventory(state)));
+  } catch (error) {
+    if (!isCdpDownError(error)) throw error;
+    registry = readRegistry(); targets = [];
+    cdp = { endpoint: CDP_ENDPOINT, reachable: false, hint: CDP_DOWN_HINT };
+  }
   return {
+    ...(cdp ? { cdp } : {}),
     mainWindowId: mainWindowId(inventory, registry, { targets }),
     recentlyGone: recentlyGone(sweepOptions.dir || windowsDefaults.WINDOW_STATE_DIR),
     pendingAgentWindows: pendingAgentWindows(registry),
@@ -914,7 +956,7 @@ loggedServer.tool("dia_cdp", "Send an arbitrary Chrome DevTools Protocol command
   }
 }, "dia_cdp"));
 
-loggedServer.tool("dia_screenshot", "Capture an exact Dia page in the background and return a temporary PNG/JPEG file path.", { profileName: z.string().min(1), tabId: z.string().optional(), targetId: z.string().optional(), format: z.enum(["png", "jpeg"]).default("png"), quality: z.number().int().min(0).max(100).optional() }, async ({ profileName, tabId, targetId, format, quality }) => safelyCdp(async () => {
+loggedServer.tool("dia_screenshot", "Capture an exact Dia page in the background and return the path of a private temporary PNG/JPEG file (0600, removed after an hour or when the server exits).", { profileName: z.string().min(1), tabId: z.string().optional(), targetId: z.string().optional(), format: z.enum(["png", "jpeg"]).default("png"), quality: z.number().int().min(0).max(100).optional() }, async ({ profileName, tabId, targetId, format, quality }) => safelyCdp(async () => {
   const state = await tabTarget({ profileName, tabId, targetId });
   const guard = await guardNavigation(state.target, { mutating: false });
   throwIfCancelled();
@@ -922,10 +964,8 @@ loggedServer.tool("dia_screenshot", "Capture an exact Dia page in the background
   const shape = { captureRoute: "dia_screenshot", ...captureShape({ format, quality: format === "jpeg" ? quality : undefined }) };
   try {
     const data = await screenshotTarget(state.target, format, quality);
-    const path = `/tmp/dia-${randomUUID()}.${format}`;
-    const { writeFile } = await import("node:fs/promises");
     const image = Buffer.from(data, "base64");
-    await writeFile(path, image);
+    const path = await writeCapture(image, format);
     emit("cdp", "page.screenshot", { kind: "perf", ok: true, durationMs: performance.now() - transferStarted, props: { host: safeHost(state.target.url), bytes: image.length, ...shape, ...imageSize(image) }, ids: { targetId: state.target.targetId } });
     return { ...guard.info, profileName, diaTabId: state.tab?.id || null, targetId: state.target.targetId, path, format };
   } catch (error) {
@@ -1026,7 +1066,7 @@ function deferOwnWindows() {
 return { server, closeOwnWindows: () => ownerContext.run({ ...owner, closing: true }, closeOwnWindows), deferOwnWindows: () => ownerContext.run({ ...owner, closing: true }, deferOwnWindows), startSweeps: sweeper.start, stopSweeps: sweeper.stop };
 }
 
-export const VERSION = "0.1.0";
+export const VERSION = "0.1.1";
 
 // Runs the stdio MCP server until stdin closes or a signal arrives.
 export async function main() {

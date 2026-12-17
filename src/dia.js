@@ -119,7 +119,7 @@ export async function runOsascript(args, maxBuffer, timeoutMs = OSASCRIPT_TIMEOU
     dispatchedAt = Date.now();
     timer = setTimeout(() => {
       // Reject first: nothing after this line can delay the caller.
-      deadlineReject(Object.assign(new Error(`osascript timed out after ${timeoutMs}ms (Dia may be unresponsive or showing a modal dialog)`), { deadline: true }));
+      deadlineReject(Object.assign(new Error(`osascript timed out after ${timeoutMs}ms (Dia may be unresponsive or showing a modal dialog, or macOS may be asking whether this app may control Dia: answer that Automation prompt, then retry)`), { deadline: true }));
       controller.abort();
     }, timeoutMs);
     // A slow call refreshes the lock reading in the background, so its timeout
@@ -358,6 +358,30 @@ JSON.stringify({
 `;
 }
 
+// Sending Dia an Apple Event launches it when it is not running. Read-only tools and
+// background sweeps (inventoryCall.noLaunch) check first and never start Dia.
+export const DIA_NOT_RUNNING = "Dia Browser is not running. Open Dia and retry.";
+async function defaultDiaRunning() {
+  if (process.env.DIA_ASSUME_RUNNING === "1") return true; // tests with a stand-in osascript
+  if (process.env.DIA_ASSUME_RUNNING === "0") return false;
+  try {
+    await execFileAsync("pgrep", ["-u", String(process.getuid()), "-x", "Dia"], { timeout: 3000 });
+    return true;
+  } catch (error) {
+    return error?.code !== 1; // 1: no such process; anything else (pgrep missing) is not proof Dia is closed
+  }
+}
+let diaRunningCheck = defaultDiaRunning;
+export function setDiaRunningCheck(check) {
+  const previous = diaRunningCheck;
+  diaRunningCheck = check || defaultDiaRunning;
+  return previous;
+}
+export async function assertDiaRunningForReads() {
+  if (!inventoryCall.getStore()?.noLaunch) return;
+  if (!(await diaRunningCheck())) throw Object.assign(new Error(DIA_NOT_RUNNING), { tag: "dia_not_running", diaNotRunning: true });
+}
+
 function parseJxaJson(stdout, operation) {
   const text = stdout.trim();
   try {
@@ -368,6 +392,7 @@ function parseJxaJson(stdout, operation) {
 }
 
 async function runJxa(source, operation, step = "other") {
+  await assertDiaRunningForReads();
   try {
     const { stdout, stderr, ...metadata } = await runOsascript(["-l", "JavaScript", "-e", source], 8 * 1024 * 1024, OSASCRIPT_TIMEOUT_MS, operation, execFileAsync, step);
     const detail = consumeProfileMetadata(stderr).replaceAll(BULK_FALLBACK_MARKER, "").trim();
@@ -382,6 +407,7 @@ async function runJxa(source, operation, step = "other") {
 }
 
 async function runAppleScript(source, operation, step = "other") {
+  await assertDiaRunningForReads();
   try {
     const { stdout, stderr } = await runOsascript(["-e", source], 2 * 1024 * 1024, OSASCRIPT_TIMEOUT_MS, operation, execFileAsync, step);
     if (stderr.trim()) throw new Error(stderr.trim());

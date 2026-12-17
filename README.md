@@ -18,7 +18,7 @@ Download `pill-dia-mcp-vX.Y.Z.tar.gz` from [Releases](https://github.com/pill-te
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
-tar -xzf pill-dia-mcp-v0.1.0.tar.gz
+tar -xzf pill-dia-mcp-v0.1.1.tar.gz
 pill-dia-mcp/bin/pill-dia-mcp --version
 ```
 
@@ -32,8 +32,8 @@ In [Pill](https://pill.dev) it is the built-in **Dia Browser** integration.
 
 ## Setup
 
-1. **Automation permission.** The first call asks macOS to let the app that runs the server control Dia. Allow it under System Settings › Privacy & Security › Automation.
-2. **Debug mode.** Dia exposes its DevTools endpoint only when started with `--remote-debugging-port`. The server runs `bin/dia-ensure-debug` once when the endpoint refuses connections: it waits for a short pause in your typing, quits Dia gracefully and relaunches it in debug mode, and your tabs come back. Set `DIA_AUTO_HEAL=0` to turn this off, and run it yourself:
+1. **Automation permission.** The first call asks macOS to let the app that runs the server control Dia. Allow it under System Settings › Privacy & Security › Automation. A call made while that prompt is open times out after 15 s; answer the prompt and call again.
+2. **Debug mode.** Dia exposes its DevTools endpoint only when started with `--remote-debugging-port`, so Dia needs it again after every normal launch (Dock, login, reboot). When the endpoint refuses connections, a **Standard** tool runs `bin/dia-ensure-debug` once: it waits up to 30 s for a 10 s pause in your typing (then goes ahead anyway), quits Dia gracefully and relaunches it in debug mode, and your tabs come back. The quit and relaunch run in their own session, so stopping the server mid-restart never leaves Dia closed. Read-only tools never do this. Set `DIA_AUTO_HEAL=0` to turn it off, and run it yourself:
 
    ```sh
    pill-dia-mcp --ensure-debug          # no-op when debug mode is already on
@@ -64,6 +64,10 @@ In [Pill](https://pill.dev) it is the built-in **Dia Browser** integration.
 
 Every tool carries MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), so clients can offer a read-only level that exposes only the first four.
 
+The four read-only tools never launch, quit or restart Dia. If Dia is closed they say so (`Dia Browser is not running`). If Dia runs without debug mode, `dia_profiles` and `dia_windows` still list profiles, windows and tabs through AppleScript, with `cdp.reachable: false` and no context mappings, and `dia_page_state` and `dia_screenshot` return an error pointing to a Standard call or `pill-dia-mcp --ensure-debug`.
+
+Screenshots are written to a private folder under the system temporary directory (`$TMPDIR/pill-dia-XXXXXX/`, `0700`), each file `0600`; captures older than an hour are removed, and the folder goes when the server exits.
+
 ### Agent windows
 
 `dia_window_create` opens a window over DevTools without activating Dia, creates the profile tab in it, and returns `windowId`, `tabId` and `targetId` for the page tools. Close it with `dia_window_close` when finished. Ownership is one small JSON file per window under the state directory, shared by every server process on the Mac; a server closes its windows on exit and sweeps windows of sessions that died.
@@ -78,7 +82,8 @@ Every call settles. DevTools HTTP 5 s, socket open 5 s, each DevTools command 30
 
 | Variable | Default | |
 |---|---|---|
-| `DIA_CDP_PORT` | `9222` | DevTools port (loopback only) |
+| `DIA_CDP_PORT` | `9222` | DevTools port (loopback only), used both to relaunch Dia and to connect |
+| `DIA_CDP_ENDPOINT` | `http://127.0.0.1:$DIA_CDP_PORT` | Full DevTools endpoint, if not the loopback port |
 | `DIA_AUTO_HEAL` | on | `0` never restarts Dia automatically |
 | `DIA_STATE_DIR` | `$XDG_STATE_HOME/pill-dia-mcp`, else `~/.local/state/pill-dia-mcp` | Window ownership and profile context state |
 | `DIA_TOOL_LOG_DIR` | `<state>/logs` | Local structured tool logs; `off` disables them |
@@ -93,6 +98,7 @@ Logs stay on your Mac. They hold metadata only (tools, timings, failure classes,
 ## Security
 
 - The server speaks MCP over stdio only and talks to Dia over loopback.
+- **Debug mode is a local, unauthenticated DevTools endpoint.** While Dia runs with `--remote-debugging-port`, any process of any user on this Mac that can reach `127.0.0.1:9222` can drive every signed-in profile, including other apps and agents' shell tools, which no MCP-level read-only setting can stop. Run debug mode only on a Mac you trust; quitting Dia and opening it normally closes the endpoint. (A random port through `DevToolsActivePort` is planned.)
 - `dia_evaluate`, `dia_tab_execute`, `dia_cdp` and `dia_upload` give full page access in your logged-in profiles. Grant them only to agents you trust; read-only clients should allow just the four read-only tools.
 - Agent windows never take over your own windows; `dia_window_close` refuses them.
 

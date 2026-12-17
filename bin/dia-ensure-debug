@@ -33,13 +33,15 @@ log_finish() {
 trap 'log_finish $?' EXIT
 PORT="${DIA_CDP_PORT:-9222}"
 APP="/Applications/Dia.app"
-LOCK="${TMPDIR:-/tmp}/dia-ensure-debug.lock"
+# One lock per user, shared by every caller (Pill's isolated TMPDIR, a Terminal, a LaunchAgent).
+LOCK="${DIA_ENSURE_LOCK:-$HOME/Library/Caches/pill-dia-mcp/dia-ensure-debug.lock}"
 LOG="${DIA_ENSURE_LOG:-$HOME/Library/Logs/pill-dia-mcp-debug.log}"
-MODE="heal"; FORCE=0
+MODE="heal"; FORCE=0; RELAUNCH_AFTER=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --mode) MODE="$2"; shift 2 ;;
     --force) FORCE=1; shift ;;
+    --relaunch-after) RELAUNCH_AFTER="$2"; shift 2 ;;
     *) echo "unknown arg $1" >&2; exit 2 ;;
   esac
 done
@@ -64,7 +66,7 @@ cdp_up() {
 }
 now_ms() { perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.0f", clock_gettime(CLOCK_MONOTONIC) * 1000'; }
 seconds() { awk -v ms="$1" 'BEGIN {printf "%.1f", ms / 1000}'; }
-dia_pid() { pgrep -x Dia | head -1; }
+dia_pid() { pgrep -u "$(id -u)" -x Dia | head -1; }
 idle_secs() { ioreg -c IOHIDSystem | awk '/HIDIdleTime/ {print int($NF/1000000000); exit}'; }
 dia_front() { lsappinfo info -only bundleid "$(lsappinfo front)" 2>/dev/null | grep -q company.thebrowser.dia; }
 # Agent windows sit behind the user's windows; these keep Chromium from throttling them
@@ -73,10 +75,32 @@ AGENT_FLAGS=(--disable-backgrounding-occluded-windows --disable-renderer-backgro
 launch() { LOG_RELAUNCHED=1; log "launching Dia with --remote-debugging-port=$PORT --enable-applescript-javascript ${AGENT_FLAGS[*]}"; open -a "$APP" --args --remote-debugging-port="$PORT" --enable-applescript-javascript "${AGENT_FLAGS[@]}"; }
 wait_cdp() { for _ in $(seq 1 40); do cdp_up && return 0; sleep 0.5; done; return 1; }
 
+# Detached quit -> relaunch (started below in its own session): a kill of the caller or
+# its process group mid-restart can no longer leave Dia closed.
+if [ -n "$RELAUNCH_AFTER" ]; then
+  trap - EXIT
+  case "$RELAUNCH_AFTER" in *[!0-9]*|"") exit 2 ;; esac
+  pid="$RELAUNCH_AFTER"
+  if ! perl -e "alarm 15; exec @ARGV" osascript -e 'tell application id "company.thebrowser.dia" to quit' >/dev/null 2>&1; then
+    # No Automation permission for this caller (e.g. launchd): SIGTERM is also a clean
+    # Chromium shutdown that keeps the session for restore.
+    log "osascript quit failed; sending SIGTERM"
+    kill -TERM "$pid" 2>/dev/null
+  fi
+  # A slow quit (save dialogs, large sessions) still gets its relaunch, up to 60s.
+  for _ in $(seq 1 120); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+  if kill -0 "$pid" 2>/dev/null; then log "Dia did not quit within 60s (dialog?); leaving it alone"; exit 1; fi
+  sleep 1
+  [ -n "$(dia_pid)" ] && { log "Dia was already reopened"; exit 0; }
+  launch
+  exit 0
+fi
+
 PROBE_FILE=$(mktemp "${TMPDIR:-/tmp}/dia-cdp-probe.XXXXXX") || exit 1
 cdp_up && exit 0
 
 # One restart at a time across all MCP processes, the guard, and manual runs.
+mkdir -p "$(dirname "$LOCK")" 2>/dev/null
 if ! mkdir "$LOCK" 2>/dev/null; then
   age=$(( $(date +%s) - $(stat -f %m "$LOCK" 2>/dev/null || date +%s) ))
   if [ "$age" -lt 90 ]; then
@@ -139,15 +163,11 @@ if [ "$FORCE" -eq 0 ]; then
 fi
 
 log "Dia (pid $pid) running without CDP; quitting gracefully to relaunch in debug mode (idle $(idle_secs)s)"
-if ! perl -e "alarm 15; exec @ARGV" osascript -e 'tell application id "company.thebrowser.dia" to quit' >/dev/null 2>&1; then
-  # No Automation permission for this caller (e.g. launchd): SIGTERM is also a clean
-  # Chromium shutdown that keeps the session for restore.
-  log "osascript quit failed; sending SIGTERM"
-  kill -TERM "$pid" 2>/dev/null
-fi
-for _ in $(seq 1 40); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
-if kill -0 "$pid" 2>/dev/null; then log "Dia did not quit within 20s (dialog?); leaving it alone"; exit 1; fi
-sleep 1
-launch
-wait_cdp && { log "CDP up"; exit 0; }
+LOG_RELAUNCHED=1
+# fork + setsid: the quit -> relaunch helper is in its own session and outlives this script.
+perl -MPOSIX -e 'exit 0 if fork; POSIX::setsid(); open STDIN, "<", "/dev/null"; open STDOUT, ">", "/dev/null"; open STDERR, ">", "/dev/null"; exec @ARGV' \
+  /bin/bash "$0" --relaunch-after "$pid" --mode "$MODE"
+for _ in $(seq 1 120); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+if kill -0 "$pid" 2>/dev/null; then log "Dia did not quit within 60s (dialog?); leaving it alone"; exit 1; fi
+for _ in $(seq 1 80); do cdp_up && { log "CDP up"; exit 0; }; sleep 0.5; done
 log "CDP did not come up after relaunch"; exit 1

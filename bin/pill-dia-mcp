@@ -22,6 +22,7 @@ Usage:
 
 Environment:
   DIA_CDP_PORT       Dia debugging port (default 9222, loopback only)
+  DIA_CDP_ENDPOINT   Full debugging endpoint (default http://127.0.0.1:$DIA_CDP_PORT)
   DIA_AUTO_HEAL=0    Never restart Dia in debug mode automatically
   DIA_STATE_DIR      State directory (default $XDG_STATE_HOME/pill-dia-mcp)
   DIA_TOOL_LOG_DIR   Tool log directory (default <state>/logs; "off" disables)
