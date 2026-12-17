@@ -55,4 +55,6 @@ jobs:
         with:
           name: release-archive
           path: release/
+      # The probe's own tools (MCP client, stand-in DevTools); the archive itself runs without node_modules.
+      - run: npm ci
       - run: scripts/verify-archive.sh release/pill-dia-mcp-v*.tar.gz
