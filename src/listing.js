@@ -1,0 +1,212 @@
+// Output shaping for the two listing tools, dia_profiles and dia_windows.
+//
+// With many windows and profiles the full listings run to hundreds of kilobytes
+// (every window's tab list, once per profile), past what an agent's tool result
+// can hold. So both tools answer with a compact summary by default: one row per
+// profile, or one row per window, with counts instead of tab lists. detail
+// "full" returns the complete listing, paged by a size budget with a `next`
+// cursor so no single reply overflows.
+import { createHash } from "node:crypto";
+
+export const DETAILS = ["compact", "full"];
+export const OWNER_FILTERS = ["user", "agent", "this_session", "other_agent", "orphaned_agent", "unknown"];
+const AGENT_OWNERS = new Set(["this_session", "other_agent", "orphaned_agent"]);
+export const DEFAULT_PAGE_BYTES = 24_000;
+const TITLE_CHARS = 60;
+
+export function pageBytes(value) {
+  const bytes = Number(value ?? process.env.DIA_LIST_PAGE_BYTES);
+  return Number.isFinite(bytes) && bytes >= 1_000 ? Math.floor(bytes) : DEFAULT_PAGE_BYTES;
+}
+
+export function wantsFull({ detail, cursor } = {}) {
+  return detail === "full" || (detail === undefined && typeof cursor === "string" && cursor.length > 0);
+}
+
+const sameName = (a, b) => typeof a === "string" && typeof b === "string" && a.localeCompare(b, undefined, { sensitivity: "accent" }) === 0;
+
+export function truncate(text, max = TITLE_CHARS) {
+  if (typeof text !== "string") return "";
+  const chars = [...text.replace(/\s+/g, " ").trim()];
+  return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : chars.join("");
+}
+
+const tabIds = rows => new Set(rows.flatMap(row => (row.tabs || []).map(tab => tab.id)));
+
+// One row per Dia profile, from the window × profile rows of the full listing.
+export function summarizeProfiles(rows) {
+  const groups = new Map();
+  for (const row of rows || []) {
+    if (!groups.has(row.profile)) groups.set(row.profile, []);
+    groups.get(row.profile).push(row);
+  }
+  return [...groups].map(([name, group]) => {
+    const contexts = new Set(group.map(row => row.mappingStatus === "mapped" ? row.browserContextId : null));
+    const context = contexts.size === 1 ? [...contexts][0] : null;
+    const index = group.map(row => row.index).find(Number.isFinite);
+    return { name, ...(Number.isFinite(index) ? { index } : {}), contextId: context,
+      cdp: context ? "mapped" : "unmapped",
+      windows: group.filter(row => (row.tabs || []).length).length, tabs: tabIds(group).size };
+  }).sort((a, b) => (a.index ?? Infinity) - (b.index ?? Infinity) || a.name.localeCompare(b.name));
+}
+
+function ownerCounts(windows) {
+  const counts = { total: 0, user: 0, agent: 0 };
+  for (const window of windows || []) {
+    counts.total++;
+    if (window.owner === "user") counts.user++;
+    else if (AGENT_OWNERS.has(window.owner)) counts.agent++;
+    else counts.unknown = (counts.unknown || 0) + 1;
+  }
+  return counts;
+}
+
+function compactCdp(cdp) {
+  if (!cdp) return undefined;
+  return { reachable: Boolean(cdp.reachable), endpoint: cdp.endpoint,
+    ...(cdp.reachable && cdp.version?.Browser ? { browser: cdp.version.Browser } : {}),
+    ...(cdp.reachable ? {} : { hint: cdp.hint }) };
+}
+
+const compactGone = gone => (gone || []).map(({ windowId, label, profile, keepOpen, cause, goneAt, note, tabs }) =>
+  ({ windowId, ...(label ? { label: truncate(label, 80) } : {}), profile, keepOpen: Boolean(keepOpen), cause, goneAt, note,
+    ...(keepOpen && tabs?.length ? { reopenTabs: tabs.length } : {}) }));
+
+// Cursors name a position (row, then tab within the row) plus a fingerprint of
+// the rows' identities, so a page asked for after windows open or close is
+// refused instead of silently skipping or repeating rows.
+function fingerprint(rows, key) {
+  return createHash("sha256").update(JSON.stringify(rows.map(key))).digest("hex").slice(0, 10);
+}
+
+export class CursorError extends Error {}
+
+function parseCursor(cursor, print) {
+  if (cursor === undefined || cursor === null || cursor === "") return { row: 0, item: 0 };
+  const match = /^(\d{1,6})\.(\d{1,6})\.([0-9a-f]{10})$/.exec(String(cursor));
+  if (!match) throw new CursorError("Invalid cursor. Pass the `next` value from the previous page, or leave cursor out to start over.");
+  if (match[3] !== print) throw new CursorError("Dia's windows changed since this cursor was issued. Call again without cursor to start over.");
+  return { row: Number(match[1]), item: Number(match[2]) };
+}
+
+const size = value => Buffer.byteLength(JSON.stringify(value) ?? "");
+
+// What is left for rows once a page's other fields are in. At least a quarter of
+// the budget stays for rows, so paging still advances under a large header.
+function budget(maxBytes = DEFAULT_PAGE_BYTES, header) {
+  return Math.max(Math.floor(maxBytes / 4), maxBytes - size(header) - 80);
+}
+
+// Pages rows by a byte budget. A row's `sub` list (its tabs) may be split across
+// pages; a split row carries `${sub}From` and `${sub}Total`. Every page holds at
+// least one row or item, so paging always advances.
+export function pageRows(rows, { cursor, maxBytes = DEFAULT_PAGE_BYTES, sub, key }) {
+  const print = fingerprint(rows, key);
+  let { row, item } = parseCursor(cursor, print);
+  const out = [];
+  let used = 0;
+  while (row < rows.length) {
+    const current = rows[row];
+    const items = sub && Array.isArray(current[sub]) ? current[sub] : null;
+    if (!items) {
+      const bytes = size(current) + 1;
+      if (out.length && used + bytes > maxBytes) break;
+      out.push(current); used += bytes; row++; item = 0;
+      continue;
+    }
+    const { [sub]: _, ...head } = current;
+    const start = Math.min(item, items.length);
+    let bytes = size(head) + sub.length + 40;
+    if (out.length && used + bytes > maxBytes) break;
+    const taken = [];
+    let next = start;
+    while (next < items.length) {
+      const itemBytes = size(items[next]) + 1;
+      if ((out.length || taken.length) && used + bytes + itemBytes > maxBytes) break;
+      taken.push(items[next]); bytes += itemBytes; next++;
+    }
+    if (out.length && !taken.length && next < items.length) break;
+    const split = start > 0 || next < items.length;
+    out.push({ ...head, [sub]: taken, ...(split ? { [`${sub}From`]: start, [`${sub}Total`]: items.length } : {}) });
+    used += bytes;
+    if (next < items.length) { item = next; break; }
+    row++; item = 0;
+  }
+  return { rows: out, next: row < rows.length ? `${row}.${item}.${print}` : null, total: rows.length };
+}
+
+const profileKey = row => [row.windowId, row.profile];
+const windowKey = window => window.id;
+
+export function shapeProfiles(full, { detail, cursor, profile, maxBytes } = {}) {
+  const rows = (full.profiles || []).filter(row => profile === undefined || sameName(row.profile, profile));
+  const { profiles: _, windows, cdp, recentlyGone, active, ...rest } = full;
+  if (!wantsFull({ detail, cursor })) {
+    return { ...rest, detail: "compact", active: active ?? null, cdp: compactCdp(cdp), windows: ownerCounts(windows),
+      profiles: summarizeProfiles(rows),
+      ...(recentlyGone?.length ? { recentlyGone: compactGone(recentlyGone) } : {}),
+      more: "Tabs per window and profile: detail \"full\" (paged; pass next as cursor). Windows: dia_windows." };
+  }
+  const first = !cursor;
+  const header = { ...rest, detail: "full", ...(first ? { active, recentlyGone, windows, cdp } : {}) };
+  const page = pageRows(rows, { cursor, maxBytes: budget(maxBytes, header), sub: "tabs", key: profileKey });
+  return { ...header, profiles: page.rows, rows: page.total, next: page.next };
+}
+
+function windowProfile(window) {
+  if (window.agentProfile) return window.agentProfile;
+  if (window.activeProfile) return window.activeProfile;
+  const names = window.profileNames || [];
+  return names.length === 1 ? names[0] : null;
+}
+
+function matchesWindow(window, { profile, owner }) {
+  if (owner !== undefined) {
+    if (owner === "agent" ? !AGENT_OWNERS.has(window.owner) : window.owner !== owner) return false;
+  }
+  if (profile !== undefined) {
+    const names = [window.agentProfile, window.activeProfile, ...(window.profileNames || [])];
+    if (!names.some(name => sameName(name, profile))) return false;
+  }
+  return true;
+}
+
+// `windows` are classified inventory windows that still carry their profiles
+// and tabs; the full rows keep today's shape (profile names and a tab count).
+export function shapeWindows(full, windows, { detail, cursor, profile, owner, maxBytes } = {}) {
+  const annotated = windows.map(window => ({ window,
+    profileNames: window.profiles.filter(entry => entry.tabs.length).map(entry => entry.name) }));
+  const selected = annotated.filter(({ window, profileNames }) => matchesWindow({ ...window, profileNames }, { profile, owner }));
+  const filters = { ...(profile !== undefined ? { profile } : {}), ...(owner !== undefined ? { owner } : {}) };
+  const { windows: _, pendingAgentWindows, agentWindowCreations, recentlyGone, ...rest } = full;
+  if (!wantsFull({ detail, cursor })) {
+    const rows = selected.map(({ window, profileNames }) => {
+      const tabs = window.profiles.flatMap(entry => entry.tabs);
+      const active = tabs.find(tab => tab.id === window.activeTabId);
+      const agent = AGENT_OWNERS.has(window.owner);
+      return { id: window.id, owner: window.owner, profile: windowProfile({ ...window, profileNames }),
+        tabs: new Set(tabs.map(tab => tab.id)).size,
+        activeTab: active ? truncate(active.title || active.url || "") : null,
+        focused: window.frontmost === undefined ? null : window.frontmost === true,
+        ...(agent && window.label ? { label: truncate(window.label, 80) } : {}),
+        ...(agent && window.keepOpen ? { keepOpen: true } : {}),
+        ...(window.closing ? { closing: true } : {}),
+        ...(window.closeRequested ? { closeRequested: true } : {}) };
+    });
+    const pending = pendingAgentWindows?.length || 0;
+    return { ...rest, detail: "compact", ...(Object.keys(filters).length ? { filters, matched: rows.length } : {}),
+      total: windows.length, windows: rows,
+      ...(pending ? { pendingAgentWindows: pending } : {}),
+      ...(recentlyGone?.length ? { recentlyGone: recentlyGone.length } : {}),
+      more: "Agent window records, pending ownership and recently closed windows: detail \"full\" (paged; pass next as cursor)." };
+  }
+  const rows = selected.map(({ window, profileNames }) => {
+    const { profiles, ...head } = window;
+    return { ...head, profiles: profileNames, tabCount: new Set(profiles.flatMap(entry => entry.tabs.map(tab => tab.id))).size };
+  });
+  const first = !cursor;
+  const header = { ...rest, detail: "full", ...(Object.keys(filters).length ? { filters } : {}),
+    ...(first ? { recentlyGone, pendingAgentWindows, agentWindowCreations } : {}) };
+  const page = pageRows(rows, { cursor, maxBytes: budget(maxBytes, header), key: windowKey });
+  return { ...header, windows: page.rows, rows: page.total, next: page.next };
+}

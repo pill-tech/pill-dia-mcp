@@ -55,7 +55,10 @@ for (const [cause, facts] of [
     cdp: { getBrowserTargets: async () => [], getVersion: async () => ({}), getBrowserContexts: async () => [] } });
   t.after(() => bridge.stopSweeps());
   for (const tool of ['dia_windows', 'dia_profiles']) {
-    const reply = await handlers.get(tool)({}); assert.equal(reply.isError, undefined, reply.content[0].text);
+    const compact = JSON.parse((await handlers.get(tool)({})).content[0].text);
+    if (tool === 'dia_profiles') { assert.equal(compact.recentlyGone[0].cause, cause); assert.match(compact.recentlyGone[0].note, /Reopen with dia_window_create/); assert.equal(compact.recentlyGone[0].reopenTabs, 1); }
+    else assert.equal(compact.recentlyGone, 1);
+    const reply = await handlers.get(tool)({ detail: 'full' }); assert.equal(reply.isError, undefined, reply.content[0].text);
     const result = JSON.parse(reply.content[0].text);
     assert.equal(result.recentlyGone[0].cause, cause); assert.match(result.recentlyGone[0].note, /Reopen with dia_window_create/);
     assert.deepEqual(result.recentlyGone[0].tabs, gone.tabs);

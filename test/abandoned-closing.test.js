@@ -175,7 +175,7 @@ for (const live of [true, false]) for (const resolvedClosing of [true, false]) f
   f.inventory.unshift(page('agent', url));
   if (shape !== 'lost target') f.targets.push({ type: 'page', targetId: 'seed-target', url });
   await f.sweep(); assert.deepEqual(f.closed, []);
-  const listing = JSON.parse((await f.call('dia_windows')).content[0].text);
+  const listing = JSON.parse((await f.call('dia_windows', { detail: 'full' })).content[0].text);
   assert.equal(listing.windows.find(window => window.id === 'agent').closing, true);
   const result = await f.call('dia_window_close');
   if (live) {
@@ -199,7 +199,7 @@ for (const identity of ['pending record', 'both closing', 'resolved closing', 'p
   if (shape === 'duplicate') f.inventory.unshift(page('agent', urls[shape]));
   f.inventory.unshift(page('foreign', seed));
   f.targets.push({ type: 'page', targetId: 'seed-target', url: 'https://bank.test/challenge' }, { type: 'page', targetId: 'foreign-target', url: seed });
-  const listing = JSON.parse((await f.call('dia_windows')).content[0].text);
+  const listing = JSON.parse((await f.call('dia_windows', { detail: 'full' })).content[0].text);
   assert.ok(['user', 'unknown'].includes(listing.windows.find(window => window.id === 'foreign').owner));
   assert.ok(!f.registry.readRegistry().some(entry => entry.windowId === 'foreign'));
   const foreignClose = await f.call('dia_window_close', { windowId: 'foreign' });
@@ -241,14 +241,14 @@ for (const legacy of [true, false]) for (const resolvedClosing of [true, false])
   assert.equal(missingClose.isError, true); assert.deepEqual(f.closed, []);
   assert.ok(f.registry.readRegistry().some(entry => !entry.pending && entry.windowId === 'agent'));
   f.inventory.unshift(page('foreign', seed)); f.targets.push({ type: 'page', targetId: 'foreign-target', url: seed });
-  const listing = JSON.parse((await f.call('dia_windows')).content[0].text);
+  const listing = JSON.parse((await f.call('dia_windows', { detail: 'full' })).content[0].text);
   assert.ok(['user', 'unknown'].includes(listing.windows.find(window => window.id === 'foreign').owner));
   const foreignClose = await f.call('dia_window_close', { windowId: 'foreign' });
   assert.equal(foreignClose.isError, true); assert.deepEqual(f.closed, []);
   f.inventory.unshift(page('agent', url));
   const ownClose = await f.call('dia_window_close');
   assert.ok(!ownClose.isError, JSON.stringify(ownClose)); assert.deepEqual(f.closed, ['agent']);
-  const after = JSON.parse((await f.call('dia_windows')).content[0].text);
+  const after = JSON.parse((await f.call('dia_windows', { detail: 'full' })).content[0].text);
   assert.equal(after.windows.find(window => window.id === 'foreign').owner, 'user');
 });
 

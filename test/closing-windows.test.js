@@ -60,7 +60,7 @@ for (const outcome of ['success', 'failure']) for (const [label, tool, args] of 
   assert.equal(blocked.isError, true, JSON.stringify(blocked)); assert.match(blocked.content[0].text, /closing/);
   assert.equal(f.tabCalls, 1); assert.equal(f.creates, 1); assert.deepEqual(f.closed, []);
   assert.equal(f.registry.readRegistry().some(entry => entry.adopted), false);
-  const listing = JSON.parse((await f.call('dia_windows')).content[0].text);
+  const listing = JSON.parse((await f.call('dia_windows', { detail: 'full' })).content[0].text);
   assert.equal(listing.windows.find(window => window.id === 'agent-1').closing, true);
   assert.notEqual(listing.windows.find(window => window.id === 'agent-1').owner, 'user');
   f.released.resolve(); await f.settled.promise; await new Promise(resolve => setImmediate(resolve));

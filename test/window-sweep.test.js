@@ -269,7 +269,7 @@ test('bridge startup sweeps after first successful inventory; protected owners s
   assert.equal(log[0].props.keepOpenOrphans, 1); assert.equal(log[0].props.otherAgent, 1); assert.equal(log[0].props.user, 1);
   const ownCreated = Date.parse(f.readRegistry().find(entry => entry.windowId === 'own').createdAt);
   const beforeListing = Date.now();
-  const listing = JSON.parse((await handlers.get('dia_windows')({})).content[0].text);
+  const listing = JSON.parse((await handlers.get('dia_windows')({ detail: 'full' })).content[0].text);
   assert.equal(listing.windows.find(window => window.id === 'own').ageMs, 3_600_000);
   assert.equal(listing.windows.find(window => window.id === 'user').ageMs, null);
   // Avoid exercising shutdown's intentionally different live-session cleanup.

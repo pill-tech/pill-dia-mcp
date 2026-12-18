@@ -18,7 +18,7 @@ Download `pill-dia-mcp-vX.Y.Z.tar.gz` from [Releases](https://github.com/pill-te
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
-tar -xzf pill-dia-mcp-v0.1.1.tar.gz
+tar -xzf pill-dia-mcp-v0.1.2.tar.gz
 pill-dia-mcp/bin/pill-dia-mcp --version
 ```
 
@@ -44,8 +44,8 @@ In [Pill](https://pill.dev) it is the built-in **Dia Browser** integration.
 
 | Tool | Level | What it does |
 |---|---|---|
-| `dia_profiles` | read-only | Windows, profiles, tabs and their DevTools contexts |
-| `dia_windows` | read-only | Windows with their owner: `user`, `this_session`, `other_agent`, `orphaned_agent` |
+| `dia_profiles` | read-only | One row per profile: DevTools context, window and tab counts. `detail: "full"` adds every window's tabs, paged |
+| `dia_windows` | read-only | One row per window with its owner (`user`, `this_session`, `other_agent`, `orphaned_agent`), profile, tab count and active tab; filter by `profile` and `owner`. `detail: "full"` returns every field, paged |
 | `dia_page_state` | read-only | URL, title and document state of an exact page |
 | `dia_screenshot` | read-only | PNG/JPEG capture of an exact page |
 | `dia_window_create` | standard | Agent window for a profile, behind your windows |
@@ -63,6 +63,8 @@ In [Pill](https://pill.dev) it is the built-in **Dia Browser** integration.
 | `dia_upload` | standard, open world | Set files on an `input[type=file]` |
 
 Every tool carries MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), so clients can offer a read-only level that exposes only the first four.
+
+Both listing tools answer compactly by default, so a Dia with many windows and tabs still fits in one tool result. With `detail: "full"` they return the complete listing in pages of about 24 KB (`DIA_LIST_PAGE_BYTES`); pass a reply's `next` back as `cursor` for the following page. A cursor is refused once Dia's windows have changed; start again without one.
 
 The four read-only tools never launch, quit or restart Dia. If Dia is closed they say so (`Dia Browser is not running`). If Dia runs without debug mode, `dia_profiles` and `dia_windows` still list profiles, windows and tabs through AppleScript, with `cdp.reachable: false` and no context mappings, and `dia_page_state` and `dia_screenshot` return an error pointing to a Standard call or `pill-dia-mcp --ensure-debug`.
 
@@ -90,6 +92,7 @@ Every call settles. DevTools HTTP 5 s, socket open 5 s, each DevTools command 30
 | `DIA_LOG_PROFILES` | empty | Comma-separated profile names logs may record; others are logged as `other` |
 | `DIA_ENSURE_LOG` | `~/Library/Logs/pill-dia-mcp-debug.log` | Debug-mode launcher log |
 | `DIA_TOOL_TIMEOUT_MS` | `90000` | Whole-tool deadline |
+| `DIA_LIST_PAGE_BYTES` | `24000` | Page size budget for `detail: "full"` listings (at least 1000) |
 
 Logs stay on your Mac. They hold metadata only (tools, timings, failure classes, hosts and opaque hashes), never page text, scripts, cookies or full URLs, with one file per day capped at 50 MB. Nothing is sent anywhere.
 

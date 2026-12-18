@@ -41,7 +41,7 @@ function fixture({ activeProfile = "Alpha", activeTabId = "tab", before = active
     }
   });
   return { calls, runRaw: (name, args) => handlers.get(name)(args), run: async (name, args = {}) => {
-    const result = await handlers.get(name)(args);
+    const result = await handlers.get(name)(["dia_profiles", "dia_windows"].includes(name) ? { detail: "full", ...args } : args);
     assert.notEqual(result.isError, true, result.content[0].text);
     return JSON.parse(result.content[0].text);
   } };

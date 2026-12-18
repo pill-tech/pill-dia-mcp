@@ -102,9 +102,13 @@ const summary = {};
 // 1. Refused endpoint, auto-heal on.
 {
   const w = await world({ endpoint: await refusedEndpoint(), pending: true });
-  const profiles = await w.call('dia_profiles');
+  const compact = await w.call('dia_profiles');
+  check(!compact.isError && compact.json?.detail === 'compact' && compact.json?.cdp?.reachable === false && compact.json.profiles?.[0]?.name === 'Alpha' && compact.json.profiles[0].tabs === 1, `dia_profiles compact degraded inventory: ${compact.text.slice(0, 200)}`);
+  const profiles = await w.call('dia_profiles', { detail: 'full' });
   check(!profiles.isError && profiles.json?.cdp?.reachable === false && profiles.json.profiles?.[0]?.tabs?.[0]?.id === '101', `dia_profiles degraded inventory: ${profiles.text.slice(0, 200)}`);
-  const windows = await w.call('dia_windows');
+  const compactWindows = await w.call('dia_windows');
+  check(!compactWindows.isError && compactWindows.json?.detail === 'compact' && compactWindows.json?.pendingAgentWindows === 1, `dia_windows compact with a pending entry: ${compactWindows.text.slice(0, 200)}`);
+  const windows = await w.call('dia_windows', { detail: 'full' });
   check(!windows.isError && (windows.json?.cdp === undefined || windows.json.cdp.reachable === false) && windows.json?.pendingAgentWindows?.length === 1, `dia_windows with a pending entry: ${windows.text.slice(0, 200)}`);
   const page = await w.call('dia_page_state', TAB), shot = await w.call('dia_screenshot', TAB);
   for (const [name, result] of [['dia_page_state', page], ['dia_screenshot', shot]]) check(result.isError && /isn't in debug mode/.test(result.text), `${name} fails closed: ${result.text.slice(0, 200)}`);

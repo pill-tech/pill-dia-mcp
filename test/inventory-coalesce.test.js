@@ -244,7 +244,7 @@ function coldBridge(t, { nativePending, targetsPending, remember = () => {} } = 
       pages = [{ ...pages[0], url: pages[1].url }, { ...pages[1], url: pages[0].url }];
     },
     async run(tool = 'dia_profiles') {
-      const result = await handlers.get(tool)({});
+      const result = await handlers.get(tool)({ detail: 'full' });
       assert.equal(result.isError, undefined, result.content[0].text);
       return JSON.parse(result.content[0].text);
     }

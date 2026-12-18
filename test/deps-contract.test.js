@@ -22,12 +22,12 @@ async function fixture(t) {
 }
 
 const toolInputs = {
-  dia_profiles: [[], {}],
+  dia_profiles: [[], { detail: "string", cursor: "string", profile: "string" }],
   dia_profile_focus: [["profileName"], { profileName: "string", windowId: "string" }],
   dia_tab_focus: [["tabId"], { tabId: "string" }],
   dia_tab_execute: [["tabId", "javascript"], { tabId: "string", javascript: "string", acknowledgeNavigation: "integer" }],
   dia_window_create: [["profileName"], { profileName: "string", url: "string", label: "string", keepOpen: "boolean" }],
-  dia_windows: [[], {}],
+  dia_windows: [[], { detail: "string", cursor: "string", profile: "string", owner: "string" }],
   dia_window_close: [["windowId"], { windowId: "string", force: "boolean", acknowledgeNavigation: {
     description: "To close after an outside navigation, pass the entryId (or a list, one per flagged tab) reported by this tool.",
     anyOf: [

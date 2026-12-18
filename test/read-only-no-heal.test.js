@@ -67,7 +67,14 @@ esac
 
 test('read-only tools never heal when the debugging endpoint refuses connections', async t => {
   const w = await world(t, { pending: true });
-  const profiles = await w.call('dia_profiles');
+  const compact = await w.call('dia_profiles');
+  assert.equal(compact.isError, false, compact.text);
+  assert.equal(compact.json.detail, 'compact'); assert.equal(compact.json.cdp.reachable, false);
+  assert.deepEqual(compact.json.profiles, [{ name: 'Alpha', index: compact.json.profiles[0].index, contextId: null, cdp: 'unmapped', windows: 1, tabs: 1 }]);
+  const compactWindows = await w.call('dia_windows');
+  assert.equal(compactWindows.isError, false, compactWindows.text);
+  assert.equal(compactWindows.json.detail, 'compact'); assert.equal(compactWindows.json.pendingAgentWindows, 1);
+  const profiles = await w.call('dia_profiles', { detail: 'full' });
   assert.equal(profiles.isError, false, profiles.text);
   assert.equal(profiles.json.cdp.reachable, false);
   assert.match(profiles.json.cdp.hint, /isn't in debug mode/);
@@ -75,7 +82,7 @@ test('read-only tools never heal when the debugging endpoint refuses connections
   assert.deepEqual(profiles.json.profiles[0].tabs.map(tab => tab.id), ['101']);
   assert.equal(profiles.json.profiles[0].mappingStatus, 'unresolved');
 
-  const windows = await w.call('dia_windows');
+  const windows = await w.call('dia_windows', { detail: 'full' });
   assert.equal(windows.isError, false, windows.text);
   if (windows.json.cdp) assert.equal(windows.json.cdp.reachable, false);
   assert.equal(windows.json.pendingAgentWindows.length, 1, 'the pending entry is listed');

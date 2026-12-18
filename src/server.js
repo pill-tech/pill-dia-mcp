@@ -37,8 +37,9 @@ import * as windowsDefaults from "./windows.js";
 import * as tabsDefaults from "./tabs.js";
 import { redactValue, safeErrorMessage } from "./redact.js";
 import { loadContextMemory, rememberProfileContexts } from "./context-memory.js";
+import { DETAILS, OWNER_FILTERS, pageBytes, shapeProfiles, shapeWindows } from "./listing.js";
 
-export function createBridge({ owner = currentOwner(), runTool = fn => fn(), sharedResources = false, logger = defaultLog, onToolCall = () => {}, gpuBurst, cdp = {}, dia = {}, windows = {}, tabs = {}, memoryStore, readInventory: readInventorySource = defaultReadInventory, creationLog = defaultCreationLog, sweepOptions = {}, resourceOptions = {}, lifecycleOptions = {}, toolTimeoutMs = Number(process.env.DIA_TOOL_TIMEOUT_MS) || 90_000,
+export function createBridge({ owner = currentOwner(), runTool = fn => fn(), sharedResources = false, logger = defaultLog, onToolCall = () => {}, gpuBurst, cdp = {}, dia = {}, windows = {}, tabs = {}, memoryStore, readInventory: readInventorySource = defaultReadInventory, creationLog = defaultCreationLog, sweepOptions = {}, resourceOptions = {}, lifecycleOptions = {}, listPageBytes, toolTimeoutMs = Number(process.env.DIA_TOOL_TIMEOUT_MS) || 90_000,
   server = new McpServer({ name: "pill-dia-mcp", version: VERSION }) } = {}) {
   // Tests build many bridges with stubbed CDP; a real ps/footprint reader there would
   // only add noise, so they opt in by passing gpuBurst.
@@ -121,9 +122,13 @@ async function windowRegistry(inventory, inventoryStale = false) {
   return result;
 }
 
-function textResult(value) {
+// Listing replies are read by agents, not people: no indentation keeps them small.
+const COMPACT_JSON_TOOLS = new Set(["dia_profiles", "dia_windows"]);
+const LIST_PAGE_BYTES = pageBytes(listPageBytes);
+
+function textResult(value, compactJson = false) {
   const safe = redactValue(value);
-  return { content: [{ type: "text", text: typeof safe === "string" ? safe : JSON.stringify(safe, null, 2) }] };
+  return { content: [{ type: "text", text: typeof safe === "string" ? safe : JSON.stringify(safe, null, compactJson ? undefined : 2) }] };
 }
 
 function errorResult(error) {
@@ -194,7 +199,7 @@ async function safely(fn, label = "Dia tool call") {
       const context = logContext.getStore();
       if (context && !context.profile) context.profile = value?.profileName || value?.profile;
       if (context?.args?.tabId) tabHistory.record(context.args.tabId);
-      return textResult({ ...inventoryNote(call.stale || {}), ...value, ...(label === "dia_tab_focus" ? focusAdvisory : {}) });
+      return textResult({ ...inventoryNote(call.stale || {}), ...value, ...(label === "dia_tab_focus" ? focusAdvisory : {}) }, COMPACT_JSON_TOOLS.has(label));
     } catch (error) {
       error = lifecycle.explainError(error);
       if (readOnly && !error?.cdpDown && isCdpDownError(error)) error = cdpDownError(error);
@@ -319,31 +324,35 @@ async function cdpSummary() {
   }
 }
 
-loggedServer.tool("dia_profiles", "List Dia windows, profiles, tabs, and best-effort CDP context mappings. This is read-only: it never launches or restarts Dia. When Dia is not in debug mode, profiles and tabs still come back, with cdp.reachable false and no context mappings.", {}, async () => {
-  return safely(async () => {
-    let state;
-    try { state = await readMappedState(); }
-    catch (error) {
-      if (!isCdpDownError(error)) throw error;
-      return inventoryWithoutCdp(error);
-    }
-    const { registry, targets } = await windowRegistry(state.inventory, isCachedInventory(state));
-    const mainId = mainWindowId(state.inventory, registry, { targets });
-    const main = state.inventory.find(window => window.id === mainId);
-    // Keep inventory-only reads when it already supplied active state, especially
-    // when the scripting timeout forced us to serve the cached inventory.
-    const active = main && (main.activeProfile || main.activeTabId || state.inventoryStale)
-      ? { active: { windowId: mainId, profile: main.activeProfile || null, tabId: main.activeTabId || null } }
-      : main ? await readActiveProfile(mainId) : { active: null };
-    return {
-      ...active,
-      recentlyGone: recentlyGone(sweepOptions.dir || windowsDefaults.WINDOW_STATE_DIR),
-      windows: classifyWindows(state.inventory, registry, { targets }).map(({ profiles, ...window }) => ({ ...window, tabCount: new Set(profiles.flatMap(profile => profile.tabs.map(tab => tab.id))).size })),
-      cdp: await cdpSummary(),
-      profiles: state.profiles
-    };
-  }, "dia_profiles");
-});
+const detailParam = z.enum(DETAILS).optional().describe("compact (default): one row per profile or window, with counts. full: the complete listing with tabs, paged; pass the reply's next as cursor for the following page.");
+const cursorParam = z.string().max(64).optional().describe("The next value from the previous full page. Implies detail full.");
+const profileFilterParam = z.string().min(1).optional().describe("Only this Dia profile, by name as listed");
+
+async function profileListing() {
+  let state;
+  try { state = await readMappedState(); }
+  catch (error) {
+    if (!isCdpDownError(error)) throw error;
+    return inventoryWithoutCdp(error);
+  }
+  const { registry, targets } = await windowRegistry(state.inventory, isCachedInventory(state));
+  const mainId = mainWindowId(state.inventory, registry, { targets });
+  const main = state.inventory.find(window => window.id === mainId);
+  // Keep inventory-only reads when it already supplied active state, especially
+  // when the scripting timeout forced us to serve the cached inventory.
+  const active = main && (main.activeProfile || main.activeTabId || state.inventoryStale)
+    ? { active: { windowId: mainId, profile: main.activeProfile || null, tabId: main.activeTabId || null } }
+    : main ? await readActiveProfile(mainId) : { active: null };
+  return {
+    ...active,
+    recentlyGone: recentlyGone(sweepOptions.dir || windowsDefaults.WINDOW_STATE_DIR),
+    windows: classifyWindows(state.inventory, registry, { targets }).map(({ profiles, ...window }) => ({ ...window, tabCount: new Set(profiles.flatMap(profile => profile.tabs.map(tab => tab.id))).size })),
+    cdp: await cdpSummary(),
+    profiles: state.profiles
+  };
+}
+
+loggedServer.tool("dia_profiles", "List Dia profiles: by default one compact row per profile (name, CDP context, window and tab counts) plus the active profile and CDP reachability. detail \"full\" adds every window's tabs and CDP target matches, paged with a next cursor. Read-only: it never launches or restarts Dia. When Dia is not in debug mode, profiles still come back, with cdp.reachable false and no context mappings.", { detail: detailParam, cursor: cursorParam, profile: profileFilterParam }, async (args = {}) => safely(async () => shapeProfiles(await profileListing(), { detail: args.detail, cursor: args.cursor, profile: args.profile, maxBytes: LIST_PAGE_BYTES }), "dia_profiles"));
 
 loggedServer.tool("dia_profile_focus", "Switch the user's main Dia window to a profile and bring it forward. Foregrounding; only for steps the user asked to see.", { profileName: z.string().min(1), windowId: z.string().min(1).optional() }, async ({ profileName, windowId }) => safely(async () => {
   const { inventory } = await readInventory({ retry: true });
@@ -478,7 +487,7 @@ loggedServer.tool("dia_window_create", "Open a separate Dia agent window behind 
   return { windowId: created.window.windowId, ...created.tab, agentWindow: true, swept: created.window.swept, frontAppBefore, focusRestored };
 }, "dia_window_create"));
 
-loggedServer.tool("dia_windows", "List Dia windows with their owner: user (the user's own windows; do not open tabs there), this_session (agent windows this session opened), other_agent (another live agent session) or orphaned_agent (session ended); unknown means unresolved pending ownership and is excluded from main-window routing. Unmatched records appear in pendingAgentWindows. Read-only: it never launches or restarts Dia; when Dia is not in debug mode the list comes from scripting alone, with cdp.reachable false.", {}, async () => safely(async () => {
+loggedServer.tool("dia_windows", "List Dia windows with their owner: user (the user's own windows; do not open tabs there), this_session (agent windows this session opened), other_agent (another live agent session) or orphaned_agent (session ended); unknown means unresolved pending ownership and is excluded from main-window routing. By default one compact row per window (id, owner, profile, tab count, active tab title, focused); filter with profile and owner (agent = any agent window). detail \"full\" returns every field plus pendingAgentWindows (unmatched records) and agentWindowCreations, paged with a next cursor. Read-only: it never launches or restarts Dia; when Dia is not in debug mode the list comes from scripting alone, with cdp.reachable false.", { detail: detailParam, cursor: cursorParam, profile: profileFilterParam, owner: z.enum(OWNER_FILTERS).optional().describe("Only windows with this owner; agent matches this_session, other_agent and orphaned_agent") }, async (args = {}) => safely(async () => {
   const state = await readInventory({ allowStale: true });
   const { inventory } = state;
   let registry, targets, cdp;
@@ -490,14 +499,13 @@ loggedServer.tool("dia_windows", "List Dia windows with their owner: user (the u
     registry = readRegistry(); targets = [];
     cdp = { endpoint: CDP_ENDPOINT, reachable: false, hint: CDP_DOWN_HINT };
   }
-  return {
+  return shapeWindows({
     ...(cdp ? { cdp } : {}),
     mainWindowId: mainWindowId(inventory, registry, { targets }),
     recentlyGone: recentlyGone(sweepOptions.dir || windowsDefaults.WINDOW_STATE_DIR),
     pendingAgentWindows: pendingAgentWindows(registry),
-    agentWindowCreations: windows.windowCreationRecords ? windows.windowCreationRecords() : windows.readRegistry ? pendingAgentWindows(registry) : windowsDefaults.windowCreationRecords(),
-    windows: classifyWindows(inventory, registry, { targets }).map(({ profiles, ...window }) => ({ ...window, profiles: profiles.filter(profile => profile.tabs.length).map(profile => profile.name), tabCount: new Set(profiles.flatMap(profile => profile.tabs.map(tab => tab.id))).size }))
-  };
+    agentWindowCreations: windows.windowCreationRecords ? windows.windowCreationRecords() : windows.readRegistry ? pendingAgentWindows(registry) : windowsDefaults.windowCreationRecords()
+  }, classifyWindows(inventory, registry, { targets }), { detail: args.detail, cursor: args.cursor, profile: args.profile, owner: args.owner, maxBytes: LIST_PAGE_BYTES });
 }, "dia_windows"));
 
 async function windowCloseGuard(windowId, bound, acknowledgeNavigation, strict = false) {
@@ -1066,7 +1074,7 @@ function deferOwnWindows() {
 return { server, closeOwnWindows: () => ownerContext.run({ ...owner, closing: true }, closeOwnWindows), deferOwnWindows: () => ownerContext.run({ ...owner, closing: true }, deferOwnWindows), startSweeps: sweeper.start, stopSweeps: sweeper.stop };
 }
 
-export const VERSION = "0.1.1";
+export const VERSION = "0.1.2";
 
 // Runs the stdio MCP server until stdin closes or a signal arrives.
 export async function main() {

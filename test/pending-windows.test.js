@@ -63,7 +63,7 @@ function bridge(t, { hotMs = 0 } = {}) {
     }
   });
   return Object.assign(f, { logs, closeOwnWindows: instance.closeOwnWindows, run: async (tool, args = {}) => {
-    const result = await handlers.get(tool)(args);
+    const result = await handlers.get(tool)(["dia_profiles", "dia_windows"].includes(tool) ? { detail: "full", ...args } : args);
     return result.isError ? { error: result.content[0].text } : JSON.parse(result.content[0].text);
   } });
 }

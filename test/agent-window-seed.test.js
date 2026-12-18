@@ -149,7 +149,7 @@ for (const mode of ['hot', 'inflight']) test(`window create uses a fresh baselin
     tabs: { createMappedTab: async () => ({ tabId: 'new-tab', targetId: 'new-target', browserContextId: 'context' }) }
   });
   t.after(() => bridge.stopSweeps());
-  const listing = handlers.get('dia_windows')({});
+  const listing = handlers.get('dia_windows')({ detail: 'full' });
   if (mode === 'hot') assert.ok(!(await listing).isError);
   else await entered.promise;
   assert.equal(nativeReads, 1);
@@ -855,7 +855,7 @@ for (const tool of ['dia_tab_create', 'dia_window_create']) test(`old pending go
   assert.ok(!result.isError, JSON.stringify(result));
   assert.equal(f.creates, 1);
   assert.ok(!f.closed.includes('unidentified'));
-  const listed = JSON.parse((await handlers.get('dia_windows')({})).content[0].text);
+  const listed = JSON.parse((await handlers.get('dia_windows')({ detail: 'full' })).content[0].text);
   assert.equal(listed.agentWindowCreations[0].state, 'abandoned');
   assert.equal(listed.agentWindowCreations[0].reason, 'seed_gone_identity_unproven');
   assert.equal(listed.windows.find(row => row.id === 'unidentified').owner, 'unknown');
