@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createBridge } from "../src/server.js";
-import { pageRows, shapeProfiles, shapeWindows, summarizeProfiles, truncate, wantsFull } from "../src/listing.js";
+import { CursorError, clip, pageRows, shapeProfiles, shapeWindows, summarizeProfiles, truncate, wantsFull } from "../src/listing.js";
 
 // A heavy synthetic Dia: 7 profiles across 21 windows (147 window × profile rows),
 // about 4.4k tabs with long titles and URLs, the shape that overflowed tool results.
@@ -16,7 +16,7 @@ function heavyInventory({ windows = 21, tabsPerRow = 30 } = {}) {
   }));
 }
 
-function bridge({ inventory = heavyInventory(), registry = [], listPageBytes, cdpDown = false } = {}) {
+function bridge({ inventory = heavyInventory(), registry = [], listPageBytes, cdpDown = false, creations = [] } = {}) {
   const handlers = new Map();
   // One live target per window × profile row (its first tab) is enough to map every
   // profile's context, and keeps the URL matching cheap for thousands of tabs.
@@ -26,7 +26,7 @@ function bridge({ inventory = heavyInventory(), registry = [], listPageBytes, cd
   createBridge({ listPageBytes, readInventory: async () => ({ inventory: structuredClone(inventory) }),
     server: { tool: (name, _description, schema, handler) => handlers.set(name, { schema, handler }) },
     windows: { readRegistry: () => registry, registerPendingWindow: () => ({}), unregisterPendingWindow: () => {}, sweepAgentWindows: async () => [],
-      registerWindow: () => {}, unregisterWindow: () => {}, windowCreationRecords: () => [] },
+      registerWindow: () => {}, unregisterWindow: () => {}, windowCreationRecords: () => creations },
     tabs: { tabBindings: new Map() },
     dia: { frontmostApp: async () => null, getDiaActiveProfile: async () => ({ active: null }) },
     cdp: { getBrowserTargets: async () => { if (cdpDown) throw down(); return targets; },
@@ -198,4 +198,57 @@ test("helpers: truncate, wantsFull, summarizeProfiles and shapers on empty input
   [{ name: "P", contextId: null, cdp: "unmapped", windows: 2, tabs: 2 }]);
   assert.equal(shapeProfiles({ profiles: [], windows: [] }).profiles.length, 0);
   assert.equal(shapeWindows({}, []).windows.length, 0);
+});
+
+// Review 1 P2-1: compact fields are cut to a length, and a card number cut at the
+// limit is no longer recognisable to redaction. Redaction must run first.
+const PAN = "4111111111111111";
+const leaksPan = text => /4111\d{2,}|\d{6,}/.test(text);
+
+test("compact activeTab never leaks a card number cut at the title limit (title and URL)", async () => {
+  for (let prefix = 40; prefix <= 60; prefix++) {
+    const title = `${"T".repeat(prefix)} ${PAN} total`;
+    const url = `https://pay.example.com/checkout/confirm?${"q".repeat(prefix - 40)}&cardnumber=${PAN}&cvc=123`;
+    for (const [field, tab] of [["title", { id: "t", title, url: "https://example.com/", loading: false }], ["url", { id: "t", title: "", url, loading: false }]]) {
+      const inventory = [{ id: "w", name: "w", activeProfile: "Alpha", activeTabId: "t", frontmost: true, profiles: [{ name: "Alpha", index: 1, tabs: [tab] }] }];
+      const { value } = await bridge({ inventory }).run("dia_windows", {});
+      const activeTab = value.windows[0].activeTab;
+      assert.ok([...activeTab].length <= 60, `${field} ${prefix}: ${activeTab}`);
+      assert.ok(!leaksPan(activeTab), `${field} prefix ${prefix} leaked: ${activeTab}`);
+      if (field === "title" && prefix <= 50) assert.match(activeTab, /••••/, `${field} ${prefix} masked: ${activeTab}`);
+    }
+  }
+});
+
+test("compact agent-window and recently-gone labels are redacted before they are cut", async () => {
+  const label = `${"L".repeat(72)} ${PAN}`;
+  const inventory = [{ id: "agent-1", name: "agent", activeProfile: "Echo", activeTabId: "a1", frontmost: false,
+    profiles: [{ name: "Echo", index: 5, tabs: [{ id: "a1", title: "Invoices", url: "https://billing.example.com/", loading: false }] }] }];
+  const { value } = await bridge({ inventory, registry: [agentEntry("agent-1", "Echo", { label })] }).run("dia_windows", { owner: "agent" });
+  assert.ok(!leaksPan(value.windows[0].label), value.windows[0].label);
+  const shaped = shapeProfiles({ profiles: [], windows: [], recentlyGone: [{ windowId: "g", label, profile: "Echo", keepOpen: false, cause: "closed_by_bridge", goneAt: "2026-12-18T00:00:00.000Z", note: "n" }] });
+  assert.ok(!leaksPan(shaped.recentlyGone[0].label), shaped.recentlyGone[0].label);
+  assert.equal(clip(`${"x".repeat(55)} ${PAN}`).includes("41111"), false);
+});
+
+// Review 1 m2: a cursor inside a row is refused once that row's tabs change.
+test("a cursor inside a split row is refused when that row's tabs change, not when another row's do", () => {
+  const make = () => [0, 1].map(w => ({ windowId: `w${w}`, profile: "P", tabs: Array.from({ length: 40 }, (_, t) => ({ id: `${w}-${t}`, title: "x".repeat(40) })) }));
+  const key = row => [row.windowId, row.profile];
+  const first = pageRows(make(), { maxBytes: 1_200, sub: "tabs", key });
+  assert.match(first.next, /^0\.\d+\.[0-9a-f]{10}\.[0-9a-f]{10}$/);
+  const changed = make(); changed[0].tabs.splice(3, 1);
+  assert.throws(() => pageRows(changed, { cursor: first.next, maxBytes: 1_200, sub: "tabs", key }), CursorError);
+  const elsewhere = make(); elsewhere[1].tabs.push({ id: "1-new", title: "y" });
+  const second = pageRows(elsewhere, { cursor: first.next, maxBytes: 1_200, sub: "tabs", key });
+  assert.equal(second.rows[0].tabsFrom, first.rows[0].tabs.length);
+  const forged = first.next.replace(/\.[0-9a-f]{10}$/, "");
+  assert.throws(() => pageRows(make(), { cursor: forged, maxBytes: 1_200, sub: "tabs", key }), CursorError);
+});
+
+// Review 1 m4: abandoned agent window creations stay visible in the compact reply.
+test("compact dia_windows counts agent window creation records", async () => {
+  const f = bridge({ inventory: heavyInventory({ windows: 1, tabsPerRow: 1 }), creations: [{ recordId: "pending-a", state: "abandoned" }, { recordId: "pending-b", state: "pending" }] });
+  assert.equal((await f.run("dia_windows", {})).value.agentWindowCreations, 2);
+  assert.equal((await bridge({ inventory: heavyInventory({ windows: 1, tabsPerRow: 1 }) }).run("dia_windows", {})).value.agentWindowCreations, undefined);
 });

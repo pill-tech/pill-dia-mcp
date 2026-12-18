@@ -7,6 +7,7 @@
 // "full" returns the complete listing, paged by a size budget with a `next`
 // cursor so no single reply overflows.
 import { createHash } from "node:crypto";
+import { redactValue } from "./redact.js";
 
 export const DETAILS = ["compact", "full"];
 export const OWNER_FILTERS = ["user", "agent", "this_session", "other_agent", "orphaned_agent", "unknown"];
@@ -30,6 +31,10 @@ export function truncate(text, max = TITLE_CHARS) {
   const chars = [...text.replace(/\s+/g, " ").trim()];
   return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : chars.join("");
 }
+
+// Page text cut short can no longer be recognised by redaction (a card number cut
+// at the limit is just digits), so compact fields are redacted whole, then cut.
+export const clip = (text, max = TITLE_CHARS) => truncate(typeof text === "string" ? redactValue(text) : text, max);
 
 const tabIds = rows => new Set(rows.flatMap(row => (row.tabs || []).map(tab => tab.id)));
 
@@ -69,24 +74,30 @@ function compactCdp(cdp) {
 }
 
 const compactGone = gone => (gone || []).map(({ windowId, label, profile, keepOpen, cause, goneAt, note, tabs }) =>
-  ({ windowId, ...(label ? { label: truncate(label, 80) } : {}), profile, keepOpen: Boolean(keepOpen), cause, goneAt, note,
+  ({ windowId, ...(label ? { label: clip(label, 80) } : {}), profile, keepOpen: Boolean(keepOpen), cause, goneAt, note,
     ...(keepOpen && tabs?.length ? { reopenTabs: tabs.length } : {}) }));
 
 // Cursors name a position (row, then tab within the row) plus a fingerprint of
 // the rows' identities, so a page asked for after windows open or close is
-// refused instead of silently skipping or repeating rows.
+// refused instead of silently skipping or repeating rows. A cursor inside a row
+// also carries a fingerprint of that row's tabs, so tabs opened or closed there
+// between pages refuse it too.
+const hash = value => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 10);
 function fingerprint(rows, key) {
-  return createHash("sha256").update(JSON.stringify(rows.map(key))).digest("hex").slice(0, 10);
+  return hash(rows.map(key));
 }
+const itemsPrint = items => hash(items.map(item => item?.id ?? item));
 
 export class CursorError extends Error {}
 
+const CHANGED = "Dia's windows changed since this cursor was issued. Call again without cursor to start over.";
+
 function parseCursor(cursor, print) {
-  if (cursor === undefined || cursor === null || cursor === "") return { row: 0, item: 0 };
-  const match = /^(\d{1,6})\.(\d{1,6})\.([0-9a-f]{10})$/.exec(String(cursor));
+  if (cursor === undefined || cursor === null || cursor === "") return { row: 0, item: 0, rowPrint: null };
+  const match = /^(\d{1,6})\.(\d{1,6})\.([0-9a-f]{10})(?:\.([0-9a-f]{10}))?$/.exec(String(cursor));
   if (!match) throw new CursorError("Invalid cursor. Pass the `next` value from the previous page, or leave cursor out to start over.");
-  if (match[3] !== print) throw new CursorError("Dia's windows changed since this cursor was issued. Call again without cursor to start over.");
-  return { row: Number(match[1]), item: Number(match[2]) };
+  if (match[3] !== print) throw new CursorError(CHANGED);
+  return { row: Number(match[1]), item: Number(match[2]), rowPrint: match[4] ?? null };
 }
 
 const size = value => Buffer.byteLength(JSON.stringify(value) ?? "");
@@ -102,7 +113,11 @@ function budget(maxBytes = DEFAULT_PAGE_BYTES, header) {
 // least one row or item, so paging always advances.
 export function pageRows(rows, { cursor, maxBytes = DEFAULT_PAGE_BYTES, sub, key }) {
   const print = fingerprint(rows, key);
-  let { row, item } = parseCursor(cursor, print);
+  let { row, item, rowPrint } = parseCursor(cursor, print);
+  if (item > 0) {
+    const items = sub && row < rows.length && Array.isArray(rows[row][sub]) ? rows[row][sub] : null;
+    if (!items || rowPrint !== itemsPrint(items)) throw new CursorError(CHANGED);
+  }
   const out = [];
   let used = 0;
   while (row < rows.length) {
@@ -132,7 +147,8 @@ export function pageRows(rows, { cursor, maxBytes = DEFAULT_PAGE_BYTES, sub, key
     if (next < items.length) { item = next; break; }
     row++; item = 0;
   }
-  return { rows: out, next: row < rows.length ? `${row}.${item}.${print}` : null, total: rows.length };
+  const within = item > 0 ? `.${itemsPrint(rows[row][sub])}` : "";
+  return { rows: out, next: row < rows.length ? `${row}.${item}.${print}${within}` : null, total: rows.length };
 }
 
 const profileKey = row => [row.windowId, row.profile];
@@ -186,17 +202,19 @@ export function shapeWindows(full, windows, { detail, cursor, profile, owner, ma
       const agent = AGENT_OWNERS.has(window.owner);
       return { id: window.id, owner: window.owner, profile: windowProfile({ ...window, profileNames }),
         tabs: new Set(tabs.map(tab => tab.id)).size,
-        activeTab: active ? truncate(active.title || active.url || "") : null,
+        activeTab: active ? clip(active.title || active.url || "") : null,
         focused: window.frontmost === undefined ? null : window.frontmost === true,
-        ...(agent && window.label ? { label: truncate(window.label, 80) } : {}),
+        ...(agent && window.label ? { label: clip(window.label, 80) } : {}),
         ...(agent && window.keepOpen ? { keepOpen: true } : {}),
         ...(window.closing ? { closing: true } : {}),
         ...(window.closeRequested ? { closeRequested: true } : {}) };
     });
     const pending = pendingAgentWindows?.length || 0;
+    const creations = agentWindowCreations?.length || 0;
     return { ...rest, detail: "compact", ...(Object.keys(filters).length ? { filters, matched: rows.length } : {}),
       total: windows.length, windows: rows,
       ...(pending ? { pendingAgentWindows: pending } : {}),
+      ...(creations ? { agentWindowCreations: creations } : {}),
       ...(recentlyGone?.length ? { recentlyGone: recentlyGone.length } : {}),
       more: "Agent window records, pending ownership and recently closed windows: detail \"full\" (paged; pass next as cursor)." };
   }

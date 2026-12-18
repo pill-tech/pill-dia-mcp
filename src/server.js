@@ -189,7 +189,7 @@ async function safely(fn, label = "Dia tool call") {
       const deadline = new Promise((_, reject) => {
         timer = setTimeout(() => {
           deadlineHit = true;
-          const error = new Error(`${label} timed out after ${TOOL_TIMEOUT_MS}ms${label === "dia_tab_recreate" ? "; replacement did not complete; no further old-target close will be sent. Inspect the registry for any created replacement before retrying." : creation ? "" : "; the call was abandoned. Re-run dia_profiles to refresh tab/target state."}`);
+          const error = new Error(`${label} timed out after ${TOOL_TIMEOUT_MS}ms${label === "dia_tab_recreate" ? "; replacement did not complete; no further old-target close will be sent. Inspect the registry for any created replacement before retrying." : creation ? "" : "; the call was abandoned. Re-run dia_profiles with detail \"full\" to refresh tab/target state."}`);
           controller.abort(error);
           reject(error);
         }, TOOL_TIMEOUT_MS);

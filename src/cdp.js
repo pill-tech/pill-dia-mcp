@@ -71,7 +71,7 @@ export class CdpCommandNotSentError extends Error {
 export function withDeadline(promise, timeoutMs, label) {
   let timer;
   const deadline = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms; the call was abandoned. Re-run dia_profiles to refresh tab/target state.`)), timeoutMs);
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms; the call was abandoned. Re-run dia_profiles with detail "full" to refresh tab/target state.`)), timeoutMs);
   });
   return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
 }
