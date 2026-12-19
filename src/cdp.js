@@ -333,22 +333,32 @@ function closeCdpSessions(match, { explicit = true } = {}) {
   for (const entry of [...cdpSessions.values()]) if (match(entry)) entry.close({ explicit });
 }
 
-// Blink clears three emulation overrides on the whole page whenever any DevTools
+// Blink clears some emulation overrides on the whole page whenever any DevTools
 // session detaches from it (InspectorEmulationAgent::disable), even one that never
-// set them: the transient sockets dia_evaluate, dia_screenshot and others use. The
-// session remembers them and sends them again after such a detach and before the
-// next command that uses another socket. Media features are kept by Blink per
-// session, so only the media type is stored.
+// set them: the transient sockets dia_evaluate, dia_screenshot and others use. They
+// are the emulated media type, the default background color, the OS text scale and
+// the navigator platform (disable() resets the user agent override). The session
+// remembers the ones it set and sends them again after such a detach and before the
+// next command that uses another socket.
+// setEmulatedMedia replaces both the media type (missing means none) and the
+// session's media features on every call, so a media type is re-sent together with
+// the features of the same call; a call without one leaves nothing to restore,
+// since Blink keeps the session's features through other sessions' detaches.
 const VOLATILE_REAPPLY_TIMEOUT_MS = 2000;
 function trackVolatile(entry, method, params) {
   const p = params || {};
   if (method === 'Emulation.setEmulatedMedia') {
-    if (typeof p.media === 'string' && p.media !== '') entry.volatile.set(method, { media: p.media });
-    else if ('media' in p && !p.media) entry.volatile.delete(method);
+    if (typeof p.media === 'string' && p.media !== '') {
+      entry.volatile.set(method, { media: p.media, ...(Array.isArray(p.features) ? { features: structuredClone(p.features) } : {}) });
+    } else entry.volatile.delete(method);
   } else if (method === 'Emulation.setDefaultBackgroundColorOverride') {
-    if (p.color != null) entry.volatile.set(method, { color: p.color }); else entry.volatile.delete(method);
+    if (p.color != null) entry.volatile.set(method, { color: structuredClone(p.color) }); else entry.volatile.delete(method);
   } else if (method === 'Emulation.setEmulatedOSTextScale') {
     if (p.scale != null) entry.volatile.set(method, { scale: p.scale }); else entry.volatile.delete(method);
+  } else if (method === 'Emulation.setUserAgentOverride' || method === 'Network.setUserAgentOverride') {
+    // Both set the same per-session override; the latest call wins.
+    entry.volatile.delete('Emulation.setUserAgentOverride'); entry.volatile.delete('Network.setUserAgentOverride');
+    if (typeof p.platform === 'string' && p.platform !== '') entry.volatile.set(method, structuredClone(p));
   }
 }
 

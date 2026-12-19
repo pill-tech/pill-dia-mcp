@@ -251,7 +251,7 @@ const VOLATILE = ['Emulation.setEmulatedMedia', 'Emulation.setDefaultBackgroundC
 const sentOn = (f, socket, from = 0) => f.requests.slice(from).filter(request => request.socket === socket).map(request => [request.method, request.params]);
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-test('P2-2a: media type, background color and text scale are restored on the session after a transient socket detaches', async t => {
+test('P2-2a: media type with its features, background color and text scale are restored on the session after a transient socket detaches', async t => {
   const f = fixture(t), target = page();
   await persist(target, 'Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
   await persist(target, 'Emulation.setEmulatedMedia', { media: 'print', features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
@@ -259,11 +259,11 @@ test('P2-2a: media type, background color and text scale are restored on the ses
   await persist(target, 'Emulation.setEmulatedOSTextScale', { scale: 1.5 });
   const session = f.only('Emulation.setDeviceMetricsOverride');
   let mark = f.requests.length;
-  await evaluateTarget(target, 'innerWidth'); // its transient socket closes, which clears the three in Blink
+  await evaluateTarget(target, 'innerWidth'); // its transient socket closes, which clears them in Blink
   await settle();
-  const expected = [['Emulation.setEmulatedMedia', { media: 'print' }], ['Emulation.setDefaultBackgroundColorOverride', { color: { r: 0, g: 0, b: 0, a: 0 } }],
+  const expected = [['Emulation.setEmulatedMedia', { media: 'print', features: [{ name: 'prefers-color-scheme', value: 'dark' }] }], ['Emulation.setDefaultBackgroundColorOverride', { color: { r: 0, g: 0, b: 0, a: 0 } }],
     ['Emulation.setEmulatedOSTextScale', { scale: 1.5 }]];
-  assert.deepEqual(sentOn(f, session, mark), expected, 'restored in the background after the detach, media type only');
+  assert.deepEqual(sentOn(f, session, mark), expected, 'restored in the background after the detach, media type with the features of the same call');
   mark = f.requests.length;
   await screenshotTarget(target);
   const capture = f.socketsFor('Page.captureScreenshot')[0];
@@ -293,20 +293,53 @@ test('P2-2b: cleared overrides are no longer restored', async t => {
   assert.deepEqual(sentOn(f, session, mark), [], 'nothing is sent again once cleared');
 });
 
-test('P2-2c: media features alone neither invent nor replace the stored media type', async t => {
+test('P2-2c: a media type is restored with its features; a call without one clears what is restored', async t => {
   const f = fixture(t), target = page();
-  await persist(target, 'Emulation.setEmulatedMedia', { features: [{ name: 'pointer', value: 'coarse' }] });
+  const coarse = [{ name: 'pointer', value: 'coarse' }];
+  await persist(target, 'Emulation.setEmulatedMedia', { media: 'print', features: coarse });
   const session = f.only('Emulation.setEmulatedMedia');
+  coarse[0].value = 'fine'; // the stored copy is the caller's params as sent, not a live reference
   let mark = f.requests.length;
   await evaluateTarget(target, 'innerWidth');
   await settle();
-  assert.deepEqual(sentOn(f, session, mark), [], 'features alone are not restored: Blink keeps them per session');
-  await persist(target, 'Emulation.setEmulatedMedia', { media: 'screen' });
+  assert.deepEqual(sentOn(f, session, mark), [['Emulation.setEmulatedMedia', { media: 'print', features: [{ name: 'pointer', value: 'coarse' }] }]],
+    'both the media type and the features are sent again: setEmulatedMedia replaces both');
+  // Without a media type Blink clears it itself, and keeps the session's features through other detaches.
   await persist(target, 'Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
   mark = f.requests.length;
   await evaluateTarget(target, 'innerWidth');
   await settle();
-  assert.deepEqual(sentOn(f, session, mark), [['Emulation.setEmulatedMedia', { media: 'screen' }]], 'the media type survives, sent without features');
+  await screenshotTarget(target);
+  await settle();
+  assert.deepEqual(sentOn(f, session, mark), [], 'nothing is restored once a call carries no media type');
+  await persist(target, 'Emulation.setEmulatedMedia', { media: 'screen' });
+  await persist(target, 'Emulation.setEmulatedMedia', { media: '', features: coarse });
+  mark = f.requests.length;
+  await evaluateTarget(target, 'innerWidth');
+  await settle();
+  assert.deepEqual(sentOn(f, session, mark), [], 'an empty media type clears it too');
+});
+
+test('P2-2c2: a user agent override with a platform is restored whole; one without a platform is not', async t => {
+  const f = fixture(t), target = page();
+  const override = { userAgent: 'Mozilla/5.0 (iPhone)', acceptLanguage: 'en-US', platform: 'iPhone' };
+  await persist(target, 'Emulation.setUserAgentOverride', override);
+  const session = f.only('Emulation.setUserAgentOverride');
+  let mark = f.requests.length;
+  await evaluateTarget(target, 'innerWidth');
+  await settle();
+  assert.deepEqual(sentOn(f, session, mark), [['Emulation.setUserAgentOverride', override]], 'the navigator platform Blink reset is sent again');
+  await persist(target, 'Emulation.setUserAgentOverride', { userAgent: 'Mozilla/5.0 (iPhone)' });
+  mark = f.requests.length;
+  await evaluateTarget(target, 'innerWidth');
+  await settle();
+  assert.deepEqual(sentOn(f, session, mark), [], 'no platform: nothing for a detach to reset');
+  await persist(target, 'Network.setUserAgentOverride', override);
+  await persist(target, 'Emulation.setUserAgentOverride', { userAgent: 'x', platform: '' });
+  mark = f.requests.length;
+  await evaluateTarget(target, 'innerWidth');
+  await settle();
+  assert.deepEqual(sentOn(f, session, mark), [], 'the latest override wins across Emulation and Network');
 });
 
 test('P2-2d: navigation-history reads borrow an attached socket instead of attaching a new one', async t => {

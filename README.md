@@ -77,7 +77,7 @@ Screenshots are written to a private folder under the system temporary directory
 - Tab overrides (`Emulation.*`, `Network.*`, injected scripts, `DeviceOrientation.*`, `WebAuthn.*` and the like) stay on that tab until you clear them, or until the tab closes, the MCP session ends or the server exits.
 - `Browser.*` permission and download overrides and `Storage.overrideQuotaForOrigin` apply to the whole browser profile, not just the tab, until you reset them or the MCP session ends.
 - Clearing an override reverts it; the connection itself stays open until the tab closes, the MCP session ends, the server exits or Dia drops it (the next command opens a new one).
-- Chromium resets the emulated media type, default background color and OS text scale whenever any other DevTools connection leaves the page; `dia_cdp` sends them again automatically.
+- Chromium resets the emulated media type (with its media features), default background color, OS text scale and the navigator platform of a user agent override whenever any other DevTools connection leaves the page; `dia_cdp` sends them again automatically.
 - Domains you enable (`Network.enable`, `DOM.getDocument`, `Log.enable`...) stay enabled, and keep buffering, until you disable them or the tab or session closes.
 
 `dia_cdp` sends one command and returns its reply; it has no event stream. Commands that pause the page until an event is answered are refused, since the tab would stall: `Fetch.*`, `Network.setRequestInterception` and `Security.setOverrideCertificateErrors`. Use `Network.setBlockedURLs`, `Network.setExtraHTTPHeaders` or `Security.setIgnoreCertificateErrors` instead.
