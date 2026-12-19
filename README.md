@@ -18,7 +18,7 @@ Download `pill-dia-mcp-vX.Y.Z.tar.gz` from [Releases](https://github.com/pill-te
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
-tar -xzf pill-dia-mcp-v0.1.3.tar.gz
+tar -xzf pill-dia-mcp-v0.1.4.tar.gz
 pill-dia-mcp/bin/pill-dia-mcp --version
 ```
 
@@ -32,7 +32,7 @@ In [Pill](https://pill.dev) it is the built-in **Dia Browser** integration.
 
 ## Setup
 
-1. **Automation permission.** The first call asks macOS to let the app that runs the server control Dia. Allow it under System Settings › Privacy & Security › Automation. A call made while that prompt is open times out after 15 s; answer the prompt and call again.
+1. **Automation permission.** The first call asks macOS to let the app that runs the server control Dia. Allow it under System Settings › Privacy & Security › Automation. A call made while that prompt is open times out after 25 s; answer the prompt and call again.
 2. **Debug mode.** Dia exposes its DevTools endpoint only when started with `--remote-debugging-port`, so Dia needs it again after every normal launch (Dock, login, reboot). When the endpoint refuses connections, a **Standard** tool runs `bin/dia-ensure-debug` once: it waits up to 30 s for a 10 s pause in your typing (then goes ahead anyway), quits Dia gracefully and relaunches it in debug mode, and your tabs come back. The quit and relaunch run in their own session, so stopping the server mid-restart never leaves Dia closed. Read-only tools never do this. Set `DIA_AUTO_HEAL=0` to turn it off, and run it yourself:
 
    ```sh
@@ -75,22 +75,22 @@ Screenshots are written to a private folder under the system temporary directory
 `dia_cdp` keeps one DevTools connection per MCP session and tab for commands whose effect lasts only while their connection stays open, so later `dia_evaluate`, `dia_screenshot`, `dia_navigate` and `dia_cdp` calls see them:
 
 - Tab overrides (`Emulation.*`, `Network.*`, injected scripts, `DeviceOrientation.*`, `WebAuthn.*` and the like) stay on that tab until you clear them, or until the tab closes, the MCP session ends or the server exits.
-- `Browser.*` permission and download overrides and `Storage.overrideQuotaForOrigin` apply to the whole browser profile, not just the tab, until you reset them or the MCP session ends.
+- `Browser.*` permission and download overrides and `Storage.overrideQuotaForOrigin` apply to a whole browser profile, not just the tab, until you reset them or their connection ends (the tab closes, the MCP session ends, the server exits or Dia drops it). Without `browserContextId` they reach Chromium's default profile, the one last used, not necessarily this tab's: pass the tab's `browserContextId` from `dia_profiles`.
 - Clearing an override reverts it; the connection itself stays open until the tab closes, the MCP session ends, the server exits or Dia drops it (the next command opens a new one).
-- Chromium resets the emulated media type (with its media features), default background color, OS text scale and the navigator platform of a user agent override whenever any other DevTools connection leaves the page; `dia_cdp` sends them again automatically.
+- Chromium resets the emulated media type, default background color, OS text scale, ad highlighting and the navigator platform (of a user agent or navigator override) whenever another of this server's DevTools connections leaves the page; `dia_cdp` sends them again automatically. Media features survive such a detach, but an emulated media type is re-sent together with the features of the same call, since `Emulation.setEmulatedMedia` replaces both.
 - Domains you enable (`Network.enable`, `DOM.getDocument`, `Log.enable`...) stay enabled, and keep buffering, until you disable them or the tab or session closes.
 
 `dia_cdp` sends one command and returns its reply; it has no event stream. Commands that pause the page until an event is answered are refused, since the tab would stall: `Fetch.*`, `Network.setRequestInterception` and `Security.setOverrideCertificateErrors`. Use `Network.setBlockedURLs`, `Network.setExtraHTTPHeaders` or `Security.setIgnoreCertificateErrors` instead.
 
 ### Agent windows
 
-`dia_window_create` opens a window over DevTools without activating Dia, creates the profile tab in it, and returns `windowId`, `tabId` and `targetId` for the page tools. Close it with `dia_window_close` when finished. Ownership is one small JSON file per window under the state directory, shared by every server process on the Mac; a server closes its windows on exit and sweeps windows of sessions that died.
+`dia_window_create` opens a window over DevTools without activating Dia, creates the profile tab in it, and returns `windowId`, `tabId` and `targetId` for the page tools. Close it with `dia_window_close` when finished. Ownership is one small JSON file per window under the state directory, shared by every server process on the Mac; a server closes its windows on exit and sweeps windows of sessions that died, starting after its first tool call (an idle server makes no AppleScript calls).
 
 Background clicks can be ignored by controls that need real user activation (OAuth consent, some payment forms). Use `dia_tab_focus` for those steps only.
 
 ### Timeouts
 
-Every call settles. DevTools HTTP 5 s, socket open 5 s, each DevTools command 30 s, AppleScript 15 s, whole tool 90 s. A page tool retries once only when the command was never sent.
+Every call settles. DevTools HTTP 5 s, socket open 5 s, each DevTools command 30 s, AppleScript 25 s, whole tool 90 s. A page tool retries once only when the command was never sent.
 
 ## Configuration
 
@@ -104,6 +104,7 @@ Every call settles. DevTools HTTP 5 s, socket open 5 s, each DevTools command 30
 | `DIA_LOG_PROFILES` | empty | Comma-separated profile names logs may record; others are logged as `other` |
 | `DIA_ENSURE_LOG` | `~/Library/Logs/pill-dia-mcp-debug.log` | Debug-mode launcher log |
 | `DIA_TOOL_TIMEOUT_MS` | `90000` | Whole-tool deadline |
+| `DIA_OSASCRIPT_TIMEOUT_MS` | `25000` | Deadline for each AppleScript call; a slow start under heavy load, an unresponsive Dia or an open Automation prompt end there |
 | `DIA_LIST_PAGE_BYTES` | `24000` | Page size budget for `detail: "full"` listings (at least 1000) |
 
 Logs stay on your Mac. They hold metadata only (tools, timings, failure classes, hosts and opaque hashes), never page text, scripts, cookies or full URLs, with one file per day capped at 50 MB. Nothing is sent anywhere.

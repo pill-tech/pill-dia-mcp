@@ -68,7 +68,17 @@ function consumeProfileMetadata(stderr) {
     return false;
   }).join('\n');
 }
-const OSASCRIPT_TIMEOUT_MS = Number(process.env.DIA_OSASCRIPT_TIMEOUT_MS) || 15_000;
+// Leaves room for a slow osascript start under host load. Worst case for a read with
+// its retry is 2 × 25 s + 2 s, well inside the 90 s tool and sweep deadlines.
+export const DEFAULT_OSASCRIPT_TIMEOUT_MS = 25_000;
+export function osascriptTimeoutMs(env = process.env) {
+  const value = Number(env.DIA_OSASCRIPT_TIMEOUT_MS);
+  return Number.isFinite(value) && value > 0 ? value : DEFAULT_OSASCRIPT_TIMEOUT_MS;
+}
+export const OSASCRIPT_TIMEOUT_MS = osascriptTimeoutMs();
+// One message for both the deadline and the wrapped failure. It must keep starting
+// with "osascript timed out after" (isScriptTimeout, the osascript_timeout tag).
+export const osascriptTimeoutMessage = timeoutMs => `osascript timed out after ${timeoutMs}ms (macOS may be slow to start osascript or load Dia's scripting dictionary under heavy load; Dia may be unresponsive or showing a modal dialog; or macOS may be asking whether this app may control Dia: answer that Automation prompt, then retry)`;
 export const BULK_RETRY_MAX_FIRST_MS = Number(process.env.DIA_BULK_RETRY_MAX_FIRST_MS) || 5_000;
 
 // execFile's timeout only sends a signal; its promise still waits for the child's stdio
@@ -120,7 +130,7 @@ export async function runOsascript(args, maxBuffer, timeoutMs = OSASCRIPT_TIMEOU
     dispatchedAt = Date.now();
     timer = setTimeout(() => {
       // Reject first: nothing after this line can delay the caller.
-      deadlineReject(Object.assign(new Error(`osascript timed out after ${timeoutMs}ms (Dia may be unresponsive or showing a modal dialog, or macOS may be asking whether this app may control Dia: answer that Automation prompt, then retry)`), { deadline: true }));
+      deadlineReject(Object.assign(new Error(osascriptTimeoutMessage(timeoutMs)), { deadline: true }));
       controller.abort();
     }, timeoutMs);
     // A slow call refreshes the lock reading in the background, so its timeout
@@ -166,7 +176,7 @@ export async function runOsascript(args, maxBuffer, timeoutMs = OSASCRIPT_TIMEOU
     if (error?.deadline === true) metadata.signal = 'SIGKILL';
     if (bulk?.nativeCode === -1743) Object.assign(metadata, { ppid: process.ppid, execPath: process.execPath });
     const failure = signal?.aborted ? signal.reason : timedOut
-      ? Object.assign(new Error(`osascript timed out after ${timeoutMs}ms (Dia may be unresponsive or showing a modal dialog)`), { bulkFallback: sawBulkFallback || Boolean(error?.stderr?.includes(BULK_FALLBACK_MARKER)) })
+      ? Object.assign(new Error(osascriptTimeoutMessage(timeoutMs)), { bulkFallback: sawBulkFallback || Boolean(error?.stderr?.includes(BULK_FALLBACK_MARKER)) })
       : error;
     // Lets inventory.read measure the time from this rejection to its own result.
     if (kill.killPath === 'exec_timeout' && failure && typeof failure === 'object') failure.osascriptRejectedAt = rejectedAt;

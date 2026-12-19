@@ -12,8 +12,18 @@ import { completeInventory, observeWindows, reconcileGoneWindows, restartEvidenc
 import { SAMPLE_CODES } from './resource-sample.js';
 import { ownerMatches, entryAlive } from './session-owner.js';
 import { pruneBridgeState } from './state-prune.js';
+import { readScriptActivity } from './osascript-inflight.js';
 
 export const devMaintenanceDisabled = (env = process.env, origin = getLogOrigin()) => origin === 'dev' && env.DIA_DEV_DISABLE_MAINTENANCE === '1';
+
+// True when the registry holds an entry only a native sweep can settle: a pending
+// creation, a requested or unfinished close, or a window whose owner is gone. A
+// clean registry needs no startup sweep; the periodic timer still runs.
+export function hasSweepWork(registry, { alive = pidAlive, dir = WINDOW_STATE_DIR } = {}) {
+  try {
+    return registry.some(entry => entry.pending || entry.closeRequested || entry.closing || !entryAlive(entry, { alive, dir }));
+  } catch { return true; }
+}
 const read = file => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } };
 
 // flock is held by this process's open file description, including after the
@@ -81,6 +91,9 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
   register, registerIfAbsent, retain, unregister, unregisterPending, getWindowForTarget, logger,
   resourceSample, idleFreeze, longLived = reportLongLivedWindows, goneEvidence = restartEvidence, pruneState = pruneBridgeState,
   dir = WINDOW_STATE_DIR, acquire = acquireSweepLock, alive = pidAlive, now = Date.now, schedule = setInterval, cancel = clearInterval, origin = getLogOrigin(),
+  // Machine-wide AppleScript calls in flight. Test processes share one marker
+  // folder across files, so they inject this rather than read each other's.
+  scriptActivity = process.env.NODE_TEST_CONTEXT ? () => null : readScriptActivity,
   intervalMs = Number(process.env.DIA_SWEEP_INTERVAL_MS) || 600_000,
   startupMinMs = Number(process.env.DIA_STARTUP_SWEEP_MIN_MS) || 120_000,
   failureCooldownMs = Number(process.env.DIA_SWEEP_FAILURE_COOLDOWN_MS) || 60_000,
@@ -247,6 +260,14 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
         if (trigger === 'startup') { startupDone = true; appendFileSync(skipsFile, '\n'); }
         return [];
       }
+      // A background sweep that would spawn its own osascript yields to one already
+      // running on this machine (usually a tool's), instead of contending with it.
+      // Nothing is recorded: no failure, cooldown or schedule change.
+      if ((trigger === 'startup' || trigger === 'timer') && (!initial || initial.inventoryShared || initial.inventoryReused)) {
+        let inFlight = null;
+        try { inFlight = scriptActivity()?.appleScriptInFlightMachine; } catch { /* Unknown activity never blocks a sweep. */ }
+        if (inFlight > 0) { skipped = true; return []; }
+      }
       props.cooldownSkips = stamp.cooldownSkips || 0;
       delete stamp.cooldownSkips;
       const state = await freshState(initial, 'read_inventory');
@@ -400,13 +421,16 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
       if (reuseUnchanged && result.changed) logContext.getStore()?.windowPhases?.sweepChanged?.();
       return !reuseUnchanged || result.changed || !result.complete || result.inventoryRefreshed;
     },
-    start: () => {
+    // immediate: false arms only the periodic timer and marks startup done, so
+    // later tool reads do not trigger a startup sweep either.
+    start: ({ immediate = true } = {}) => {
       if (disabled) return Promise.resolve([]);
       if (active) return running || Promise.resolve();
       active = true;
       stopped = false;
       timer = schedule(() => run('timer'), intervalMs);
       timer.unref?.();
+      if (!immediate) { startupDone = true; return Promise.resolve([]); }
       return run('startup');
     },
     stop: () => { stopped = true; active = false; if (timer) cancel(timer); controller?.abort(Object.assign(new Error('Sweep stopped'), { code: SWEEP_STOPPED })); return running; }

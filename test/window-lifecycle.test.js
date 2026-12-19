@@ -779,3 +779,31 @@ for (const cached of ['hot', 'evaluate_reused']) test(`a freeze between a ${cach
   assert.equal(result.isError, undefined, result.content[0].text); assert.equal(actions, 1); assert.equal(raced, true);
   assert.equal(f.read()[0].frozen, null); await bridge.stopSweeps();
 });
+
+// Bound-tab CDP tools reuse a recent native snapshot, but never to wake a frozen
+// window: cached native identity is revalidated with one fresh read first.
+for (const tool of ['dia_navigate', 'dia_page_state', 'dia_cdp', 'dia_screenshot', 'dia_upload']) test(`${tool} on a bound tab in a frozen window reads fresh inventory before waking`, async t => {
+  const f = fixture(t); await f.freeze(); const handlers = new Map();
+  f.bindings.set('tab', { tabId: 'tab', profileName: 'Alpha', targetId: 'target', browserContextId: 'context', windowId: 'agent', nav: { entryId: 1, index: 0, entryIds: [1] } });
+  const reads = [];
+  const readInventory = async options => { reads.push(options); return { inventory: f.inventory }; };
+  readInventory.freshSnapshot = () => ({ inventory: f.inventory, inventoryAgeMs: 10 });
+  const act = async () => { assert.equal(f.visible, 'visible', 'action ran on a hidden frozen page'); f.calls.push({ method: 'ACTION' }); return {}; };
+  const bridge = createBridge({ server: { tool: (name, _desc, _schema, fn) => handlers.set(name, fn) }, logger() {},
+    readInventory, sweepOptions: { dir: f.dir }, lifecycleOptions: f.options,
+    windows: { readRegistry: f.read, updateWindowLifecycle: f.update }, tabs: { tabBindings: f.bindings },
+    cdp: { getBrowserTargets: async () => f.pages, getWindowForTarget: f.options.getWindowForTarget,
+      callTarget: async (page, method, params) => method === 'Page.getNavigationHistory'
+        ? { entries: [{ id: 1, url: 'https://fixture.test/', transitionType: 'typed' }], currentIndex: 0 } : f.callTarget(page, method, params),
+      evaluateTarget: async () => { await act(); return { result: { value: { title: 'fixture' } } }; },
+      screenshotTarget: async () => { await act(); return ''; }, navigateTarget: act, uploadFilesTarget: act } });
+  t.after(() => bridge.stopSweeps());
+  if (tool === 'dia_cdp') f.fail = (method, params) => { if (method === 'Runtime.evaluate' && params.expression === 'document.title') assert.equal(f.visible, 'visible'); };
+  const args = { profileName: 'Alpha', tabId: 'tab', method: 'Runtime.evaluate', params: { expression: 'document.title' }, url: 'https://next.test/', format: 'png', selector: 'input', paths: [] };
+  const result = await handlers.get(tool)(args);
+  assert.equal(result.isError, undefined, result.content[0].text);
+  if (tool === 'dia_screenshot') t.after(() => rmSync(JSON.parse(result.content[0].text).path, { force: true }));
+  assert.equal(reads.length, 1, 'one fresh read, not the cached snapshot');
+  assert.equal(reads[0].allowStale, false); assert.equal(reads[0].retry, true);
+  assert.equal(f.visible, 'visible'); assert.equal(f.read()[0].frozen, null);
+});

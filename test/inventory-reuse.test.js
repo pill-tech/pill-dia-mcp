@@ -140,10 +140,18 @@ test('evaluate opts in, logs zero inventoryWait, and still blocks outside naviga
   assert.equal(f.executions(), 1); assert.equal(f.reads(), 1);
 });
 
-for (const tool of ['dia_page_state', 'dia_navigate', 'dia_screenshot']) test(`${tool} keeps full inventory reads even for a reusable binding`, async () => {
+// 0.1.4: the other bound-tab CDP tools reuse the snapshot too; only dia_evaluate logs the reuse reason.
+for (const tool of ['dia_page_state', 'dia_navigate', 'dia_screenshot']) test(`${tool} reuses a fresh snapshot for a bound tab without logging evaluate metadata`, async t => {
   const f = bridgeFixture(); await f.read();
-  await f.handlers.get(tool)({ ...args, url: 'https://example.test/next', format: 'png' });
-  assert.equal(f.reads(), 2); assert.equal(f.rows.find(row => row.name === 'tool.call').props.inventoryReuse, undefined);
+  const result = await f.handlers.get(tool)({ ...args, url: 'https://example.test/next', format: 'png' });
+  let path; try { path = JSON.parse(result.content[0].text).path; } catch { /* An error reply has no capture. */ }
+  if (path) t.after(() => fs.rmSync(path, { force: true }));
+  assert.equal(f.reads(), 1); assert.equal(f.rows.find(row => row.name === 'tool.call').props.inventoryReuse, undefined);
+});
+test('dia_page_state with breakHang keeps its fresh read for a reusable binding', async () => {
+  const f = bridgeFixture(); await f.read();
+  await f.handlers.get('dia_page_state')({ ...args, breakHang: true });
+  assert.equal(f.reads(), 2);
 });
 
 for (const tool of ['dia_window_create', 'dia_window_close']) test(`${tool} still reads inventory`, async () => {

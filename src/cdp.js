@@ -54,7 +54,9 @@ export const preloadSocketTransport = () => import("ws");
 // Only connection-phase failures count as stale: the command was never sent, so a
 // single retry with freshly resolved targets cannot run a side effect twice.
 export function isStaleCdpError(error) {
-  if (error?.scriptDispatched || error?.tag === 'evaluate_pending') return false;
+  // A session closed on purpose (tab closed, MCP session ended, server exit) must
+  // never be reopened by a retry.
+  if (error?.scriptDispatched || error?.tag === 'evaluate_pending' || error?.tag === 'session_closed') return false;
   const text = String(error?.message || error);
   return /Unable to open|Timed out opening|socket closed before open|socket not open|ECONNREFUSED|ECONNRESET|fetch failed|has no WebSocket debugger URL|Unknown CDP page target/i.test(text);
 }
@@ -336,8 +338,9 @@ function closeCdpSessions(match, { explicit = true } = {}) {
 // Blink clears some emulation overrides on the whole page whenever any DevTools
 // session detaches from it (InspectorEmulationAgent::disable), even one that never
 // set them: the transient sockets dia_evaluate, dia_screenshot and others use. They
-// are the emulated media type, the default background color, the OS text scale and
-// the navigator platform (disable() resets the user agent override). The session
+// are the emulated media type, the default background color, the OS text scale, ad
+// highlighting (the overlay agent's disable()) and the navigator platform (disable()
+// resets the user agent and navigator overrides). The session
 // remembers the ones it set and sends them again after such a detach and before the
 // next command that uses another socket.
 // setEmulatedMedia replaces both the media type (missing means none) and the
@@ -345,6 +348,7 @@ function closeCdpSessions(match, { explicit = true } = {}) {
 // the features of the same call; a call without one leaves nothing to restore,
 // since Blink keeps the session's features through other sessions' detaches.
 const VOLATILE_REAPPLY_TIMEOUT_MS = 2000;
+const NAVIGATOR_PLATFORM_METHODS = ['Emulation.setUserAgentOverride', 'Network.setUserAgentOverride', 'Emulation.setNavigatorOverrides'];
 function trackVolatile(entry, method, params) {
   const p = params || {};
   if (method === 'Emulation.setEmulatedMedia') {
@@ -355,10 +359,12 @@ function trackVolatile(entry, method, params) {
     if (p.color != null) entry.volatile.set(method, { color: structuredClone(p.color) }); else entry.volatile.delete(method);
   } else if (method === 'Emulation.setEmulatedOSTextScale') {
     if (p.scale != null) entry.volatile.set(method, { scale: p.scale }); else entry.volatile.delete(method);
-  } else if (method === 'Emulation.setUserAgentOverride' || method === 'Network.setUserAgentOverride') {
-    // Both set the same per-session override; the latest call wins.
-    entry.volatile.delete('Emulation.setUserAgentOverride'); entry.volatile.delete('Network.setUserAgentOverride');
+  } else if (NAVIGATOR_PLATFORM_METHODS.includes(method)) {
+    // All three set the same per-session navigator platform; the latest call wins.
+    for (const other of NAVIGATOR_PLATFORM_METHODS) entry.volatile.delete(other);
     if (typeof p.platform === 'string' && p.platform !== '') entry.volatile.set(method, structuredClone(p));
+  } else if (method === 'Overlay.setShowAdHighlights') {
+    if (p.show === true) entry.volatile.set(method, { show: true }); else entry.volatile.delete(method);
   }
 }
 
@@ -369,9 +375,11 @@ function reapplyVolatile(entry) {
   // Shared by concurrent callers and run outside any one caller's signal.
   entry.reapplying = inventoryCall.run({ ...inventoryCall.getStore(), signal: undefined }, async () => {
     try {
-      for (const [method, params] of entry.volatile) {
+      for (const [method, params] of [...entry.volatile]) {
         if (entry.closed || entry.socket?.readyState !== SOCKET_OPEN) return;
-        await cdpCall(entry.socket, method, params, VOLATILE_REAPPLY_TIMEOUT_MS, { closeOnAbort: false, diagnoseFailure: false });
+        // One override the page refuses must not keep the others from coming back.
+        try { await cdpCall(entry.socket, method, params, VOLATILE_REAPPLY_TIMEOUT_MS, { closeOnAbort: false, diagnoseFailure: false }); }
+        catch { /* Best effort: the remaining overrides are still restored. */ }
       }
     } catch { /* Best effort: a closed tab or session has nothing left to restore. */ }
     finally { entry.reapplying = null; }
@@ -444,7 +452,11 @@ function ensureCdpSession(target) {
     if (!target.webSocketDebuggerUrl) throw await diagnoseCdpFailure(new Error(`Target ${target.targetId} has no WebSocket debugger URL`), "ws_open", DEFAULT_CDP_ENDPOINT);
     const opened = await openFreshSocket(target.webSocketDebuggerUrl, `target ${target.targetId}`);
     // The tab or session closed while connecting: never retain a late socket.
-    if (entry.closed) { destroySocket(opened); throw new CdpCommandNotSentError('session open', new Error('Target closed (session closed while connecting)')); }
+    if (entry.closed) {
+      destroySocket(opened);
+      const error = new CdpCommandNotSentError('session open', new Error('Target closed (session closed while connecting)'));
+      throw entry.explicitlyClosed ? Object.assign(error, { tag: 'session_closed' }) : error;
+    }
     socket = opened;
     sessionSockets.add(socket);
     pageSockets.set(socket, target);
@@ -475,6 +487,8 @@ async function callCdpSession(target, method, params, timeoutMs) {
         closeCdpSessions(candidate => candidate === entry, { explicit: false });
         if (attempt === 0) continue;
       }
+      // Closed on purpose while the command waited: no caller may retry it.
+      if (entry.explicitlyClosed && !error.tag) error.tag = 'session_closed';
       if (!error.errorClass) {
         const metadata = navigationMetadata(error);
         if (metadata.errorClass === 'target_closed') Object.assign(error, { ...metadata, step: 'tab_lookup' });

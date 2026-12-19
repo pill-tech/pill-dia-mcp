@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { callTarget, evaluateTarget, screenshotTarget, closeTarget, closeTargetViaBrowser, closeDownloadSubscriptions,
-  releaseDownloadSubscriptions, isSessionScopedCdpMethod, refusedCdpMethodError, socketTransport } from '../src/cdp.js';
+  releaseDownloadSubscriptions, isSessionScopedCdpMethod, refusedCdpMethodError, socketTransport, isStaleCdpError, withStaleRetry } from '../src/cdp.js';
 import { ownerContext } from '../src/session-owner.js';
 import { inventoryCall } from '../src/inventory-context.js';
 import { createBridge } from '../src/server.js';
@@ -15,7 +15,7 @@ const ownerA = { pid: 4242, daemonStartedAt: '2026-12-19T00:00:00.000Z', session
 const ownerB = { pid: 4242, daemonStartedAt: '2026-12-19T00:00:00.000Z', sessionId: 'session-b' };
 const persist = (target, method, params = {}) => callTarget(target, method, params, undefined, { persistSession: true });
 
-function fixture(t, { holdOpen = false, hang = new Set() } = {}) {
+function fixture(t, { holdOpen = false, hang = new Set(), failing = new Set() } = {}) {
   const sockets = [], requests = [], opens = [];
   class Socket extends EventTarget {
     readyState = 0;
@@ -28,6 +28,7 @@ function fixture(t, { holdOpen = false, hang = new Set() } = {}) {
       const { id, method, params } = JSON.parse(text);
       requests.push({ method, params, socket: this });
       if (hang.has(method)) return;
+      if (failing.has(method)) { queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id, error: { code: -32000, message: `${method} refused` } }) }))); return; }
       let result = {};
       if (method === 'Page.captureScreenshot') result = { data: 'iVBORw0KGgo=' };
       if (method === 'Runtime.evaluate') result = { result: { type: 'number', value: 390 } };
@@ -416,4 +417,68 @@ test('M7: a command waiting on a session that was closed on purpose does not reo
   await assert.rejects(late, /Target closed/);
   assert.equal(tab.readyState, 3);
   assert.equal(f.sockets.length, 2, 'no new session after server exit');
+});
+
+// 0.1.4 review polish (m1, m4, m5).
+test('m1: a session closed on purpose rejects with session_closed and a stale retry never reopens it', async t => {
+  assert.equal(isStaleCdpError(Error('socket not open')), true);
+  assert.equal(isStaleCdpError(Object.assign(Error('socket not open'), { tag: 'session_closed' })), false);
+  const f = fixture(t), target = page();
+  await ownerContext.run(ownerA, () => persist(target, 'Emulation.setTouchEmulationEnabled', { enabled: true }));
+  let attempts = 0;
+  const pending = ownerContext.run(ownerA, () => withStaleRetry(() => { attempts++; return persist(target, 'Emulation.setEmulatedMedia', { media: 'print' }); }));
+  releaseDownloadSubscriptions(ownerA); // the MCP session ends while the command waits
+  await assert.rejects(pending, error => error.tag === 'session_closed' && !isStaleCdpError(error));
+  assert.equal(attempts, 1, 'withStaleRetry did not retry');
+  assert.equal(f.sockets.length, 1, 'no session reopened');
+});
+
+test('m1: a tab closed while its session connects rejects with session_closed', async t => {
+  const f = fixture(t, { holdOpen: true });
+  const late = withStaleRetry(() => persist(page('T9'), 'Emulation.setEmulatedMedia', { media: 'screen' }));
+  await new Promise(resolve => setImmediate(resolve));
+  await closeTarget('T9');
+  f.opens.shift()();
+  await assert.rejects(late, error => error.tag === 'session_closed' && /session closed while connecting/.test(error.message));
+  assert.equal(f.sockets.length, 1, 'no retry opened another socket');
+});
+
+test('m4: navigator overrides share the navigator platform slot and ad highlights are restored until turned off', async t => {
+  const f = fixture(t), target = page();
+  await persist(target, 'Emulation.setNavigatorOverrides', { platform: 'iPhone' });
+  await persist(target, 'Overlay.setShowAdHighlights', { show: true });
+  const session = f.only('Emulation.setNavigatorOverrides');
+  let mark = f.requests.length;
+  await evaluateTarget(target, 'innerWidth');
+  await settle();
+  assert.deepEqual(sentOn(f, session, mark), [['Emulation.setNavigatorOverrides', { platform: 'iPhone' }], ['Overlay.setShowAdHighlights', { show: true }]]);
+  const agent = { userAgent: 'Mozilla/5.0 (Linux)', platform: 'Linux' };
+  await persist(target, 'Emulation.setUserAgentOverride', agent);
+  await persist(target, 'Overlay.setShowAdHighlights', { show: false });
+  mark = f.requests.length;
+  await evaluateTarget(target, 'innerWidth');
+  await settle();
+  // Restored before the command and again after its detach (the mark stays set); only the latest platform call, never ad highlights off.
+  assert.deepEqual([...new Set(sentOn(f, session, mark).map(row => JSON.stringify(row)))], [JSON.stringify(['Emulation.setUserAgentOverride', agent])]);
+  await persist(target, 'Emulation.setNavigatorOverrides', { platform: 'MacIntel' });
+  await persist(target, 'Emulation.setNavigatorOverrides', { platform: '' });
+  mark = f.requests.length;
+  await evaluateTarget(target, 'innerWidth');
+  await settle();
+  assert.deepEqual(sentOn(f, session, mark), [], 'an empty platform clears the slot');
+});
+
+test('m5: one refused override does not stop the others from being restored', async t => {
+  const failing = new Set();
+  const f = fixture(t, { failing }), target = page();
+  await persist(target, 'Emulation.setEmulatedMedia', { media: 'print' });
+  await persist(target, 'Emulation.setDefaultBackgroundColorOverride', { color: { r: 0, g: 0, b: 0, a: 0 } });
+  await persist(target, 'Emulation.setEmulatedOSTextScale', { scale: 1.5 });
+  const session = f.only('Emulation.setEmulatedMedia');
+  failing.add('Emulation.setEmulatedMedia');
+  const mark = f.requests.length;
+  await evaluateTarget(target, 'innerWidth');
+  await settle(); await settle();
+  assert.deepEqual(sentOn(f, session, mark).map(([method]) => method), VOLATILE, 'every override was sent again despite the first refusal');
+  assert.equal(session.readyState, 1);
 });

@@ -9,7 +9,7 @@ import { setImmediate as yieldEventLoop } from "node:timers/promises";
 import { creationTimeoutMessage, logCreation as defaultCreationLog } from "./creation.js";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
-import { createWindowSweeper } from "./window-sweep.js";
+import { createWindowSweeper, hasSweepWork } from "./window-sweep.js";
 import { createResourceSampler } from "./resource-sample.js";
 import { sharedGpuBurstDetector } from "./gpu-burst.js";
 import { captureShape, imageSize, base64ImageMeta } from "./tool-telemetry.js";
@@ -24,7 +24,7 @@ import { recoverPendingCreation, pendingRecordId } from './pending-creation.js';
 import { matchAgentSeed } from './window-match.js';
 import { readScriptActivity } from './osascript-inflight.js';
 import { recentlyGone } from './gone-windows.js';
-import { inventoryCall, inventoryNote, isCachedInventory, readInventory as defaultReadInventory, createMappedStateReader } from "./inventory.js";
+import { inventoryCall, inventoryNote, isCachedInventory, isPreparedInventory, readInventory as defaultReadInventory, createMappedStateReader } from "./inventory.js";
 import { throwIfCancelled, withinCall } from "./inventory-context.js";
 import { randomUUID } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -39,7 +39,7 @@ import { redactValue, safeErrorMessage } from "./redact.js";
 import { loadContextMemory, rememberProfileContexts } from "./context-memory.js";
 import { DETAILS, OWNER_FILTERS, pageBytes, shapeProfiles, shapeWindows } from "./listing.js";
 
-export function createBridge({ owner = currentOwner(), runTool = fn => fn(), sharedResources = false, logger = defaultLog, onToolCall = () => {}, gpuBurst, cdp = {}, dia = {}, windows = {}, tabs = {}, memoryStore, readInventory: readInventorySource = defaultReadInventory, creationLog = defaultCreationLog, sweepOptions = {}, resourceOptions = {}, lifecycleOptions = {}, listPageBytes, toolTimeoutMs = Number(process.env.DIA_TOOL_TIMEOUT_MS) || 90_000,
+export function createBridge({ owner = currentOwner(), runTool = fn => fn(), sharedResources = false, lazySweeps = false, logger = defaultLog, onToolCall = () => {}, gpuBurst, cdp = {}, dia = {}, windows = {}, tabs = {}, memoryStore, readInventory: readInventorySource = defaultReadInventory, creationLog = defaultCreationLog, sweepOptions = {}, resourceOptions = {}, lifecycleOptions = {}, listPageBytes, toolTimeoutMs = Number(process.env.DIA_TOOL_TIMEOUT_MS) || 90_000,
   server = new McpServer({ name: "pill-dia-mcp", version: VERSION }) } = {}) {
   // Tests build many bridges with stubbed CDP; a real ps/footprint reader there would
   // only add noise, so they opt in by passing gpuBurst.
@@ -49,7 +49,7 @@ export function createBridge({ owner = currentOwner(), runTool = fn => fn(), sha
   const loggedServer = annotateTools(instrumentTools(server, { owner, runTool, write: logger, beforeCall: () => {
     void cdpDefaults.preloadSocketTransport().catch(() => {});
     onToolCall();
-  }, afterCall: info => burst?.afterTool(info), resolveProfile: resolveLogProfile, scriptActivity: readScriptActivity }));
+  }, afterCall: info => { armSweeps(); burst?.afterTool(info); }, resolveProfile: resolveLogProfile, scriptActivity: readScriptActivity }));
   const { activateTarget, breakTargetHang, closeTargetViaBrowser, callTarget, closeDownloadSubscriptions, releaseDownloadSubscriptions, closeTarget, createWindowTarget, evaluateTarget, getBrowserContexts, getBrowserTargets, getSystemProcessInfo, getWindowForTarget, getVersion, navigateTarget, screenshotTarget, uploadFilesTarget, withStaleRetry } = { ...cdpDefaults, ...cdp };
   const { activateApp, closeDiaTab, closeDiaWindow, createDiaTab, describeDiaProfiles, executeDiaJavascript, findDiaProfileForTab, findDiaProfiles, focusDiaProfile, focusDiaTab, frontmostApp, getDiaActiveProfile, isDiaApp } = { ...diaDefaults, ...dia };
   const { pidAlive, reconcileAbandonedClosingWindows, assertWindowNotClosing, requestWindowClose, claimRecoveredWindow, closeRecoveredSeed, classifyWindows, mainWindowId, readRegistry, registerWindow, registerWindowIfAbsent, retainConflictedWindow, registerPendingWindow, unregisterPendingWindow, resolvePendingWindows, pendingAgentWindows, sessionWindowFor, sweepAgentWindows, unregisterWindow } = { ...windowsDefaults, ...windows };
@@ -109,6 +109,18 @@ export function createBridge({ owner = currentOwner(), runTool = fn => fn(), sha
   const sweeper = createWindowSweeper({ readInventory: readInventorySource, readRegistry, sweepAgentWindows, resourceSample, idleFreeze: lifecycle.freeze,
     close: closeDiaWindow, targets: getBrowserTargets, closeTarget, getWindowForTarget,
     register: registerWindow, registerIfAbsent: registerWindowIfAbsent, retain: retainConflictedWindow, unregister: unregisterWindow, unregisterPending: unregisterPendingWindow, logger, ...sweepOptions });
+  // lazySweeps: an idle bridge (initialize and tools/list only) makes no AppleScript
+  // calls and schedules no timer. Sweeps arm once the first tool call has finished;
+  // the startup sweep runs only when the registry holds work for it.
+  let sweepsArmed = !lazySweeps, sweepsStopped = false;
+  function armSweeps() {
+    if (sweepsArmed || sweepsStopped) return;
+    sweepsArmed = true;
+    let immediate = true;
+    try { immediate = hasSweepWork(readRegistry(), { alive: sweepOptions.alive || pidAlive, dir: sweepOptions.dir || windowsDefaults.WINDOW_STATE_DIR }); } catch { /* Sweep as before. */ }
+    ownerContext.exit(() => void Promise.resolve(sweeper.start({ immediate })).catch(() => {}));
+  }
+  const stopSweeps = () => { sweepsStopped = true; return sweeper.stop(); };
   const createMappedTab = async (profile, url, options) => {
     const created = await mapTab(profile, url, { targets: getBrowserTargets, navigate: navigateTarget, bindings: tabBindings, history: tabHistory, close: closeDiaTab, checkNavigation: (target, binding) => checkTargetNavigation(target, binding, target => callTarget(target, "Page.getNavigationHistory", {}, undefined, { reuseSession: true })), ...options });
     try { await memoryStore?.remember([{ profile, browserContextId: created.browserContextId, mappingStatus: "mapped", mappingSource: "created_tab_binding" }]); }
@@ -162,10 +174,14 @@ async function guardNavigation(target, { binding, acknowledgeNavigation, mutatin
   return { blocked: false, info: change?.kind === "history" ? { navigationChange: change } : {} };
 }
 
-async function guardNativeNavigation(tabId, acknowledgeNavigation, timeoutMs) {
+// preparedState is the fresh inventory this tool call already read (prepareNativeTab):
+// the lookup maps it instead of reading again. Without one, a bound tab reuses a
+// recent native snapshot (or reads once); frozen windows still force a fresh read.
+async function guardNativeNavigation(tabId, acknowledgeNavigation, timeoutMs, preparedState) {
   const binding = tabBindings.get(tabId);
   if (!binding) return { blocked: false, info: {} };
-  const state = await tabTarget({ profileName: binding.profileName, tabId }, { mutation: true });
+  const state = await tabTarget({ profileName: binding.profileName, tabId }, isPreparedInventory(preparedState)
+    ? { mutation: true, preparedInventory: preparedState } : { reuseInventoryForBoundTab: true });
   return guardNavigation(state.target, { binding, acknowledgeNavigation, timeoutMs });
 }
 
@@ -289,15 +305,21 @@ async function touchNative(tabId, inventory) {
   if (matches.length === 1) await touchWindow(matches[0].id, inventory);
 }
 
+// Returns the fresh inventory it read, for the rest of the call to reuse, or null
+// when it read none (empty registry) or only a cached/failed one.
 async function prepareNativeTab(tabId) {
   const entries = readRegistry().filter(entry => !entry.pending);
-  if (!entries.length) return;
+  if (!entries.length) return null;
   try {
     const state = await readInventory({ retry: true });
-    if (!state.inventoryStale) return await touchNative(tabId, state.inventory);
+    if (!state.inventoryStale) {
+      await touchNative(tabId, state.inventory);
+      return isPreparedInventory(state) ? state : null;
+    }
   } catch { throwIfCancelled(); }
   // Native execution remains a recovery path when inventory is unavailable.
   for (const entry of entries) if (entry.lifecycleTargets?.some(ref => ref.tabId === tabId)) lifecycle.unavailable(entry.windowId);
+  return null;
 }
 
 // dia_profiles without the debugging endpoint: AppleScript inventory only, no
@@ -372,8 +394,8 @@ loggedServer.tool("dia_tab_focus", "Focus a Dia tab (in any window, including ag
   return observed("tabs", "tab.focus", () => focusDiaTab(tabId), { ids: { tabId } }); }, "dia_tab_focus"));
 
 loggedServer.tool("dia_tab_execute", "Execute JavaScript through Dia's supported AppleScript tab API. Prefer dia_evaluate for background CDP execution when the tab maps cleanly.", { tabId: z.string().min(1), javascript: z.string(), acknowledgeNavigation: acknowledgementParam }, async ({ tabId, javascript, acknowledgeNavigation }) => safely(async () => {
-  await prepareNativeTab(tabId);
-  const guard = await guardNativeNavigation(tabId, acknowledgeNavigation);
+  const prepared = await prepareNativeTab(tabId);
+  const guard = await guardNativeNavigation(tabId, acknowledgeNavigation, undefined, prepared);
   if (guard.blocked) return guard.info;
   throwIfCancelled();
   return { ...guard.info, ...await executeDiaJavascript(tabId, javascript) };
@@ -858,12 +880,14 @@ function assertOwnTarget(state, tabId) {
 }
 
 loggedServer.tool("dia_tab_close", "Close an exact Dia tab or page target. CDP target closure is background; native Dia tab closure uses the supported app API and may affect visible app state.", { profileName: z.string().min(1), tabId: z.string().min(1).optional(), targetId: z.string().min(1).optional(), acknowledgeNavigation: acknowledgementParam }, async ({ profileName, tabId, targetId, acknowledgeNavigation }) => safely(async () => {
-  if (tabId) await prepareNativeTab(tabId);
+  // One native inventory read serves the whole close. The recovery path below
+  // reads again: the attempted close may have changed native state.
+  const prepared = tabId ? await prepareNativeTab(tabId) : null;
   let closeAttempted = false;
   try {
     if (!tabId && !targetId) throw new Error("Provide tabId or targetId");
     if (tabId && targetId) {
-      const state = await tabTarget({ profileName, tabId, targetId }, { mutation: true });
+      const state = await tabTarget({ profileName, tabId, targetId }, { mutation: true, ...(prepared ? { preparedInventory: prepared } : {}) });
       const guard = await guardNavigation(state.target, { acknowledgeNavigation, timeoutMs: 2000 });
       if (guard.blocked) return guard.info;
       throwIfCancelled();
@@ -879,9 +903,9 @@ loggedServer.tool("dia_tab_close", "Close an exact Dia tab or page target. CDP t
       closeAttempted = true;
       return { ...guard.info, profileName, route: "background_cdp", ...await observed("tabs", "tab.close", () => closeTarget(targetId), { ids: { targetId } }) };
     }
-    const inventory = (await readInventory({ retry: true })).inventory;
-    findDiaProfileForTab(inventory, profileName, tabId);
-    const guard = await guardNativeNavigation(tabId, acknowledgeNavigation, 2000);
+    const state = prepared || await readInventory({ retry: true });
+    findDiaProfileForTab(state.inventory, profileName, tabId);
+    const guard = await guardNativeNavigation(tabId, acknowledgeNavigation, 2000, state);
     if (guard.blocked) return guard.info;
     throwIfCancelled();
     closeAttempted = true;
@@ -908,7 +932,7 @@ loggedServer.tool("dia_tab_activate", "Make a tab the selected tab inside its ow
 }, "dia_tab_activate"));
 
 loggedServer.tool("dia_navigate", "Navigate an exact page in a selected Dia profile in the background.", { profileName: z.string().min(1), tabId: z.string().optional(), targetId: z.string().optional(), url: z.string().url(), acknowledgeNavigation: acknowledgementParam }, async ({ profileName, tabId, targetId, url, acknowledgeNavigation }) => safelyCdp(async () => {
-  const state = await tabTarget({ profileName, tabId, targetId });
+  const state = await tabTarget({ profileName, tabId, targetId }, { reuseInventoryForBoundTab: true });
   const guard = await guardNavigation(state.target, { acknowledgeNavigation });
   if (guard.blocked) return guard.info;
   throwIfCancelled();
@@ -917,7 +941,7 @@ loggedServer.tool("dia_navigate", "Navigate an exact page in a selected Dia prof
 }, "dia_navigate"));
 
 loggedServer.tool("dia_page_state", "Read an exact Dia page's current URL, title, and basic document state in the background. Set breakHang:true to explicitly stop scripts on a hung tab in your own agent window and probe it; returns recovered:true without repeating the interrupted action.", { profileName: z.string().min(1), tabId: z.string().optional(), targetId: z.string().optional(), breakHang: z.boolean().default(false), acknowledgeNavigation: acknowledgementParam }, async ({ profileName, tabId, targetId, breakHang, acknowledgeNavigation }) => safelyCdp(async () => {
-  const state = await tabTarget({ profileName, tabId, targetId }, { mutation: breakHang });
+  const state = await tabTarget({ profileName, tabId, targetId }, { mutation: breakHang, reuseInventoryForBoundTab: !breakHang });
   if (breakHang) {
     const guard = await guardNavigation(state.target, { acknowledgeNavigation, timeoutMs: 2000 });
     if (guard.blocked) return guard.info;
@@ -942,10 +966,10 @@ loggedServer.tool("dia_evaluate", "Evaluate arbitrary JavaScript in an exact Dia
   return { ...guard.info, profileName, diaTabId: state.tab?.id || null, target: state.target, result };
 }, "dia_evaluate"));
 
-loggedServer.tool("dia_cdp", "Send an arbitrary Chrome DevTools Protocol command to an exact Dia page target and get its reply. Broad CDP access is intentional. Tab overrides (Emulation.*, Network.*, injected scripts) stay on the tab across calls until you clear them or the tab closes, the MCP session ends or the server exits; Browser.* permission and download overrides and Storage.overrideQuotaForOrigin apply to the whole profile until reset or the session ends. Clearing an override reverts it. Enabled domains (Network.enable, DOM.getDocument...) stay on until disabled. Commands that pause the page until an event is answered (Fetch.*, Network.setRequestInterception, Security.setOverrideCertificateErrors) are refused: there is no event stream.", { profileName: z.string().min(1), tabId: z.string().optional(), targetId: z.string().optional(), method: z.string().min(1), params: z.record(z.string(), z.unknown()).default({}), acknowledgeNavigation: acknowledgementParam }, async ({ profileName, tabId, targetId, method, params, acknowledgeNavigation }) => safelyCdp(async () => {
+loggedServer.tool("dia_cdp", "Send an arbitrary Chrome DevTools Protocol command to an exact Dia page target and get its reply. Broad CDP access is intentional. Tab overrides (Emulation.*, Network.*, injected scripts) stay on the tab across calls until you clear them or the tab closes, the MCP session ends or the server exits; Browser.* permission and download overrides and Storage.overrideQuotaForOrigin apply to a whole profile until reset or their connection ends (tab close, session end, server exit); without browserContextId they reach Chromium's default (last used) profile, so pass the tab's browserContextId from dia_profiles. Clearing an override reverts it. Enabled domains (Network.enable, DOM.getDocument...) stay on until disabled. Commands that pause the page until an event is answered (Fetch.*, Network.setRequestInterception, Security.setOverrideCertificateErrors) are refused: there is no event stream.", { profileName: z.string().min(1), tabId: z.string().optional(), targetId: z.string().optional(), method: z.string().min(1), params: z.record(z.string(), z.unknown()).default({}), acknowledgeNavigation: acknowledgementParam }, async ({ profileName, tabId, targetId, method, params, acknowledgeNavigation }) => safelyCdp(async () => {
   const refused = refusedCdpMethodError(method);
   if (refused) throw refused;
-  const state = await tabTarget({ profileName, tabId, targetId });
+  const state = await tabTarget({ profileName, tabId, targetId }, { reuseInventoryForBoundTab: true });
   const guard = await guardNavigation(state.target, { acknowledgeNavigation, mutating: method !== "Page.getNavigationHistory" });
   if (guard.blocked) return guard.info;
   throwIfCancelled();
@@ -970,7 +994,7 @@ loggedServer.tool("dia_cdp", "Send an arbitrary Chrome DevTools Protocol command
 }, "dia_cdp"));
 
 loggedServer.tool("dia_screenshot", "Capture an exact Dia page in the background and return the path of a private temporary PNG/JPEG file (0600, removed after an hour or when the server exits).", { profileName: z.string().min(1), tabId: z.string().optional(), targetId: z.string().optional(), format: z.enum(["png", "jpeg"]).default("png"), quality: z.number().int().min(0).max(100).optional() }, async ({ profileName, tabId, targetId, format, quality }) => safelyCdp(async () => {
-  const state = await tabTarget({ profileName, tabId, targetId });
+  const state = await tabTarget({ profileName, tabId, targetId }, { reuseInventoryForBoundTab: true });
   const guard = await guardNavigation(state.target, { mutating: false });
   throwIfCancelled();
   const transferStarted = performance.now();
@@ -988,7 +1012,7 @@ loggedServer.tool("dia_screenshot", "Capture an exact Dia page in the background
 }, "dia_screenshot"));
 
 loggedServer.tool("dia_upload", "Set files on an exact input[type=file] in a selected Dia page in the background. Paths must be absolute local regular files.", { profileName: z.string().min(1), tabId: z.string().optional(), targetId: z.string().optional(), selector: z.string().min(1), paths: z.array(z.string().min(1)).min(1), acknowledgeNavigation: acknowledgementParam }, async ({ profileName, tabId, targetId, selector, paths, acknowledgeNavigation }) => safelyCdp(async () => {
-  const state = await tabTarget({ profileName, tabId, targetId });
+  const state = await tabTarget({ profileName, tabId, targetId }, { reuseInventoryForBoundTab: true });
   const guard = await guardNavigation(state.target, { acknowledgeNavigation });
   if (guard.blocked) return guard.info;
   throwIfCancelled();
@@ -998,7 +1022,7 @@ loggedServer.tool("dia_upload", "Set files on an exact input[type=file] in a sel
 
 // Close this session's agent windows when the MCP process ends (session closed or
 // reconnected). keepOpen windows stay for the user. Windows of crashed sessions are
-// swept on bridge startup, periodically, and before creating another window.
+// swept after a bridge's first tool call, periodically, and before creating another window.
 let cleanedUp = false;
 async function keepOutsideNavigationWindows(inventory) {
   const controller = new AbortController();
@@ -1047,7 +1071,7 @@ async function closeOwnWindows() {
   if (cleanedUp) return;
   cleanedUp = true;
   try {
-    await sweeper.stop();
+    await stopSweeps();
     if (sharedResources) releaseDownloadSubscriptions(owner); else closeDownloadSubscriptions();
     const own = readRegistry().filter(entry => ownerMatches(entry, owner) && !entry.keepOpen);
     if (!own.length) return;
@@ -1076,21 +1100,21 @@ function deferOwnWindows() {
     } catch { /* The existing exit deadline must stay bounded even if state is unavailable. */ }
   }
 }
-return { server, closeOwnWindows: () => ownerContext.run({ ...owner, closing: true }, closeOwnWindows), deferOwnWindows: () => ownerContext.run({ ...owner, closing: true }, deferOwnWindows), startSweeps: sweeper.start, stopSweeps: sweeper.stop };
+return { server, closeOwnWindows: () => ownerContext.run({ ...owner, closing: true }, closeOwnWindows), deferOwnWindows: () => ownerContext.run({ ...owner, closing: true }, deferOwnWindows), startSweeps: sweeper.start, stopSweeps, armSweeps };
 }
 
-export const VERSION = "0.1.3";
+export const VERSION = "0.1.4";
 
 // Runs the stdio MCP server until stdin closes or a signal arrives.
 export async function main() {
   const activity = createBridgeActivity({ dir: windowsDefaults.WINDOW_STATE_DIR });
   process.on('exit', () => activity.close());
-  const { server, closeOwnWindows, deferOwnWindows, startSweeps, stopSweeps } = createBridge({ onToolCall: () => activity.markUsed(), memoryStore: { load: loadContextMemory, remember: rememberProfileContexts } });
+  // Sweeps start after the first tool call, not at boot (lazySweeps).
+  const { server, closeOwnWindows, deferOwnWindows, stopSweeps } = createBridge({ lazySweeps: true, onToolCall: () => activity.markUsed(), memoryStore: { load: loadContextMemory, remember: rememberProfileContexts } });
   const shutdown = createBridgeShutdown({ stopSweeps, closeOwnWindows, deferOwnWindows });
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => shutdown(signal));
   process.stdin.on("end", () => shutdown('stdin_end'));
   await server.connect(new StdioServerTransport());
-  void startSweeps();
 }
 
 if (isMainModule(import.meta.url, "server")) await main();

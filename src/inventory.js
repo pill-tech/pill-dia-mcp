@@ -13,6 +13,8 @@ import { inventorySnapshotFile, loadInventorySnapshot, saveInventorySnapshot, in
 const isScriptError = error => /osascript|Dia scripting|invalid JSON/.test(error?.message || "");
 
 export const isCachedInventory = state => Boolean(state.inventoryStale || state.inventoryShared || state.inventoryReused);
+// A fresh native read made earlier in the same tool call, safe to map instead of reading again.
+export const isPreparedInventory = state => Boolean(state && Array.isArray(state.inventory) && !isCachedInventory(state));
 
 export function inventoryNote(state) {
   return state.inventoryStale ? { inventory: `stale (${Math.round(state.inventoryAgeMs / 1000)}s), ${state.inventoryTimeout ? "AppleScript timed out" : "AppleScript failed"}` } : {};
@@ -150,8 +152,11 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
     try { return await pending; }
     finally { if (mappingInFlight === pending) mappingInFlight = undefined; }
   }
-  async function mapState({ mutation = false, reusedInventory, requireMappingProof = true }, previousMapping) {
-    const state = reusedInventory || await inventory({ allowStale: !mutation, retry: mutation });
+  async function mapState({ mutation = false, reusedInventory, preparedInventory, requireMappingProof = true }, previousMapping) {
+    // A tool that already read native inventory itself in this call hands it over,
+    // so the lookup does not spawn a second AppleScript read. Only a genuine fresh
+    // read qualifies: cached, shared or reused inventory always reads again.
+    const state = reusedInventory || (isPreparedInventory(preparedInventory) ? preparedInventory : await inventory({ allowStale: !mutation, retry: mutation }));
     const cached = isCachedInventory(state);
     // Inventory can finish before its starter proves the native/CDP identity.
     // Joiners wait for that proof, retaining their own cancellation and result.
@@ -223,7 +228,7 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
     return observed("profiles", "profile.lookup", async () => {
       const boundTabId = tabId || [...bindings].find(([, candidate]) => candidate.profileName === profileName && candidate.targetId === targetId)?.[0];
       let reusedInventory, reusedBinding;
-      if (options?.reuseInventoryForBoundTab && !options.mutation) {
+      if (options?.reuseInventoryForBoundTab && !options.mutation && !isPreparedInventory(options.preparedInventory)) {
         const binding = bindings.get(boundTabId);
         let reason = 'fresh';
         if (!Number.isFinite(reuseMs) || reuseMs <= 0) reason = 'disabled';
@@ -257,7 +262,7 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
         // Another tool may prune or change ownership while Target.getTargets is
         // in flight. Re-check with native data rather than resolving by URL.
         recordEvaluateInventoryReuse('mismatch');
-        state = await readMappedState({ ...options, mutation: true });
+        state = await readMappedState({ ...options, preparedInventory: undefined, mutation: true });
         assertOriginalTarget();
         // Preserve the target selected before the await, even when pruning
         // removed its binding and the fresh inventory offers a URL match.
