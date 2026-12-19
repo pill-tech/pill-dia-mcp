@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { bareRequires } from './bare-requires.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
@@ -59,9 +60,11 @@ const result = await build({
   logLevel: 'warning'
 });
 
+// Only Node built-ins (and ws's optional add-ons) may stay as runtime requires.
 for (const file of ['server.mjs', 'log-rollup.mjs', 'log-launcher.mjs']) {
   const text = readFileSync(join(root, 'dist', file), 'utf8');
-  if (/\b__require\(["']ws["']\)|\brequire\(["']ws["']\)/.test(text)) throw new Error(`dist/${file} still loads ws from node_modules`);
+  const missing = bareRequires(text);
+  if (missing.length) throw new Error(`dist/${file} still requires packages from node_modules: ${missing.join(', ')}`);
 }
 
 // Third-party notices for every package that ended up in the bundle.

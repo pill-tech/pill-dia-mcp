@@ -160,12 +160,12 @@ export function isCdpDownError(error) {
   return /fetch failed|ECONNREFUSED|ECONNRESET/i.test(String(error?.message || error) + String(error?.cause?.code || ""));
 }
 
-export function healCdp(execute = execFileAsync) {
+export function healCdp(execute = execFileAsync, { reason = "port_down" } = {}) {
   if (healing) return healing;
   if (Date.now() - lastHealFailedAt < HEAL_COOLDOWN_MS) {
     return Promise.reject(new Error("Dia CDP is unreachable and a relaunch in debug mode failed under a minute ago. Run `pill-dia-mcp --ensure-debug` or check ~/Library/Logs/pill-dia-mcp-debug.log."));
   }
-  healing = observed("cdp", "cdp.heal", () => execute(ENSURE_SCRIPT, ["--mode", "heal"], { timeout: HEAL_TIMEOUT_MS, killSignal: "SIGKILL" }), { props: { reason: "port_down" } })
+  healing = observed("cdp", "cdp.heal", () => execute(ENSURE_SCRIPT, ["--mode", "heal"], { timeout: HEAL_TIMEOUT_MS, killSignal: "SIGKILL" }), { props: { reason } })
     .catch(error => {
       lastHealFailedAt = Date.now();
       const detail = String(error?.stderr || error?.message || error).trim().split("\n").slice(-2).join(" | ");
@@ -275,14 +275,101 @@ async function ensureDownloadSubscription(target) {
 export function closeDownloadSubscriptions() {
   for (const entry of downloadSubscriptions.values()) entry.close();
   for (const entry of retainedEvaluates.values()) entry.close();
+  closeCdpSessions(() => true);
 }
 
 // HTTP session close: an observer outlives the session while a peer still uses it.
 // Retained evaluates belong to no session, so only process shutdown ends them.
+// The session's own dia_cdp sessions close with it, reverting their overrides.
 export function releaseDownloadSubscriptions(owner) {
   for (const entry of downloadSubscriptions.values()) {
     entry.owners.delete(downloadOwnerKey(owner));
     if (!entry.owners.size) entry.close();
+  }
+  closeCdpSessions(entry => entry.ownerKey === downloadOwnerKey(owner));
+}
+
+// Chromium keeps emulation, network and fetch overrides, injected scripts, granted
+// permissions and DOM node ids only while the DevTools session that set them stays
+// attached: closing that socket reverts them. dia_cdp sends these commands over one
+// long-lived socket per (owner, tab), kept apart from the download observer, so a
+// later dia_evaluate, dia_screenshot or dia_navigate sees them. It closes when the
+// tab, the MCP session or the process ends, or when the socket itself drops.
+const SESSION_DOMAINS = new Set(['Emulation', 'Network', 'Overlay', 'Fetch', 'CSS', 'DOM', 'Accessibility', 'Animation', 'Audits', 'Log', 'Performance']);
+const SESSION_METHODS = new Set([
+  'Page.addScriptToEvaluateOnNewDocument', 'Page.removeScriptToEvaluateOnNewDocument', 'Page.setBypassCSP', 'Page.setLifecycleEventsEnabled',
+  'Page.setDownloadBehavior', 'Page.setFontFamilies', 'Page.setFontSizes', 'Page.setWebLifecycleState', 'Page.setInterceptFileChooserDialog',
+  'Browser.grantPermissions', 'Browser.setPermission', 'Browser.resetPermissions', 'Browser.setDownloadBehavior',
+  'Security.setIgnoreCertificateErrors', 'Security.setOverrideCertificateErrors',
+  'Runtime.addBinding', 'Runtime.removeBinding', 'Storage.overrideQuotaForOrigin'
+]);
+export function isSessionScopedCdpMethod(method) {
+  if (typeof method !== 'string') return false;
+  const dot = method.indexOf('.');
+  return SESSION_METHODS.has(method) || (dot > 0 && SESSION_DOMAINS.has(method.slice(0, dot)));
+}
+
+const cdpSessions = new Map();
+const cdpSessionKey = (owner, targetId) => `${downloadOwnerKey(owner)}\0${targetId}`;
+function closeCdpSessions(match) {
+  for (const entry of [...cdpSessions.values()]) if (match(entry)) entry.close();
+}
+
+function ensureCdpSession(target) {
+  const owner = currentOwner(), key = cdpSessionKey(owner, target.targetId);
+  let entry = cdpSessions.get(key);
+  // A recreated target or a socket that dropped without its close event: start over.
+  if (entry && (entry.endpoint !== target.webSocketDebuggerUrl || (entry.socket && entry.socket.readyState !== SOCKET_OPEN))) entry.close();
+  entry = cdpSessions.get(key);
+  if (entry) return withinCall(entry.ready);
+  let socket, closed = false;
+  entry = { ownerKey: downloadOwnerKey(owner), targetId: target.targetId, endpoint: target.webSocketDebuggerUrl, socket: null, ready: null };
+  const onClose = () => entry.close();
+  entry.close = () => {
+    if (closed) return;
+    closed = true;
+    if (cdpSessions.get(key) === entry) cdpSessions.delete(key);
+    if (socket) { socket.removeEventListener('close', onClose); socket.removeEventListener('error', onClose); destroySocket(socket); }
+  };
+  cdpSessions.set(key, entry);
+  // Concurrent callers share one open. It runs outside the first caller's signal, so
+  // that caller's cancellation cannot fail a peer waiting on the same session.
+  entry.ready = inventoryCall.run({ ...inventoryCall.getStore(), signal: undefined }, async () => {
+    if (!target.webSocketDebuggerUrl) throw await diagnoseCdpFailure(new Error(`Target ${target.targetId} has no WebSocket debugger URL`), "ws_open", DEFAULT_CDP_ENDPOINT);
+    const opened = await openFreshSocket(target.webSocketDebuggerUrl, `target ${target.targetId}`);
+    // The tab or session closed while connecting: never retain a late socket.
+    if (closed) { destroySocket(opened); throw new CdpCommandNotSentError('session open', new Error('Target closed (session closed while connecting)')); }
+    socket = opened;
+    pageSockets.set(socket, target);
+    socket.addEventListener('close', onClose);
+    socket.addEventListener('error', onClose);
+    entry.socket = socket;
+    return socket;
+  });
+  entry.ready.catch(() => entry.close());
+  return withinCall(entry.ready);
+}
+
+async function callCdpSession(target, method, params, timeoutMs) {
+  setLogTarget(target);
+  for (let attempt = 0; ; attempt++) {
+    const socket = await ensureCdpSession(target);
+    try {
+      // One aborted or expired command must not drop the session's other overrides.
+      return await cdpCall(socket, method, params, timeoutMs, { closeOnAbort: false });
+    } catch (error) {
+      throwIfCancelled();
+      // A socket that was already closed never sent the command: evict it and retry once.
+      if (error instanceof CdpCommandNotSentError && socket.readyState !== SOCKET_OPEN) {
+        closeCdpSessions(entry => entry.socket === socket);
+        if (attempt === 0) continue;
+      }
+      if (!error.errorClass) {
+        const metadata = navigationMetadata(error);
+        if (metadata.errorClass === 'target_closed') Object.assign(error, { ...metadata, step: 'tab_lookup' });
+      }
+      throw error;
+    }
   }
 }
 
@@ -893,6 +980,7 @@ export async function closeTargetViaBrowser(targetId, { waitForDestroyed = false
     if (!result.success) throw new Error("Browser refused to close target");
     if (destroyed) await destroyed;
     downloadSubscriptions.get(targetId)?.close();
+    closeCdpSessions(entry => entry.targetId === targetId);
     lastSuccess.delete(targetId);
     return { targetId, closed: true };
   } finally { markInventoryChanged(); stopWaiting(); closeSocket(socket); }
@@ -904,7 +992,10 @@ export async function callBrowser(method, params = {}, timeoutMs = 2000) {
   finally { closeSocket(socket); }
 }
 
-export async function callTarget(target, method, params = {}, timeoutMs = CALL_TIMEOUT_MS, { measurePhases = false, reuseSession = false, evaluateCapture } = {}) {
+// persistSession: dia_cdp's session-scoped commands (isSessionScopedCdpMethod), kept
+// on the tab's long-lived socket so their effect outlives the call.
+export async function callTarget(target, method, params = {}, timeoutMs = CALL_TIMEOUT_MS, { measurePhases = false, reuseSession = false, persistSession = false, evaluateCapture } = {}) {
+  if (persistSession) return callCdpSession(target, method, params, timeoutMs);
   const attached = reuseSession && downloadSubscriptions.get(target.targetId)?.socket;
   // A wake borrows the observer. Keep it available for terminateExecution when
   // an expired lifecycle command cannot make a busy renderer answer.
@@ -1056,6 +1147,7 @@ export async function closeTarget(targetId) {
   return changesInventory(() => fetchWithTimeout(`${DEFAULT_CDP_ENDPOINT}/json/close/${encodeURIComponent(targetId)}`, {}, HTTP_TIMEOUT_MS, async response => {
     const text = await response.text();
     if (!response.ok) throw new Error(`Unable to close Dia tab: CDP HTTP ${response.status}: ${text.slice(0, 500)}`);
+    closeCdpSessions(entry => entry.targetId === targetId);
     return { targetId, result: text };
   }));
 }

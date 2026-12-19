@@ -102,10 +102,37 @@ function parseCursor(cursor, print) {
 
 const size = value => Buffer.byteLength(JSON.stringify(value) ?? "");
 
+// Bytes of a page outside its header and rows: the row list's key, rows, next.
+const ENVELOPE_BYTES = 80;
+
 // What is left for rows once a page's other fields are in. At least a quarter of
 // the budget stays for rows, so paging still advances under a large header.
 function budget(maxBytes = DEFAULT_PAGE_BYTES, header) {
-  return Math.max(Math.floor(maxBytes / 4), maxBytes - size(header) - 80);
+  return Math.max(Math.floor(maxBytes / 4), maxBytes - size(header) - ENVELOPE_BYTES);
+}
+
+// Page 1 also carries the listing's metadata lists (recently closed windows,
+// pending and in-flight agent windows, the window summary). Keep that header
+// within the three quarters of the budget rows do not reserve, so page 1 stays
+// inside the budget too: every list keeps the same number of first entries (the
+// most that fit) and says how many were left out (`<list>Omitted`), so no list is
+// emptied to make room for another. Rows and cursors are unchanged.
+const HEADER_LISTS = ["recentlyGone", "pendingAgentWindows", "agentWindowCreations", "windows"];
+export function fitHeader(header, maxBytes = DEFAULT_PAGE_BYTES) {
+  const limit = maxBytes - Math.floor(maxBytes / 4) - ENVELOPE_BYTES;
+  if (size(header) <= limit) return header;
+  const lists = HEADER_LISTS.filter(key => Array.isArray(header[key]) && header[key].length);
+  const capped = keep => {
+    const out = { ...header };
+    for (const key of lists) if (header[key].length > keep) {
+      out[key] = header[key].slice(0, keep);
+      out[`${key}Omitted`] = header[key].length - keep;
+    }
+    return out;
+  };
+  let lo = 0, hi = Math.max(0, ...lists.map(key => header[key].length)) - 1;
+  while (lo < hi) { const mid = Math.ceil((lo + hi) / 2); if (size(capped(mid)) <= limit) lo = mid; else hi = mid - 1; }
+  return capped(lo);
 }
 
 // Pages rows by a byte budget. A row's `sub` list (its tabs) may be split across
@@ -164,7 +191,7 @@ export function shapeProfiles(full, { detail, cursor, profile, maxBytes } = {}) 
       more: "Tabs per window and profile: detail \"full\" (paged; pass next as cursor). Windows: dia_windows." };
   }
   const first = !cursor;
-  const header = { ...rest, detail: "full", ...(first ? { active, recentlyGone, windows, cdp } : {}) };
+  const header = fitHeader({ ...rest, detail: "full", ...(first ? { active, recentlyGone, windows, cdp } : {}) }, maxBytes);
   const page = pageRows(rows, { cursor, maxBytes: budget(maxBytes, header), sub: "tabs", key: profileKey });
   return { ...header, profiles: page.rows, rows: page.total, next: page.next };
 }
@@ -223,8 +250,8 @@ export function shapeWindows(full, windows, { detail, cursor, profile, owner, ma
     return { ...head, profiles: profileNames, tabCount: new Set(profiles.flatMap(entry => entry.tabs.map(tab => tab.id))).size };
   });
   const first = !cursor;
-  const header = { ...rest, detail: "full", ...(Object.keys(filters).length ? { filters } : {}),
-    ...(first ? { recentlyGone, pendingAgentWindows, agentWindowCreations } : {}) };
+  const header = fitHeader({ ...rest, detail: "full", ...(Object.keys(filters).length ? { filters } : {}),
+    ...(first ? { recentlyGone, pendingAgentWindows, agentWindowCreations } : {}) }, maxBytes);
   const page = pageRows(rows, { cursor, maxBytes: budget(maxBytes, header), key: windowKey });
   return { ...header, windows: page.rows, rows: page.total, next: page.next };
 }

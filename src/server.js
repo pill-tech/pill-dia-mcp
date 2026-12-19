@@ -31,7 +31,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import * as cdpDefaults from "./cdp.js";
-import { CDP_ENDPOINT, CDP_DOWN_HINT, cdpDownError, isCdpDownError, resolveProfileContexts } from "./cdp.js";
+import { CDP_ENDPOINT, CDP_DOWN_HINT, cdpDownError, isCdpDownError, isSessionScopedCdpMethod, resolveProfileContexts } from "./cdp.js";
 import * as diaDefaults from "./dia.js";
 import * as windowsDefaults from "./windows.js";
 import * as tabsDefaults from "./tabs.js";
@@ -942,13 +942,16 @@ loggedServer.tool("dia_evaluate", "Evaluate arbitrary JavaScript in an exact Dia
   return { ...guard.info, profileName, diaTabId: state.tab?.id || null, target: state.target, result };
 }, "dia_evaluate"));
 
-loggedServer.tool("dia_cdp", "Send an arbitrary Chrome DevTools Protocol command to an exact Dia page target. Broad CDP access is intentional.", { profileName: z.string().min(1), tabId: z.string().optional(), targetId: z.string().optional(), method: z.string().min(1), params: z.record(z.string(), z.unknown()).default({}), acknowledgeNavigation: acknowledgementParam }, async ({ profileName, tabId, targetId, method, params, acknowledgeNavigation }) => safelyCdp(async () => {
+loggedServer.tool("dia_cdp", "Send an arbitrary Chrome DevTools Protocol command to an exact Dia page target. Broad CDP access is intentional. Session-scoped state (Emulation.*, Network.*, Fetch.*, injected scripts, permissions) stays applied to the tab across calls until you clear it or the tab or session closes.", { profileName: z.string().min(1), tabId: z.string().optional(), targetId: z.string().optional(), method: z.string().min(1), params: z.record(z.string(), z.unknown()).default({}), acknowledgeNavigation: acknowledgementParam }, async ({ profileName, tabId, targetId, method, params, acknowledgeNavigation }) => safelyCdp(async () => {
   const state = await tabTarget({ profileName, tabId, targetId });
   const guard = await guardNavigation(state.target, { acknowledgeNavigation, mutating: method !== "Page.getNavigationHistory" });
   if (guard.blocked) return guard.info;
   throwIfCancelled();
   if (method !== "Page.captureScreenshot") {
-    const result = await callTarget(state.target, method, params);
+    // Page.navigate keeps callTarget's download and navigation path.
+    const result = isSessionScopedCdpMethod(method)
+      ? await callTarget(state.target, method, params, undefined, { persistSession: true })
+      : await callTarget(state.target, method, params);
     return { ...guard.info, profileName, diaTabId: state.tab?.id || null, target: state.target, method, result };
   }
   // Raw captures can allocate beyond-viewport GPU surfaces (#93: +1.35 GiB each);
@@ -1074,7 +1077,7 @@ function deferOwnWindows() {
 return { server, closeOwnWindows: () => ownerContext.run({ ...owner, closing: true }, closeOwnWindows), deferOwnWindows: () => ownerContext.run({ ...owner, closing: true }, deferOwnWindows), startSweeps: sweeper.start, stopSweeps: sweeper.stop };
 }
 
-export const VERSION = "0.1.2";
+export const VERSION = "0.1.3";
 
 // Runs the stdio MCP server until stdin closes or a signal arrives.
 export async function main() {

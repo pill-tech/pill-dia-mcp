@@ -8,6 +8,7 @@ import { SCRIPT_STEPS, SCRIPT_STEP_MARKER, SCRIPT_CALLERS, JXA_STEP, scriptFailu
 import { scriptTracker } from './osascript-inflight.js';
 import { BULK_METADATA_MARKER, FALLBACK_REASONS, inventoryFallbackMetadata, automationDeniedMessage, killMetadata } from './osascript-metadata.js';
 import { screenLocked } from './screen-lock.js';
+import { healCdp } from './cdp.js';
 
 const execFileDefault = promisify(execFile);
 // execFile does not forward extra stdio descriptors. A dispatched mutation must
@@ -362,7 +363,11 @@ JSON.stringify({
 // background sweeps (inventoryCall.noLaunch) check first and never start Dia.
 export const DIA_NOT_RUNNING = "Dia Browser is not running. Open Dia and retry.";
 async function defaultDiaRunning() {
-  if (process.env.DIA_ASSUME_RUNNING === "1") return true; // tests with a stand-in osascript
+  // DIA_ASSUME_RUNNING is a test-only hook for the test suite and
+  // scripts/probe-read-only.mjs, which run a stand-in osascript on machines without
+  // Dia: "1" skips pgrep and reports Dia running, "0" reports it closed. Never set
+  // it in a real install: it hides whether Dia runs from the read-only launch guard.
+  if (process.env.DIA_ASSUME_RUNNING === "1") return true;
   if (process.env.DIA_ASSUME_RUNNING === "0") return false;
   try {
     await execFileAsync("pgrep", ["-u", String(process.getuid()), "-x", "Dia"], { timeout: 3000 });
@@ -372,13 +377,36 @@ async function defaultDiaRunning() {
   }
 }
 let diaRunningCheck = defaultDiaRunning;
+let lastSeenRunning = 0;
 export function setDiaRunningCheck(check) {
   const previous = diaRunningCheck;
   diaRunningCheck = check || defaultDiaRunning;
+  lastSeenRunning = 0;
   return previous;
 }
+// A Standard call that finds Dia closed starts it straight into debug mode
+// (bin/dia-ensure-debug), so the Apple Event that follows finds it running.
+// Otherwise that Apple Event would launch Dia without its debugging port, and the
+// first CDP call would quit and relaunch it 20-50 s later. Read-only calls and
+// sweeps (noLaunch) and calls that never heal (noAutoHeal) never get here.
+let launchInDebugMode = () => healCdp(undefined, { reason: "not_running" });
+export function setDiaDebugLaunch(launch) {
+  const previous = launchInDebugMode;
+  launchInDebugMode = launch;
+  return previous;
+}
+const RUNNING_RECHECK_MS = 30_000;
+async function launchClosedDiaInDebugMode(call) {
+  if (!call || call.noAutoHeal || process.env.DIA_AUTO_HEAL === "0") return;
+  // pgrep is a process spawn: skip it while Dia was seen running moments ago.
+  if (performance.now() - lastSeenRunning < RUNNING_RECHECK_MS && lastSeenRunning) return;
+  if (await diaRunningCheck()) { lastSeenRunning = performance.now(); return; }
+  try { await launchInDebugMode(); lastSeenRunning = performance.now(); }
+  catch { /* The Apple Event still launches Dia; the CDP heal path reports its own failure. */ }
+}
 export async function assertDiaRunningForReads() {
-  if (!inventoryCall.getStore()?.noLaunch) return;
+  const call = inventoryCall.getStore();
+  if (!call?.noLaunch) return launchClosedDiaInDebugMode(call);
   if (!(await diaRunningCheck())) throw Object.assign(new Error(DIA_NOT_RUNNING), { tag: "dia_not_running", diaNotRunning: true });
 }
 

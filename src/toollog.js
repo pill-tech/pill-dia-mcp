@@ -420,7 +420,7 @@ export function safeLine(input, now = new Date(), { stamp = true } = {}) {
   if (['hit', 'miss', 'remembered'].includes(input.props?.outcome)) props.outcome = input.props.outcome;
   if (input.name === 'tab.navigation_baseline' && input.props?.outcome === 'recovered') props.outcome = 'recovered';
   if (['heal', 'login', 'guard'].includes(input.props?.mode)) props.mode = input.props.mode;
-  if (['port_down', 'stale_socket', 'manual', 'debug_flag_missing'].includes(input.props?.reason)) props.reason = input.props.reason;
+  if (['port_down', 'not_running', 'stale_socket', 'manual', 'debug_flag_missing'].includes(input.props?.reason)) props.reason = input.props.reason;
   if (['launcher.run', 'launcher.relaunch'].includes(input.name)) {
     const causes = ['timeout', 'refused', 'bad_response', 'other'];
     for (const key of ['probeCause', 'waitCause']) if (causes.includes(input.props?.[key])) props[key] = input.props[key];

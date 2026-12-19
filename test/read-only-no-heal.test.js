@@ -34,9 +34,10 @@ async function world(t, { running = '1', pending = false } = {}) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const bin = join(root, 'bin'), state = join(root, 'state'), windows = join(state, 'windows'), temp = join(root, 'tmp');
   for (const dir of [bin, windows, temp]) mkdirSync(dir, { recursive: true });
-  const heals = join(root, 'heals'), scripts = join(root, 'osascript-calls');
+  const heals = join(root, 'heals'), scripts = join(root, 'osascript-calls'), order = join(root, 'order');
   writeFileSync(join(bin, 'osascript'), `#!/bin/sh
 echo call >> "${scripts}"
+echo osascript >> "${order}"
 case "$*" in
   *'scriptStep("bulk_read")'*) printf '%s' '${JSON.stringify({ inventory, bulkFallback: false })}' ;;
   *) printf '{}' ;;
@@ -44,7 +45,7 @@ esac
 `);
   chmodSync(join(bin, 'osascript'), 0o755);
   const recorder = join(bin, 'ensure-recorder');
-  writeFileSync(recorder, `#!/bin/sh\necho "$*" >> "${heals}"\nexit 1\n`);
+  writeFileSync(recorder, `#!/bin/sh\necho "$*" >> "${heals}"\necho heal >> "${order}"\nexit 1\n`);
   chmodSync(recorder, 0o755);
   if (pending) registerPendingWindow('about:blank#dia-agent-window-readonlytest', {
     dir: windows, pid: 2147483646, seedTargetId: 'seed-target', profileName: 'Alpha', createdAt: new Date(Date.now() - 60_000).toISOString() });
@@ -62,7 +63,8 @@ esac
     return { isError: Boolean(result.isError), text, json: (() => { try { return JSON.parse(text); } catch { return null; } })() };
   };
   return { call, heals: () => existsSync(heals) ? readFileSync(heals, 'utf8').trim().split('\n').filter(Boolean) : [],
-    scripts: () => existsSync(scripts) ? readFileSync(scripts, 'utf8').trim().split('\n').filter(Boolean).length : 0 };
+    scripts: () => existsSync(scripts) ? readFileSync(scripts, 'utf8').trim().split('\n').filter(Boolean).length : 0,
+    order: () => existsSync(order) ? readFileSync(order, 'utf8').trim().split('\n').filter(Boolean) : [] };
 }
 
 test('read-only tools never heal when the debugging endpoint refuses connections', async t => {
@@ -109,4 +111,13 @@ test('read-only tools never launch a closed Dia', async t => {
   }
   assert.equal(w.scripts(), 0, 'no Apple Event was sent, so nothing could launch Dia');
   assert.deepEqual(w.heals(), []);
+});
+
+test('a Standard call that finds Dia closed starts it in debug mode before any Apple Event', async t => {
+  const w = await world(t, { running: '0' });
+  // dia_tab_focus is native only: no CDP call could heal first, so the launch comes from the native path.
+  await w.call('dia_tab_focus', { tabId: '101' });
+  assert.deepEqual(w.heals(), ['--mode heal'], 'one debug-mode launch');
+  assert.equal(w.order()[0], 'heal', 'dia-ensure-debug ran before the first Apple Event');
+  assert.ok(w.order().includes('osascript'), 'the native read still ran after the launch attempt');
 });

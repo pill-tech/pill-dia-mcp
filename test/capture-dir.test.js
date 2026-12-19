@@ -32,3 +32,21 @@ test('captures go to a private folder under TMPDIR, 0700 with 0600 files, pruned
   assert.ok(out.count <= out.max, `${out.count} captures kept`);
   assert.equal(execFileSync('ls', [temp], { encoding: 'utf8' }).trim(), '', 'the folder is removed when the process exits');
 });
+
+test('a capture folder removed while the server idles is recreated private on the next capture', t => {
+  const temp = mkdtempSync(join(tmpdir(), 'dia-capture-test-'));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const out = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import { statSync, existsSync, rmSync, readFileSync } from 'node:fs';
+    import { dirname } from 'node:path';
+    const { writeCapture } = await import(${JSON.stringify(module)});
+    const first = await writeCapture(Buffer.from('one'), 'png');
+    const dir = dirname(first);
+    rmSync(dir, { recursive: true, force: true }); // a sibling server pruned it after an idle hour
+    const second = await writeCapture(Buffer.from('two'), 'png');
+    console.log(JSON.stringify({ sameDir: dirname(second) === dir, dirMode: statSync(dir).mode & 0o777, fileMode: statSync(second).mode & 0o777,
+      content: readFileSync(second, 'utf8'), firstGone: !existsSync(first) }));
+  `], { env: { ...process.env, TMPDIR: temp }, encoding: 'utf8' }));
+  assert.deepEqual(out, { sameDir: true, dirMode: 0o700, fileMode: 0o600, content: 'two', firstGone: true });
+  assert.equal(execFileSync('ls', [temp], { encoding: 'utf8' }).trim(), '', 'the recreated folder is still removed on exit');
+});

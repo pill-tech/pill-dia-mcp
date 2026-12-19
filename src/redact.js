@@ -1,6 +1,8 @@
 // Masks card numbers, CVC/CVV and expiry before tool output reaches an agent.
 // Mirrors android-phone/scripts/ph.py redact(): keep the two rule sets in step.
-// Card numbers: a run is ASCII digit groups joined by spaces/dashes. A group never touches a letter, digit
+// Card numbers: a run is ASCII digit groups joined by dashes or horizontal spaces (any Unicode
+// space separator, e.g. the no-break and thin spaces pages put between card groups, or a tab;
+// never a line break). A group never touches a letter, digit
 // or '_' and never contains a canonical UUID's first digit, so a UUID is matched whole (group 1, kept as
 // is) and a run stops before it. Within a run, a card candidate is whole consecutive groups holding 13-19
 // digits that pass Luhn; a group is never split. A candidate has at most 6 groups, unless every group in
@@ -13,7 +15,9 @@
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const WORD = "[0-9A-Za-z_]";
 const GROUP = `(?:(?!${UUID})[0-9])+(?!${WORD})`;
-const CARD_RUN = new RegExp(`(${UUID})|((?<!${WORD})${GROUP}(?:[ -]+${GROUP})*)`, "gi");
+const SEP = String.raw`[\-\t\p{Zs}]+`;
+const CARD_RUN = new RegExp(`(${UUID})|((?<!${WORD})${GROUP}(?:${SEP}${GROUP})*)`, "giu");
+const SEP_SPLIT = new RegExp(`(${SEP})`, "u");
 const MAX_CARD_GROUPS = 6;
 // Between a label and its value: up to three words, each side padded by up to six punctuation or
 // whitespace characters (':', '=', '-', quotes, brackets, commas, newlines). Covers 'CVC for card is 123',
@@ -42,7 +46,7 @@ function luhn(digits) {
 }
 
 function maskGroups(run) {
-  const parts = run.split(/([ -]+)/);
+  const parts = run.split(SEP_SPLIT);
   const groups = parts.filter((_, i) => i % 2 === 0);
   const seps = parts.filter((_, i) => i % 2 === 1);
   if (groups.reduce((n, g) => n + g.length, 0) < 13) return run;

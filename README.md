@@ -18,7 +18,7 @@ Download `pill-dia-mcp-vX.Y.Z.tar.gz` from [Releases](https://github.com/pill-te
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
-tar -xzf pill-dia-mcp-v0.1.2.tar.gz
+tar -xzf pill-dia-mcp-v0.1.3.tar.gz
 pill-dia-mcp/bin/pill-dia-mcp --version
 ```
 
@@ -59,7 +59,7 @@ In [Pill](https://pill.dev) it is the built-in **Dia Browser** integration.
 | `dia_navigate` | standard, open world | Navigate an exact page |
 | `dia_evaluate` | standard, open world | Run JavaScript in a page |
 | `dia_tab_execute` | standard, open world | Run JavaScript through Dia's AppleScript API |
-| `dia_cdp` | standard, open world | Send any DevTools Protocol command to a page |
+| `dia_cdp` | standard, open world | Send any DevTools Protocol command to a page; session-scoped overrides (emulation, network, injected scripts, permissions) stay applied to the tab until cleared or the tab or session closes |
 | `dia_upload` | standard, open world | Set files on an `input[type=file]` |
 
 Every tool carries MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), so clients can offer a read-only level that exposes only the first four.

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createBridge } from "../src/server.js";
-import { CursorError, clip, pageRows, shapeProfiles, shapeWindows, summarizeProfiles, truncate, wantsFull } from "../src/listing.js";
+import { CursorError, clip, fitHeader, pageRows, shapeProfiles, shapeWindows, summarizeProfiles, truncate, wantsFull } from "../src/listing.js";
 
 // A heavy synthetic Dia: 7 profiles across 21 windows (147 window × profile rows),
 // about 4.4k tabs with long titles and URLs, the shape that overflowed tool results.
@@ -251,4 +251,72 @@ test("compact dia_windows counts agent window creation records", async () => {
   const f = bridge({ inventory: heavyInventory({ windows: 1, tabsPerRow: 1 }), creations: [{ recordId: "pending-a", state: "abandoned" }, { recordId: "pending-b", state: "pending" }] });
   assert.equal((await f.run("dia_windows", {})).value.agentWindowCreations, 2);
   assert.equal((await bridge({ inventory: heavyInventory({ windows: 1, tabsPerRow: 1 }) }).run("dia_windows", {})).value.agentWindowCreations, undefined);
+});
+
+const goneWindows = count => Array.from({ length: count }, (_, i) => ({ windowId: `g${i}`, label: `closed agent window ${i} `.repeat(4), profile: "Alpha",
+  keepOpen: false, cause: "user_closed", goneAt: "2026-12-19T00:00:00.000Z", note: "Closed outside the agent." }));
+
+test("page 1 of dia_windows full stays inside the budget under large metadata lists, and every row still pages through", () => {
+  const maxBytes = 6_000, gone = goneWindows(200);
+  const pending = Array.from({ length: 60 }, (_, i) => ({ seed: `about:blank#dia-agent-window-${i}`, profileName: "Alpha", createdAt: "2026-12-19T00:00:00.000Z" }));
+  const windows = Array.from({ length: 30 }, (_, w) => ({ id: `w${w}`, owner: "user",
+    profiles: [{ name: "Alpha", tabs: Array.from({ length: 5 }, (_, t) => ({ id: `w${w}-${t}`, url: `https://example.test/${w}/${t}` })) }] }));
+  const full = { mainWindowId: "w0", recentlyGone: gone, pendingAgentWindows: pending, agentWindowCreations: [] };
+  const ids = [];
+  let cursor, pages = 0;
+  do {
+    const page = shapeWindows(full, windows, cursor ? { cursor, maxBytes } : { detail: "full", maxBytes });
+    const bytes = Buffer.byteLength(JSON.stringify(page));
+    assert.ok(bytes <= maxBytes, `page ${pages + 1} was ${bytes} bytes`);
+    if (pages === 0) {
+      assert.ok(page.recentlyGoneOmitted > 0, "the largest list is trimmed");
+      assert.equal(page.recentlyGone.length + page.recentlyGoneOmitted, gone.length);
+      assert.deepEqual(page.recentlyGone[0], gone[0], "its first entries are kept whole");
+      assert.ok(page.windows.length > 0, "page 1 still carries rows");
+    } else assert.equal(page.recentlyGone, undefined);
+    ids.push(...page.windows.map(window => window.id));
+    cursor = page.next; pages++;
+  } while (cursor);
+  assert.deepEqual(ids, windows.map(window => window.id), "trimming the header never skips or repeats a row");
+  const small = shapeWindows({ ...full, recentlyGone: gone.slice(0, 2), pendingAgentWindows: [] }, windows, { detail: "full", maxBytes });
+  assert.equal(small.recentlyGoneOmitted, undefined, "a header that fits is left alone");
+  assert.equal(small.recentlyGone.length, 2);
+});
+
+test("page 1 of dia_profiles full stays inside the budget with a large window summary and recently-gone list", () => {
+  const maxBytes = 5_000, gone = goneWindows(120);
+  const summary = Array.from({ length: 80 }, (_, w) => ({ id: `w${w}`, owner: "user", name: `A window with a long descriptive name ${w}`, activeProfile: "Alpha" }));
+  const rows = Array.from({ length: 12 }, (_, w) => ({ windowId: `w${w}`, profile: "Alpha", browserContextId: "ctx", mappingStatus: "mapped",
+    tabs: Array.from({ length: 8 }, (_, t) => ({ id: `w${w}-${t}`, title: `Title ${t}`, url: `https://example.test/${w}/${t}` })) }));
+  const full = { active: { profile: "Alpha" }, cdp: { reachable: true, endpoint: "http://127.0.0.1:9222" }, windows: summary, recentlyGone: gone, profiles: rows };
+  const tabs = [];
+  let cursor, pages = 0;
+  do {
+    const page = shapeProfiles(full, cursor ? { cursor, maxBytes } : { detail: "full", maxBytes });
+    const bytes = Buffer.byteLength(JSON.stringify(page));
+    assert.ok(bytes <= maxBytes, `page ${pages + 1} was ${bytes} bytes`);
+    if (pages === 0) {
+      assert.ok(page.windowsOmitted > 0 || page.recentlyGoneOmitted > 0);
+      assert.equal((page.windows?.length ?? 0) + (page.windowsOmitted ?? 0), summary.length);
+      assert.equal((page.recentlyGone?.length ?? 0) + (page.recentlyGoneOmitted ?? 0), gone.length);
+      assert.deepEqual(page.cdp, full.cdp); assert.deepEqual(page.active, full.active);
+    }
+    tabs.push(...page.profiles.flatMap(row => row.tabs.map(tab => tab.id)));
+    cursor = page.next; pages++;
+  } while (cursor);
+  assert.deepEqual(tabs, rows.flatMap(row => row.tabs.map(tab => tab.id)));
+});
+
+test("fitHeader caps every list field to the same count, keeps other fields, and leaves a small header as is", () => {
+  const header = { detail: "full", mainWindowId: "w0", recentlyGone: goneWindows(3) };
+  assert.equal(fitHeader(header, 24_000), header);
+  const fitted = fitHeader({ detail: "full", mainWindowId: "w0", recentlyGone: goneWindows(400), pendingAgentWindows: [{ seed: "s" }] }, 4_000);
+  assert.ok(Buffer.byteLength(JSON.stringify(fitted)) <= 4_000 - 1_000 - 80);
+  assert.equal(fitted.mainWindowId, "w0"); assert.deepEqual(fitted.pendingAgentWindows, [{ seed: "s" }]);
+  assert.equal(fitted.recentlyGone.length + fitted.recentlyGoneOmitted, 400);
+  assert.ok(fitted.recentlyGone.length > 0, "a list is never emptied for another");
+  assert.equal(fitted.pendingAgentWindowsOmitted, undefined, "a list under the cap is untouched");
+  const both = fitHeader({ detail: "full", recentlyGone: goneWindows(200), pendingAgentWindows: goneWindows(200) }, 4_000);
+  assert.equal(both.recentlyGone.length, both.pendingAgentWindows.length, "two oversized lists share the room");
+  assert.ok(both.recentlyGone.length > 0);
 });

@@ -83,7 +83,8 @@ test('dia_cdp and dia_screenshot tool.call lines carry method and capture shape,
   assert.equal(calls[2].props.cdpMethod, 'other');
   assert.deepEqual(['captureRoute', 'format', 'quality', 'captureMode'].map(key => calls[3].props[key]), ['dia_screenshot', 'jpeg', 50, 'viewport']);
   assert.equal(calls[4].props.cdpMethod, undefined);
-  assert.doesNotMatch(JSON.stringify(lines), new RegExp(`${SECRET}|example\\.com|token=|mousePressed|810`));
+  // The x coordinate 810 must not leak; anchor it so a pid or timing such as 8104 or 1.810 never matches.
+  assert.doesNotMatch(JSON.stringify(lines), new RegExp(`${SECRET}|example\\.com|token=|mousePressed|(?<![0-9.])810(?![0-9.])`));
   assert.deepEqual(after.map(info => [info.tool, info.ok, info.cdpMethod ?? null]),
     [['dia_cdp', true, 'Input.dispatchMouseEvent'], ['dia_cdp', true, 'Page.captureScreenshot'], ['dia_cdp', true, 'other'], ['dia_screenshot', true, null], ['dia_evaluate', false, null]]);
 });

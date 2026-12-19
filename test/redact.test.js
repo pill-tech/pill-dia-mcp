@@ -116,6 +116,20 @@ test("repeated spaces or dashes still form a card number", () => {
   assert.equal(redactText("4111--1111 1111-1111"), "•••• 1111");
 });
 
+test("cards grouped by Unicode spaces or tabs are masked, and line breaks still end a run", () => {
+  for (const sep of ["\u00a0", "\u2009", "\u202f", "\u2007", "\u3000", "\t", "\u00a0-\u00a0", " \u2002"]) {
+    const card = ["4111", "1111", "1111", "1111"].join(sep);
+    assert.equal(redactText(card), "•••• 1111", JSON.stringify(sep));
+    assert.equal(redactText(`Pay with ${card} exp 12/29`), "Pay with •••• 1111 exp ••/••", JSON.stringify(sep));
+    assert.deepEqual(redactValue({ label: `Visa ${card}` }), { label: "Visa •••• 1111" }, JSON.stringify(sep));
+  }
+  assert.equal(redactText("4111\u00a01111 1111\u20091111"), "•••• 1111", "mixed separators");
+  assert.equal(redactText("Order\u00a01234\u00a05678\u00a09012\u00a03456 placed"), "Order\u00a01234\u00a05678\u00a09012\u00a03456 placed", "non-Luhn stays");
+  assert.equal(redactText("4111\n1111\n1111\n1111"), "4111\n1111\n1111\n1111", "rows of numbers on separate lines are not one card");
+  const uuid = randomUUID();
+  assert.equal(redactText(`${uuid}\u00a04111\u00a01111\u00a01111\u00a01111`), `${uuid}\u00a0•••• 1111`);
+});
+
 test("labels split from their value by a newline are masked", () => {
   assert.equal(redactText("Security code\n123"), "Security code\n•••");
   assert.equal(redactText("Expiry\n12/29"), "Expiry\n••/••");

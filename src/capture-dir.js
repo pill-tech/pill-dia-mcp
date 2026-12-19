@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -25,7 +25,17 @@ export async function writeCapture(image, format, { now = Date.now() } = {}) {
   const dir = captureDir();
   pruneCaptures(dir, now);
   const path = join(dir, `${randomUUID()}.${format}`);
-  await writeFile(path, image, { mode: 0o600, flag: 'wx' });
+  try {
+    await writeFile(path, image, { mode: 0o600, flag: 'wx' });
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+    // Another server's pruneSiblings removes a folder idle for over an hour, and
+    // macOS may clear the temp folder: recreate this server's own folder, private.
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (statSync(dir).uid !== process.getuid()) throw new Error('Capture folder is owned by another user');
+    chmodSync(dir, 0o700);
+    await writeFile(path, image, { mode: 0o600, flag: 'wx' });
+  }
   return path;
 }
 
