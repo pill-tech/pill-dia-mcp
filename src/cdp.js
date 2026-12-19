@@ -153,7 +153,9 @@ const AUTO_HEAL = process.env.DIA_AUTO_HEAL !== "0";
 const HEAL_TIMEOUT_MS = Number(process.env.DIA_HEAL_TIMEOUT_MS) || 75_000;
 const HEAL_COOLDOWN_MS = 60_000;
 let healing = null;
-let lastHealFailedAt = 0;
+// Two cooldowns: a failed relaunch of a running Dia (port_down) holds back every heal,
+// while a failed launch of a closed Dia (not_running) holds back only more launches.
+let lastHealFailedAt = 0, lastLaunchFailedAt = 0;
 
 export function isCdpDownError(error) {
   if (error?.cdpDown) return true;
@@ -162,12 +164,14 @@ export function isCdpDownError(error) {
 
 export function healCdp(execute = execFileAsync, { reason = "port_down" } = {}) {
   if (healing) return healing;
-  if (Date.now() - lastHealFailedAt < HEAL_COOLDOWN_MS) {
+  if (Date.now() - lastHealFailedAt < HEAL_COOLDOWN_MS || (reason === "not_running" && Date.now() - lastLaunchFailedAt < HEAL_COOLDOWN_MS)) {
     return Promise.reject(new Error("Dia CDP is unreachable and a relaunch in debug mode failed under a minute ago. Run `pill-dia-mcp --ensure-debug` or check ~/Library/Logs/pill-dia-mcp-debug.log."));
   }
   healing = observed("cdp", "cdp.heal", () => execute(ENSURE_SCRIPT, ["--mode", "heal"], { timeout: HEAL_TIMEOUT_MS, killSignal: "SIGKILL" }), { props: { reason } })
     .catch(error => {
-      lastHealFailedAt = Date.now();
+      // Starting a closed Dia ahead of its first Apple Event (not_running) is
+      // opportunistic: a slow cold start must still leave the next real heal free to run.
+      if (reason === "not_running") lastLaunchFailedAt = Date.now(); else lastHealFailedAt = Date.now();
       const detail = String(error?.stderr || error?.message || error).trim().split("\n").slice(-2).join(" | ");
       throw new Error(`Dia CDP (${DEFAULT_CDP_ENDPOINT}) was unreachable and relaunching Dia in debug mode did not fix it: ${detail}`);
     })
@@ -289,18 +293,20 @@ export function releaseDownloadSubscriptions(owner) {
   closeCdpSessions(entry => entry.ownerKey === downloadOwnerKey(owner));
 }
 
-// Chromium keeps emulation, network and fetch overrides, injected scripts, granted
+// Chromium keeps emulation and network overrides, injected scripts, granted
 // permissions and DOM node ids only while the DevTools session that set them stays
 // attached: closing that socket reverts them. dia_cdp sends these commands over one
 // long-lived socket per (owner, tab), kept apart from the download observer, so a
 // later dia_evaluate, dia_screenshot or dia_navigate sees them. It closes when the
 // tab, the MCP session or the process ends, or when the socket itself drops.
-const SESSION_DOMAINS = new Set(['Emulation', 'Network', 'Overlay', 'Fetch', 'CSS', 'DOM', 'Accessibility', 'Animation', 'Audits', 'Log', 'Performance']);
+const SESSION_DOMAINS = new Set(['Emulation', 'Network', 'Overlay', 'CSS', 'DOM', 'Accessibility', 'Animation', 'Audits', 'Log', 'Performance',
+  'DeviceOrientation', 'WebAuthn']);
 const SESSION_METHODS = new Set([
+  'Page.enable', 'Page.disable',
   'Page.addScriptToEvaluateOnNewDocument', 'Page.removeScriptToEvaluateOnNewDocument', 'Page.setBypassCSP', 'Page.setLifecycleEventsEnabled',
   'Page.setDownloadBehavior', 'Page.setFontFamilies', 'Page.setFontSizes', 'Page.setWebLifecycleState', 'Page.setInterceptFileChooserDialog',
   'Browser.grantPermissions', 'Browser.setPermission', 'Browser.resetPermissions', 'Browser.setDownloadBehavior',
-  'Security.setIgnoreCertificateErrors', 'Security.setOverrideCertificateErrors',
+  'Security.setIgnoreCertificateErrors', 'Input.setIgnoreInputEvents',
   'Runtime.addBinding', 'Runtime.removeBinding', 'Storage.overrideQuotaForOrigin'
 ]);
 export function isSessionScopedCdpMethod(method) {
@@ -309,10 +315,97 @@ export function isSessionScopedCdpMethod(method) {
   return SESSION_METHODS.has(method) || (dot > 0 && SESSION_DOMAINS.has(method.slice(0, dot)));
 }
 
+// dia_cdp answers one command at a time and never reads events. Request interception
+// and certificate-error overrides pause the page until an event is answered, which
+// would leave the tab stuck, so they are refused before any connection opens.
+export function refusedCdpMethodError(method) {
+  if (typeof method !== 'string') return null;
+  if (!method.startsWith('Fetch.') && method !== 'Network.setRequestInterception' && method !== 'Security.setOverrideCertificateErrors') return null;
+  return Object.assign(new Error(`dia_cdp refuses ${method}: it sends one command and returns its reply, with no event stream to answer paused requests or certificate errors, so the tab would stall. To block requests use Network.setBlockedURLs, to add headers Network.setExtraHTTPHeaders, and to accept bad certificates Security.setIgnoreCertificateErrors.`),
+    { tag: 'cdp_method_refused', errorClass: 'cdp_method_refused' });
+}
+
 const cdpSessions = new Map();
 const cdpSessionKey = (owner, targetId) => `${downloadOwnerKey(owner)}\0${targetId}`;
-function closeCdpSessions(match) {
-  for (const entry of [...cdpSessions.values()]) if (match(entry)) entry.close();
+// Closing a tab or an MCP session, or server exit, is explicit: a command that was
+// waiting on that session must not reopen one. Evicting a dropped socket is not.
+function closeCdpSessions(match, { explicit = true } = {}) {
+  for (const entry of [...cdpSessions.values()]) if (match(entry)) entry.close({ explicit });
+}
+
+// Blink clears three emulation overrides on the whole page whenever any DevTools
+// session detaches from it (InspectorEmulationAgent::disable), even one that never
+// set them: the transient sockets dia_evaluate, dia_screenshot and others use. The
+// session remembers them and sends them again after such a detach and before the
+// next command that uses another socket. Media features are kept by Blink per
+// session, so only the media type is stored.
+const VOLATILE_REAPPLY_TIMEOUT_MS = 2000;
+function trackVolatile(entry, method, params) {
+  const p = params || {};
+  if (method === 'Emulation.setEmulatedMedia') {
+    if (typeof p.media === 'string' && p.media !== '') entry.volatile.set(method, { media: p.media });
+    else if ('media' in p && !p.media) entry.volatile.delete(method);
+  } else if (method === 'Emulation.setDefaultBackgroundColorOverride') {
+    if (p.color != null) entry.volatile.set(method, { color: p.color }); else entry.volatile.delete(method);
+  } else if (method === 'Emulation.setEmulatedOSTextScale') {
+    if (p.scale != null) entry.volatile.set(method, { scale: p.scale }); else entry.volatile.delete(method);
+  }
+}
+
+function reapplyVolatile(entry) {
+  if (!entry?.volatileDirty || entry.closed || !entry.volatile.size) return Promise.resolve();
+  if (entry.reapplying) return entry.reapplying;
+  entry.volatileDirty = false;
+  // Shared by concurrent callers and run outside any one caller's signal.
+  entry.reapplying = inventoryCall.run({ ...inventoryCall.getStore(), signal: undefined }, async () => {
+    try {
+      for (const [method, params] of entry.volatile) {
+        if (entry.closed || entry.socket?.readyState !== SOCKET_OPEN) return;
+        await cdpCall(entry.socket, method, params, VOLATILE_REAPPLY_TIMEOUT_MS, { closeOnAbort: false, diagnoseFailure: false });
+      }
+    } catch { /* Best effort: a closed tab or session has nothing left to restore. */ }
+    finally { entry.reapplying = null; }
+  });
+  return entry.reapplying;
+}
+
+// Another socket on this page detached: every session holding volatile overrides
+// on it is marked and restored in the background, after the current close settles.
+// The mark stays set, so the next command over another socket restores them again
+// in case Chromium processed the detach after that background pass.
+function noteTargetDetach(targetId) {
+  const marked = [];
+  for (const entry of cdpSessions.values()) {
+    if (entry.targetId !== targetId || entry.closed || !entry.volatile.size) continue;
+    entry.volatileDirty = true;
+    marked.push(entry);
+  }
+  if (!marked.length) return;
+  queueMicrotask(() => {
+    for (const entry of marked) {
+      void reapplyVolatile(entry).finally(() => { if (!entry.closed && entry.volatile.size) entry.volatileDirty = true; });
+    }
+  });
+}
+
+// Before a command over a socket other than the session's: restore the current
+// owner's overrides on this tab if another socket detached since they were sent.
+async function restoreVolatile(target) {
+  const entry = cdpSessions.get(cdpSessionKey(currentOwner(), target.targetId));
+  if (!entry || (!entry.volatileDirty && !entry.reapplying)) return;
+  // A background pass in flight finishes first, so the two never interleave.
+  if (entry.reapplying) await withinCall(entry.reapplying);
+  await withinCall(reapplyVolatile(entry));
+}
+
+const PAGE_SOCKET_PATH = /\/devtools\/page\/([^/?#]+)/;
+const sessionSockets = new WeakSet(), detachNoted = new WeakSet();
+function pageSocketTargetId(socket) {
+  if (sessionSockets.has(socket)) return null;
+  const target = pageSockets.get(socket);
+  if (target?.targetId) return target.targetId;
+  const match = PAGE_SOCKET_PATH.exec(String(socket?.url || ''));
+  return match ? decodeURIComponent(match[1]) : null;
 }
 
 function ensureCdpSession(target) {
@@ -321,13 +414,16 @@ function ensureCdpSession(target) {
   // A recreated target or a socket that dropped without its close event: start over.
   if (entry && (entry.endpoint !== target.webSocketDebuggerUrl || (entry.socket && entry.socket.readyState !== SOCKET_OPEN))) entry.close();
   entry = cdpSessions.get(key);
-  if (entry) return withinCall(entry.ready);
-  let socket, closed = false;
-  entry = { ownerKey: downloadOwnerKey(owner), targetId: target.targetId, endpoint: target.webSocketDebuggerUrl, socket: null, ready: null };
+  if (entry) return entry;
+  let socket;
+  entry = { ownerKey: downloadOwnerKey(owner), targetId: target.targetId, endpoint: target.webSocketDebuggerUrl, socket: null, ready: null,
+    closed: false, explicitlyClosed: false, volatile: new Map(), volatileDirty: false, reapplying: null };
   const onClose = () => entry.close();
-  entry.close = () => {
-    if (closed) return;
-    closed = true;
+  entry.close = ({ explicit = false } = {}) => {
+    if (entry.closed) return;
+    entry.closed = true;
+    entry.explicitlyClosed = explicit;
+    entry.volatile.clear();
     if (cdpSessions.get(key) === entry) cdpSessions.delete(key);
     if (socket) { socket.removeEventListener('close', onClose); socket.removeEventListener('error', onClose); destroySocket(socket); }
   };
@@ -338,8 +434,9 @@ function ensureCdpSession(target) {
     if (!target.webSocketDebuggerUrl) throw await diagnoseCdpFailure(new Error(`Target ${target.targetId} has no WebSocket debugger URL`), "ws_open", DEFAULT_CDP_ENDPOINT);
     const opened = await openFreshSocket(target.webSocketDebuggerUrl, `target ${target.targetId}`);
     // The tab or session closed while connecting: never retain a late socket.
-    if (closed) { destroySocket(opened); throw new CdpCommandNotSentError('session open', new Error('Target closed (session closed while connecting)')); }
+    if (entry.closed) { destroySocket(opened); throw new CdpCommandNotSentError('session open', new Error('Target closed (session closed while connecting)')); }
     socket = opened;
+    sessionSockets.add(socket);
     pageSockets.set(socket, target);
     socket.addEventListener('close', onClose);
     socket.addEventListener('error', onClose);
@@ -347,21 +444,25 @@ function ensureCdpSession(target) {
     return socket;
   });
   entry.ready.catch(() => entry.close());
-  return withinCall(entry.ready);
+  return entry;
 }
 
 async function callCdpSession(target, method, params, timeoutMs) {
   setLogTarget(target);
   for (let attempt = 0; ; attempt++) {
-    const socket = await ensureCdpSession(target);
+    const entry = ensureCdpSession(target);
+    const socket = await withinCall(entry.ready);
     try {
       // One aborted or expired command must not drop the session's other overrides.
-      return await cdpCall(socket, method, params, timeoutMs, { closeOnAbort: false });
+      const result = await cdpCall(socket, method, params, timeoutMs, { closeOnAbort: false });
+      if (!entry.closed) trackVolatile(entry, method, params);
+      return result;
     } catch (error) {
       throwIfCancelled();
-      // A socket that was already closed never sent the command: evict it and retry once.
-      if (error instanceof CdpCommandNotSentError && socket.readyState !== SOCKET_OPEN) {
-        closeCdpSessions(entry => entry.socket === socket);
+      // A socket that dropped before the command went out never sent it: evict it and
+      // retry once. A tab or MCP session closed on purpose meanwhile stays closed.
+      if (error instanceof CdpCommandNotSentError && socket.readyState !== SOCKET_OPEN && !entry.explicitlyClosed) {
+        closeCdpSessions(candidate => candidate === entry, { explicit: false });
         if (attempt === 0) continue;
       }
       if (!error.errorClass) {
@@ -563,6 +664,11 @@ function closeSocket(socket) {
   }
 }
 function destroySocket(socket) {
+  // Any other socket leaving a page detaches a DevTools session there (see noteTargetDetach).
+  if (!detachNoted.has(socket)) {
+    const targetId = pageSocketTargetId(socket);
+    if (targetId) { detachNoted.add(socket); noteTargetDetach(targetId); }
+  }
   if (socket.readyState === SOCKET_CLOSED) return;
   // CDP sockets are disposable. A graceful close can wait forever for a stuck
   // browser's handshake; terminate destroys the transport, including during open.
@@ -996,10 +1102,15 @@ export async function callBrowser(method, params = {}, timeoutMs = 2000) {
 // on the tab's long-lived socket so their effect outlives the call.
 export async function callTarget(target, method, params = {}, timeoutMs = CALL_TIMEOUT_MS, { measurePhases = false, reuseSession = false, persistSession = false, evaluateCapture } = {}) {
   if (persistSession) return callCdpSession(target, method, params, timeoutMs);
-  const attached = reuseSession && downloadSubscriptions.get(target.targetId)?.socket;
-  // A wake borrows the observer. Keep it available for terminateExecution when
-  // an expired lifecycle command cannot make a busy renderer answer.
-  if (attached?.readyState === SOCKET_OPEN) return cdpCall(attached, method, params, timeoutMs, { closeOnAbort: false });
+  // A wake or a navigation-history read borrows an already attached socket, the
+  // observer first, else this owner's dia_cdp session, rather than attach (and later
+  // detach) one more. Keep it available for terminateExecution when an expired
+  // lifecycle command cannot make a busy renderer answer.
+  if (reuseSession) {
+    const observer = downloadSubscriptions.get(target.targetId)?.socket;
+    const attached = observer?.readyState === SOCKET_OPEN ? observer : cdpSessions.get(cdpSessionKey(currentOwner(), target.targetId))?.socket;
+    if (attached?.readyState === SOCKET_OPEN) return cdpCall(attached, method, params, timeoutMs, { closeOnAbort: false });
+  }
   let download;
   const call = async () => {
     // Keep timing on the existing await boundaries: extra Promise wrappers can
@@ -1012,6 +1123,8 @@ export async function callTarget(target, method, params = {}, timeoutMs = CALL_T
     let navigation, navigationObserver, endScript;
     try {
       await ensureDownloadSubscription(target);
+      // Restore emulation a detached socket cleared, right before this command runs.
+      await restoreVolatile(target);
       endAttach();
       if (method === "Page.navigate") {
         recordNavigationIntent(target.targetId, params.url);

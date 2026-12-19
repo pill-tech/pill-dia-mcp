@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -32,7 +32,10 @@ export async function writeCapture(image, format, { now = Date.now() } = {}) {
     // Another server's pruneSiblings removes a folder idle for over an hour, and
     // macOS may clear the temp folder: recreate this server's own folder, private.
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    if (statSync(dir).uid !== process.getuid()) throw new Error('Capture folder is owned by another user');
+    // lstat, not stat: a symlink planted at the path must not lend its target's
+    // owner to the check, nor have chmod follow it.
+    const st = lstatSync(dir);
+    if (!st.isDirectory() || st.uid !== process.getuid()) throw new Error('Capture folder is not a directory owned by this user');
     chmodSync(dir, 0o700);
     await writeFile(path, image, { mode: 0o600, flag: 'wx' });
   }

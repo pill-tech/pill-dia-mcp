@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { assertDiaRunningForReads, setDiaRunningCheck, setDiaDebugLaunch, DIA_NOT_RUNNING } from '../src/dia.js';
 import { inventoryCall } from '../src/inventory-context.js';
+import { healCdp } from '../src/cdp.js';
 
 process.env.DIA_AUTO_HEAL = '1'; // read at call time; the last test turns it off itself
 
@@ -51,4 +52,18 @@ test('calls that never heal, calls outside a tool and DIA_AUTO_HEAL=0 neither ch
   t.after(() => { if (previous === undefined) delete process.env.DIA_AUTO_HEAL; else process.env.DIA_AUTO_HEAL = previous; });
   await w.as({ caller: 'tool', noLaunch: false });
   assert.deepEqual(w.calls, { checks: 0, launches: 0 });
+});
+
+test('a failed launch of a closed Dia leaves no heal cooldown, so the next CDP heal still runs', async () => {
+  const runs = [];
+  await assert.rejects(healCdp(async () => { runs.push('not_running'); throw new Error('cold start still loading'); }, { reason: 'not_running' }), /did not fix it/);
+  await healCdp(async () => { runs.push('port_down'); return {}; });
+  assert.deepEqual(runs, ['not_running', 'port_down'], 'the real heal is not refused by the cooldown');
+  // More launches of a closed Dia stay bounded by their own cooldown.
+  await assert.rejects(healCdp(async () => { runs.push('launch again'); }, { reason: 'not_running' }), /under a minute ago/);
+  assert.deepEqual(runs, ['not_running', 'port_down']);
+  // A failed real heal still starts the cooldown.
+  await assert.rejects(healCdp(async () => { throw new Error('relaunch failed'); }), /did not fix it/);
+  await assert.rejects(healCdp(async () => { runs.push('blocked'); }), /under a minute ago/);
+  assert.deepEqual(runs, ['not_running', 'port_down']);
 });

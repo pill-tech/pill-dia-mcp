@@ -69,7 +69,7 @@ export function classifyNavigation(history, state, intents = []) {
 }
 
 // Resolve lazily so cdp.js can record intents without a module cycle.
-const readHistory = async target => (await import("./cdp.js")).callTarget(target, "Page.getNavigationHistory");
+const readHistory = async target => (await import("./cdp.js")).callTarget(target, "Page.getNavigationHistory", {}, undefined, { reuseSession: true });
 
 export async function checkTargetNavigation(target, binding, read = readHistory) {
   let result, history;

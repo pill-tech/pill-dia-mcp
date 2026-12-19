@@ -31,7 +31,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import * as cdpDefaults from "./cdp.js";
-import { CDP_ENDPOINT, CDP_DOWN_HINT, cdpDownError, isCdpDownError, isSessionScopedCdpMethod, resolveProfileContexts } from "./cdp.js";
+import { CDP_ENDPOINT, CDP_DOWN_HINT, cdpDownError, isCdpDownError, isSessionScopedCdpMethod, refusedCdpMethodError, resolveProfileContexts } from "./cdp.js";
 import * as diaDefaults from "./dia.js";
 import * as windowsDefaults from "./windows.js";
 import * as tabsDefaults from "./tabs.js";
@@ -110,7 +110,7 @@ export function createBridge({ owner = currentOwner(), runTool = fn => fn(), sha
     close: closeDiaWindow, targets: getBrowserTargets, closeTarget, getWindowForTarget,
     register: registerWindow, registerIfAbsent: registerWindowIfAbsent, retain: retainConflictedWindow, unregister: unregisterWindow, unregisterPending: unregisterPendingWindow, logger, ...sweepOptions });
   const createMappedTab = async (profile, url, options) => {
-    const created = await mapTab(profile, url, { targets: getBrowserTargets, navigate: navigateTarget, bindings: tabBindings, history: tabHistory, close: closeDiaTab, checkNavigation: (target, binding) => checkTargetNavigation(target, binding, target => callTarget(target, "Page.getNavigationHistory")), ...options });
+    const created = await mapTab(profile, url, { targets: getBrowserTargets, navigate: navigateTarget, bindings: tabBindings, history: tabHistory, close: closeDiaTab, checkNavigation: (target, binding) => checkTargetNavigation(target, binding, target => callTarget(target, "Page.getNavigationHistory", {}, undefined, { reuseSession: true })), ...options });
     try { await memoryStore?.remember([{ profile, browserContextId: created.browserContextId, mappingStatus: "mapped", mappingSource: "created_tab_binding" }]); }
     catch { /* Persistence must not make a successful creation look retryable. */ }
     return created;
@@ -145,7 +145,7 @@ const acknowledgementParam = z.number().int().optional().describe("To act after 
 async function guardNavigation(target, { binding, acknowledgeNavigation, mutating = true, timeoutMs } = {}) {
   binding ||= [...tabBindings.values()].find(candidate => candidate.targetId === target.targetId);
   if (!binding) return { blocked: false, info: {} };
-  const navigation = await checkTargetNavigation(target, binding, target => timeoutMs === undefined ? callTarget(target, "Page.getNavigationHistory") : callTarget(target, "Page.getNavigationHistory", {}, timeoutMs));
+  const navigation = await checkTargetNavigation(target, binding, target => callTarget(target, "Page.getNavigationHistory", {}, timeoutMs, { reuseSession: true }));
   throwIfCancelled();
   if (acknowledgeNavigation !== undefined) {
     acknowledge(binding, acknowledgeNavigation);
@@ -942,7 +942,9 @@ loggedServer.tool("dia_evaluate", "Evaluate arbitrary JavaScript in an exact Dia
   return { ...guard.info, profileName, diaTabId: state.tab?.id || null, target: state.target, result };
 }, "dia_evaluate"));
 
-loggedServer.tool("dia_cdp", "Send an arbitrary Chrome DevTools Protocol command to an exact Dia page target. Broad CDP access is intentional. Session-scoped state (Emulation.*, Network.*, Fetch.*, injected scripts, permissions) stays applied to the tab across calls until you clear it or the tab or session closes.", { profileName: z.string().min(1), tabId: z.string().optional(), targetId: z.string().optional(), method: z.string().min(1), params: z.record(z.string(), z.unknown()).default({}), acknowledgeNavigation: acknowledgementParam }, async ({ profileName, tabId, targetId, method, params, acknowledgeNavigation }) => safelyCdp(async () => {
+loggedServer.tool("dia_cdp", "Send an arbitrary Chrome DevTools Protocol command to an exact Dia page target and get its reply. Broad CDP access is intentional. Tab overrides (Emulation.*, Network.*, injected scripts) stay on the tab across calls until you clear them or the tab closes, the MCP session ends or the server exits; Browser.* permission and download overrides and Storage.overrideQuotaForOrigin apply to the whole profile until reset or the session ends. Clearing an override reverts it. Enabled domains (Network.enable, DOM.getDocument...) stay on until disabled. Commands that pause the page until an event is answered (Fetch.*, Network.setRequestInterception, Security.setOverrideCertificateErrors) are refused: there is no event stream.", { profileName: z.string().min(1), tabId: z.string().optional(), targetId: z.string().optional(), method: z.string().min(1), params: z.record(z.string(), z.unknown()).default({}), acknowledgeNavigation: acknowledgementParam }, async ({ profileName, tabId, targetId, method, params, acknowledgeNavigation }) => safelyCdp(async () => {
+  const refused = refusedCdpMethodError(method);
+  if (refused) throw refused;
   const state = await tabTarget({ profileName, tabId, targetId });
   const guard = await guardNavigation(state.target, { acknowledgeNavigation, mutating: method !== "Page.getNavigationHistory" });
   if (guard.blocked) return guard.info;
@@ -1016,7 +1018,7 @@ async function keepOutsideNavigationWindows(inventory) {
         const outside = [];
         for (const binding of bindings) {
           const target = pages.find(page => page.targetId === binding.targetId) || { targetId: binding.targetId };
-          await checkTargetNavigation(target, binding, target => callTarget(target, "Page.getNavigationHistory"));
+          await checkTargetNavigation(target, binding, target => callTarget(target, "Page.getNavigationHistory", {}, undefined, { reuseSession: true }));
           throwIfCancelled();
           if (binding.pendingNavigation?.change.kind === "outside") outside.push(binding.pendingNavigation.change);
         }

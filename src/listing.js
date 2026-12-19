@@ -114,25 +114,39 @@ function budget(maxBytes = DEFAULT_PAGE_BYTES, header) {
 // Page 1 also carries the listing's metadata lists (recently closed windows,
 // pending and in-flight agent windows, the window summary). Keep that header
 // within the three quarters of the budget rows do not reserve, so page 1 stays
-// inside the budget too: every list keeps the same number of first entries (the
-// most that fit) and says how many were left out (`<list>Omitted`), so no list is
-// emptied to make room for another. Rows and cursors are unchanged.
+// inside the budget too: entries are dropped from the end of whichever list
+// currently takes the most bytes until the header fits, so one bloated list never
+// empties a compact one, and each trimmed list keeps its first entries and says
+// how many were left out (`<list>Omitted`). Rows and cursors are unchanged.
 const HEADER_LISTS = ["recentlyGone", "pendingAgentWindows", "agentWindowCreations", "windows"];
 export function fitHeader(header, maxBytes = DEFAULT_PAGE_BYTES) {
   const limit = maxBytes - Math.floor(maxBytes / 4) - ENVELOPE_BYTES;
   if (size(header) <= limit) return header;
   const lists = HEADER_LISTS.filter(key => Array.isArray(header[key]) && header[key].length);
-  const capped = keep => {
+  const itemBytes = Object.fromEntries(lists.map(key => [key, header[key].map(item => size(item) + 1)]));
+  const keep = Object.fromEntries(lists.map(key => [key, header[key].length]));
+  const used = Object.fromEntries(lists.map(key => [key, itemBytes[key].reduce((sum, bytes) => sum + bytes, 0)]));
+  const build = () => {
     const out = { ...header };
-    for (const key of lists) if (header[key].length > keep) {
-      out[key] = header[key].slice(0, keep);
-      out[`${key}Omitted`] = header[key].length - keep;
+    for (const key of lists) if (keep[key] < header[key].length) {
+      out[key] = header[key].slice(0, keep[key]);
+      out[`${key}Omitted`] = header[key].length - keep[key];
     }
     return out;
   };
-  let lo = 0, hi = Math.max(0, ...lists.map(key => header[key].length)) - 1;
-  while (lo < hi) { const mid = Math.ceil((lo + hi) / 2); if (size(capped(mid)) <= limit) lo = mid; else hi = mid - 1; }
-  return capped(lo);
+  let out = header, estimate = size(header);
+  while (estimate > limit) {
+    // Ties go to the earlier list, so the result does not depend on item order.
+    let heaviest = null;
+    for (const key of lists) if (keep[key] && (!heaviest || used[key] > used[heaviest])) heaviest = key;
+    if (!heaviest) break;
+    if (keep[heaviest] === header[heaviest].length) estimate += heaviest.length + 24; // its `<list>Omitted` count
+    keep[heaviest]--;
+    used[heaviest] -= itemBytes[heaviest][keep[heaviest]];
+    estimate -= itemBytes[heaviest][keep[heaviest]];
+    if (estimate <= limit) { out = build(); estimate = size(out); }
+  }
+  return out === header ? build() : out;
 }
 
 // Pages rows by a byte budget. A row's `sub` list (its tabs) may be split across

@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { callTarget, evaluateTarget, screenshotTarget, closeTarget, closeTargetViaBrowser, closeDownloadSubscriptions,
-  releaseDownloadSubscriptions, isSessionScopedCdpMethod, socketTransport } from '../src/cdp.js';
+  releaseDownloadSubscriptions, isSessionScopedCdpMethod, refusedCdpMethodError, socketTransport } from '../src/cdp.js';
 import { ownerContext } from '../src/session-owner.js';
 import { inventoryCall } from '../src/inventory-context.js';
 import { createBridge } from '../src/server.js';
@@ -52,15 +52,20 @@ function fixture(t, { holdOpen = false, hang = new Set() } = {}) {
   return { sockets, requests, opens, socketsFor, only };
 }
 
-test('session-scoped methods are the stateful CDP domains and per-session Page, Browser, Security, Runtime and Storage commands', () => {
+test('session-scoped methods are the stateful CDP domains and per-session Page, Browser, Security, Input, Runtime and Storage commands', () => {
   for (const method of ['Emulation.setDeviceMetricsOverride', 'Emulation.clearDeviceMetricsOverride', 'Emulation.setTouchEmulationEnabled',
-    'Emulation.setEmulatedMedia', 'Network.setExtraHTTPHeaders', 'Overlay.setShowFPSCounter', 'Fetch.enable', 'CSS.enable', 'DOM.getDocument',
+    'Emulation.setEmulatedMedia', 'Network.setExtraHTTPHeaders', 'Overlay.setShowFPSCounter', 'CSS.enable', 'DOM.getDocument',
     'Accessibility.enable', 'Animation.setPlaybackRate', 'Audits.enable', 'Log.enable', 'Performance.enable',
+    'DeviceOrientation.setDeviceOrientationOverride', 'DeviceOrientation.clearDeviceOrientationOverride', 'WebAuthn.enable', 'WebAuthn.addVirtualAuthenticator',
+    'Page.enable', 'Page.disable',
     'Page.addScriptToEvaluateOnNewDocument', 'Page.removeScriptToEvaluateOnNewDocument', 'Page.setBypassCSP', 'Page.setLifecycleEventsEnabled',
     'Page.setDownloadBehavior', 'Page.setFontFamilies', 'Page.setFontSizes', 'Page.setWebLifecycleState', 'Page.setInterceptFileChooserDialog',
     'Browser.grantPermissions', 'Browser.setPermission', 'Browser.resetPermissions', 'Browser.setDownloadBehavior',
-    'Security.setIgnoreCertificateErrors', 'Security.setOverrideCertificateErrors', 'Runtime.addBinding', 'Runtime.removeBinding',
+    'Security.setIgnoreCertificateErrors', 'Input.setIgnoreInputEvents', 'Runtime.addBinding', 'Runtime.removeBinding',
     'Storage.overrideQuotaForOrigin']) assert.equal(isSessionScopedCdpMethod(method), true, method);
+  // Event-driven interception is refused by dia_cdp, never kept on a session.
+  for (const method of ['Fetch.enable', 'Fetch.continueRequest', 'Security.setOverrideCertificateErrors', 'Input.dispatchKeyEvent'])
+    assert.equal(isSessionScopedCdpMethod(method), false, method);
   for (const method of ['Page.navigate', 'Page.captureScreenshot', 'Page.getNavigationHistory', 'Page.reload', 'Runtime.evaluate',
     'Input.dispatchMouseEvent', 'Target.closeTarget', 'Browser.getVersion', 'DOMStorage.getDOMStorageItems', 'DOMSnapshot.captureSnapshot',
     'Emulation', '.Emulation', 'emulation.setDeviceMetricsOverride', '', undefined, null, 42]) assert.equal(isSessionScopedCdpMethod(method), false, String(method));
@@ -228,4 +233,154 @@ test('8b: dia_cdp sends session-scoped methods with persistSession and every oth
     ['Emulation.setDeviceMetricsOverride', true], ['Page.addScriptToEvaluateOnNewDocument', true], ['Browser.grantPermissions', true],
     ['Page.navigate', false], ['Page.captureScreenshot', false], ['Runtime.evaluate', false], ['Input.dispatchMouseEvent', false]]);
   assert.ok(sent.filter(([method]) => method !== 'Page.getNavigationHistory').every(([, , timeoutMs]) => timeoutMs === undefined), 'the default CDP timeout applies');
+});
+
+test('P2-1: Page.enable, injected scripts and Page.disable share one persistent session', async t => {
+  const f = fixture(t), target = page();
+  await persist(target, 'Page.enable');
+  const { identifier } = await persist(target, 'Page.addScriptToEvaluateOnNewDocument', { source: 'window.__x = 1' });
+  await persist(target, 'Page.removeScriptToEvaluateOnNewDocument', { identifier });
+  await persist(target, 'Page.disable');
+  const session = f.only('Page.enable');
+  for (const method of ['Page.addScriptToEvaluateOnNewDocument', 'Page.removeScriptToEvaluateOnNewDocument', 'Page.disable']) assert.equal(f.only(method), session, method);
+  assert.equal(session.readyState, 1);
+  assert.equal(f.sockets.length, 1, 'no other socket was opened');
+});
+
+const VOLATILE = ['Emulation.setEmulatedMedia', 'Emulation.setDefaultBackgroundColorOverride', 'Emulation.setEmulatedOSTextScale'];
+const sentOn = (f, socket, from = 0) => f.requests.slice(from).filter(request => request.socket === socket).map(request => [request.method, request.params]);
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+test('P2-2a: media type, background color and text scale are restored on the session after a transient socket detaches', async t => {
+  const f = fixture(t), target = page();
+  await persist(target, 'Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
+  await persist(target, 'Emulation.setEmulatedMedia', { media: 'print', features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
+  await persist(target, 'Emulation.setDefaultBackgroundColorOverride', { color: { r: 0, g: 0, b: 0, a: 0 } });
+  await persist(target, 'Emulation.setEmulatedOSTextScale', { scale: 1.5 });
+  const session = f.only('Emulation.setDeviceMetricsOverride');
+  let mark = f.requests.length;
+  await evaluateTarget(target, 'innerWidth'); // its transient socket closes, which clears the three in Blink
+  await settle();
+  const expected = [['Emulation.setEmulatedMedia', { media: 'print' }], ['Emulation.setDefaultBackgroundColorOverride', { color: { r: 0, g: 0, b: 0, a: 0 } }],
+    ['Emulation.setEmulatedOSTextScale', { scale: 1.5 }]];
+  assert.deepEqual(sentOn(f, session, mark), expected, 'restored in the background after the detach, media type only');
+  mark = f.requests.length;
+  await screenshotTarget(target);
+  const capture = f.socketsFor('Page.captureScreenshot')[0];
+  const order = f.requests.slice(mark).map(request => [request.method, request.socket === session ? 'session' : request.socket === capture ? 'capture' : 'other']);
+  const shot = order.findIndex(([method]) => method === 'Page.captureScreenshot');
+  assert.deepEqual(order.slice(0, shot).filter(([, socket]) => socket === 'session').map(([method]) => method), VOLATILE,
+    'restored again before the next command on another socket');
+  await settle();
+  assert.equal(session.readyState, 1);
+  assert.ok(f.requests.every(request => request.socket !== session || request.method.startsWith('Emulation.')), 'only emulation rides the session');
+});
+
+test('P2-2b: cleared overrides are no longer restored', async t => {
+  const f = fixture(t), target = page();
+  await persist(target, 'Emulation.setEmulatedMedia', { media: 'print' });
+  await persist(target, 'Emulation.setDefaultBackgroundColorOverride', { color: { r: 1, g: 2, b: 3, a: 1 } });
+  await persist(target, 'Emulation.setEmulatedOSTextScale', { scale: 2 });
+  const session = f.only('Emulation.setEmulatedMedia');
+  await persist(target, 'Emulation.setEmulatedMedia', { media: '' });
+  await persist(target, 'Emulation.setDefaultBackgroundColorOverride', {});
+  await persist(target, 'Emulation.setEmulatedOSTextScale', {});
+  const mark = f.requests.length;
+  await evaluateTarget(target, 'innerWidth');
+  await settle();
+  await screenshotTarget(target);
+  await settle();
+  assert.deepEqual(sentOn(f, session, mark), [], 'nothing is sent again once cleared');
+});
+
+test('P2-2c: media features alone neither invent nor replace the stored media type', async t => {
+  const f = fixture(t), target = page();
+  await persist(target, 'Emulation.setEmulatedMedia', { features: [{ name: 'pointer', value: 'coarse' }] });
+  const session = f.only('Emulation.setEmulatedMedia');
+  let mark = f.requests.length;
+  await evaluateTarget(target, 'innerWidth');
+  await settle();
+  assert.deepEqual(sentOn(f, session, mark), [], 'features alone are not restored: Blink keeps them per session');
+  await persist(target, 'Emulation.setEmulatedMedia', { media: 'screen' });
+  await persist(target, 'Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+  mark = f.requests.length;
+  await evaluateTarget(target, 'innerWidth');
+  await settle();
+  assert.deepEqual(sentOn(f, session, mark), [['Emulation.setEmulatedMedia', { media: 'screen' }]], 'the media type survives, sent without features');
+});
+
+test('P2-2d: navigation-history reads borrow an attached socket instead of attaching a new one', async t => {
+  const f = fixture(t), target = page();
+  await persist(target, 'Emulation.setEmulatedMedia', { media: 'print' });
+  const session = f.only('Emulation.setEmulatedMedia');
+  await callTarget(target, 'Page.getNavigationHistory', {}, undefined, { reuseSession: true });
+  assert.equal(f.only('Page.getNavigationHistory'), session, 'with no observer, the session is borrowed');
+  assert.equal(f.sockets.length, 1);
+  await callTarget(target, 'Page.navigate', { url: 'https://example.test/next' }); // starts the download observer
+  const observer = f.only('Page.enable');
+  await callTarget(target, 'Page.getNavigationHistory', {}, undefined, { reuseSession: true });
+  assert.equal(f.socketsFor('Page.getNavigationHistory').at(-1), observer, 'the observer is preferred');
+  assert.equal(session.readyState, 1); assert.equal(observer.readyState, 1);
+  await callTarget(page('T2'), 'Page.getNavigationHistory', {}, undefined, { reuseSession: true });
+  const fresh = f.socketsFor('Page.getNavigationHistory').at(-1);
+  assert.ok(fresh !== session && fresh !== observer && fresh.readyState === 3, 'nothing attached: a transient socket as before');
+});
+
+test('P2-3: dia_cdp refuses request interception and certificate overrides before opening any session', async t => {
+  for (const method of ['Fetch.enable', 'Fetch.continueRequest', 'Network.setRequestInterception', 'Security.setOverrideCertificateErrors']) {
+    const error = refusedCdpMethodError(method);
+    assert.ok(error, method);
+    assert.match(error.message, /no event stream/);
+    assert.match(error.message, /Network\.setBlockedURLs/); assert.match(error.message, /Network\.setExtraHTTPHeaders/); assert.match(error.message, /Security\.setIgnoreCertificateErrors/);
+  }
+  for (const method of ['Network.setBlockedURLs', 'Network.enable', 'Security.setIgnoreCertificateErrors', 'Emulation.setEmulatedMedia', 'Fetchx.enable', undefined])
+    assert.equal(refusedCdpMethodError(method), null, String(method));
+  const handlers = new Map(), sent = [];
+  let lookups = 0;
+  const target = { type: 'page', targetId: 'abc', browserContextId: 'def', url: 'https://example.com/', webSocketDebuggerUrl: 'ws://example.test/' };
+  createBridge({ logger: () => {}, toolTimeoutMs: 5000, gpuBurst: null, server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) },
+    readInventory: async () => { lookups++; return { inventory: [{ id: '100', profiles: [{ name: 'Alpha', index: 1, tabs: [{ id: '101', url: 'https://example.com/' }] }] }] }; },
+    windows: { readRegistry: () => [], resolvePendingWindows: async () => ({ registry: [], targets: [] }) },
+    cdp: { getBrowserTargets: async () => [target], getBrowserContexts: async () => [], getVersion: async () => ({}),
+      callTarget: async (_target, method) => { sent.push(method); return {}; } } });
+  const before = lookups;
+  for (const method of ['Fetch.enable', 'Network.setRequestInterception', 'Security.setOverrideCertificateErrors']) {
+    const result = await handlers.get('dia_cdp')({ profileName: 'Alpha', tabId: '101', method, params: {} });
+    assert.equal(result.isError, true, method);
+    assert.match(result.content[0].text, /refuses/);
+  }
+  assert.deepEqual(sent, [], 'no command, and so no persistent session');
+  assert.equal(lookups, before, 'refused before the tab is even looked up');
+});
+
+test('M7: a dropped socket is evicted and the command retried once on a fresh session', async t => {
+  const f = fixture(t), target = page();
+  await persist(target, 'Emulation.setTouchEmulationEnabled', { enabled: true });
+  const first = f.only('Emulation.setTouchEmulationEnabled');
+  const pending = persist(target, 'Emulation.setEmulatedMedia', { media: 'print' });
+  first.readyState = 3; // dropped after the session lookup, before the command went out, with no close event
+  await pending;
+  const retried = f.only('Emulation.setEmulatedMedia');
+  assert.ok(retried !== first && retried.readyState === 1, 'sent once, on a new session');
+  assert.equal(f.sockets.length, 2);
+});
+
+test('M7: a command waiting on a session that was closed on purpose does not reopen one', async t => {
+  const f = fixture(t), target = page();
+  await ownerContext.run(ownerA, () => persist(target, 'Emulation.setTouchEmulationEnabled', { enabled: true }));
+  const session = f.only('Emulation.setTouchEmulationEnabled');
+  const pending = ownerContext.run(ownerA, () => persist(target, 'Emulation.setEmulatedMedia', { media: 'print' }));
+  releaseDownloadSubscriptions(ownerA); // the MCP session ends while the command waits
+  await assert.rejects(pending, /Target closed/);
+  assert.equal(session.readyState, 3);
+  assert.equal(f.sockets.length, 1, 'no new session for a closed MCP session');
+  assert.equal(f.socketsFor('Emulation.setEmulatedMedia').length, 0);
+
+  await persist(page('T5'), 'Emulation.setTouchEmulationEnabled', { enabled: true });
+  const tab = f.sockets.at(-1);
+  const late = persist(page('T5'), 'Emulation.setEmulatedMedia', { media: 'print' });
+  closeDownloadSubscriptions(); // the server exits while the command waits
+  await assert.rejects(late, /Target closed/);
+  assert.equal(tab.readyState, 3);
+  assert.equal(f.sockets.length, 2, 'no new session after server exit');
 });

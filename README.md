@@ -59,7 +59,7 @@ In [Pill](https://pill.dev) it is the built-in **Dia Browser** integration.
 | `dia_navigate` | standard, open world | Navigate an exact page |
 | `dia_evaluate` | standard, open world | Run JavaScript in a page |
 | `dia_tab_execute` | standard, open world | Run JavaScript through Dia's AppleScript API |
-| `dia_cdp` | standard, open world | Send any DevTools Protocol command to a page; session-scoped overrides (emulation, network, injected scripts, permissions) stay applied to the tab until cleared or the tab or session closes |
+| `dia_cdp` | standard, open world | Send any DevTools Protocol command to a page and get its reply; overrides (emulation, network, injected scripts, permissions) stay applied across calls (see [`dia_cdp` state](#dia_cdp-state)) |
 | `dia_upload` | standard, open world | Set files on an `input[type=file]` |
 
 Every tool carries MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), so clients can offer a read-only level that exposes only the first four.
@@ -69,6 +69,18 @@ Both listing tools answer compactly by default, so a Dia with many windows and t
 The four read-only tools never launch, quit or restart Dia. If Dia is closed they say so (`Dia Browser is not running`). If Dia runs without debug mode, `dia_profiles` and `dia_windows` still list profiles, windows and tabs through AppleScript, with `cdp.reachable: false` and no context mappings, and `dia_page_state` and `dia_screenshot` return an error pointing to a Standard call or `pill-dia-mcp --ensure-debug`.
 
 Screenshots are written to a private folder under the system temporary directory (`$TMPDIR/pill-dia-XXXXXX/`, `0700`), each file `0600`; captures older than an hour are removed, and the folder goes when the server exits.
+
+### `dia_cdp` state
+
+`dia_cdp` keeps one DevTools connection per MCP session and tab for commands whose effect lasts only while their connection stays open, so later `dia_evaluate`, `dia_screenshot`, `dia_navigate` and `dia_cdp` calls see them:
+
+- Tab overrides (`Emulation.*`, `Network.*`, injected scripts, `DeviceOrientation.*`, `WebAuthn.*` and the like) stay on that tab until you clear them, or until the tab closes, the MCP session ends or the server exits.
+- `Browser.*` permission and download overrides and `Storage.overrideQuotaForOrigin` apply to the whole browser profile, not just the tab, until you reset them or the MCP session ends.
+- Clearing an override reverts it; the connection itself stays open until the tab closes, the MCP session ends, the server exits or Dia drops it (the next command opens a new one).
+- Chromium resets the emulated media type, default background color and OS text scale whenever any other DevTools connection leaves the page; `dia_cdp` sends them again automatically.
+- Domains you enable (`Network.enable`, `DOM.getDocument`, `Log.enable`...) stay enabled, and keep buffering, until you disable them or the tab or session closes.
+
+`dia_cdp` sends one command and returns its reply; it has no event stream. Commands that pause the page until an event is answered are refused, since the tab would stall: `Fetch.*`, `Network.setRequestInterception` and `Security.setOverrideCertificateErrors`. Use `Network.setBlockedURLs`, `Network.setExtraHTTPHeaders` or `Security.setIgnoreCertificateErrors` instead.
 
 ### Agent windows
 

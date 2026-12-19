@@ -50,3 +50,32 @@ test('a capture folder removed while the server idles is recreated private on th
   assert.deepEqual(out, { sameDir: true, dirMode: 0o700, fileMode: 0o600, content: 'two', firstGone: true });
   assert.equal(execFileSync('ls', [temp], { encoding: 'utf8' }).trim(), '', 'the recreated folder is still removed on exit');
 });
+
+test('a symlink planted while the capture folder is recreated is refused, never followed or chmodded', t => {
+  const temp = mkdtempSync(join(tmpdir(), 'dia-capture-test-'));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const out = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { dirname, join } from 'node:path';
+    const { writeCapture } = await import(${JSON.stringify(module)});
+    const first = await writeCapture(Buffer.from('one'), 'png');
+    const dir = dirname(first);
+    fs.rmSync(dir, { recursive: true, force: true });
+    const elsewhere = join(dirname(dir), 'elsewhere');
+    fs.mkdirSync(elsewhere); fs.chmodSync(elsewhere, 0o755);
+    // Someone wins the race between the failed write and the folder's recreation.
+    const mkdir = fs.mkdirSync;
+    fs.mkdirSync = (path, options) => { if (path === dir) { fs.symlinkSync(elsewhere, dir); return; } return mkdir(path, options); };
+    syncBuiltinESMExports();
+    let error = null;
+    try { await writeCapture(Buffer.from('two'), 'png'); } catch (e) { error = e.message; }
+    console.log(JSON.stringify({ error, linkKept: fs.lstatSync(dir).isSymbolicLink(), targetMode: fs.statSync(elsewhere).mode & 0o777,
+      targetFiles: fs.readdirSync(elsewhere).length }));
+    fs.rmSync(dir); fs.rmSync(elsewhere, { recursive: true });
+  `], { env: { ...process.env, TMPDIR: temp }, encoding: 'utf8' }));
+  assert.match(out.error, /not a directory owned by this user/);
+  assert.equal(out.targetMode, 0o755, 'the symlink target is not chmodded');
+  assert.equal(out.targetFiles, 0, 'nothing is written through the symlink');
+  assert.equal(out.linkKept, true);
+});

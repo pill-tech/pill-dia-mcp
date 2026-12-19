@@ -307,7 +307,7 @@ test("page 1 of dia_profiles full stays inside the budget with a large window su
   assert.deepEqual(tabs, rows.flatMap(row => row.tabs.map(tab => tab.id)));
 });
 
-test("fitHeader caps every list field to the same count, keeps other fields, and leaves a small header as is", () => {
+test("fitHeader trims the heaviest lists first, keeps other fields, and leaves a small header as is", () => {
   const header = { detail: "full", mainWindowId: "w0", recentlyGone: goneWindows(3) };
   assert.equal(fitHeader(header, 24_000), header);
   const fitted = fitHeader({ detail: "full", mainWindowId: "w0", recentlyGone: goneWindows(400), pendingAgentWindows: [{ seed: "s" }] }, 4_000);
@@ -317,6 +317,34 @@ test("fitHeader caps every list field to the same count, keeps other fields, and
   assert.ok(fitted.recentlyGone.length > 0, "a list is never emptied for another");
   assert.equal(fitted.pendingAgentWindowsOmitted, undefined, "a list under the cap is untouched");
   const both = fitHeader({ detail: "full", recentlyGone: goneWindows(200), pendingAgentWindows: goneWindows(200) }, 4_000);
-  assert.equal(both.recentlyGone.length, both.pendingAgentWindows.length, "two oversized lists share the room");
+  assert.ok(Math.abs(both.recentlyGone.length - both.pendingAgentWindows.length) <= 1, "two equally heavy lists share the room");
   assert.ok(both.recentlyGone.length > 0);
+});
+
+test("fitHeader is byte-fair: a bloated recentlyGone never empties a compact windows summary", () => {
+  const maxBytes = 5_000;
+  const windows = Array.from({ length: 12 }, (_, w) => ({ id: `w${w}`, owner: "user", profile: "Alpha", tabs: 3 }));
+  const header = { detail: "full", active: { profile: "Alpha" }, windows, recentlyGone: goneWindows(400) };
+  const fitted = fitHeader(header, maxBytes);
+  assert.ok(Buffer.byteLength(JSON.stringify(fitted)) <= maxBytes - Math.floor(maxBytes / 4) - 80);
+  assert.deepEqual(fitted.windows, windows, "the compact list is kept whole");
+  assert.equal(fitted.windowsOmitted, undefined);
+  assert.ok(fitted.recentlyGone.length > 0 && fitted.recentlyGone.length < 400);
+  assert.equal(fitted.recentlyGone.length + fitted.recentlyGoneOmitted, 400);
+  assert.deepEqual(fitted.recentlyGone[0], header.recentlyGone[0], "the first entries are kept");
+  assert.deepEqual(fitted.active, header.active);
+  // Through dia_profiles: page 1 still carries every window, and its rows page through untouched.
+  const rows = Array.from({ length: 6 }, (_, w) => ({ windowId: `w${w}`, profile: "Alpha", browserContextId: "ctx", mappingStatus: "mapped",
+    tabs: Array.from({ length: 6 }, (_, t) => ({ id: `w${w}-${t}`, title: `Title ${t}`, url: `https://example.test/${w}/${t}` })) }));
+  const full = { active: { profile: "Alpha" }, cdp: { reachable: true }, windows, recentlyGone: goneWindows(400), profiles: rows };
+  const tabs = [];
+  let cursor, pages = 0;
+  do {
+    const page = shapeProfiles(full, cursor ? { cursor, maxBytes } : { detail: "full", maxBytes });
+    assert.ok(Buffer.byteLength(JSON.stringify(page)) <= maxBytes);
+    if (!pages) { assert.deepEqual(page.windows, windows); assert.ok(page.recentlyGoneOmitted > 0); }
+    tabs.push(...page.profiles.flatMap(row => row.tabs.map(tab => tab.id)));
+    cursor = page.next; pages++;
+  } while (cursor);
+  assert.deepEqual(tabs, rows.flatMap(row => row.tabs.map(tab => tab.id)));
 });

@@ -1,5 +1,6 @@
 // Masks card numbers, CVC/CVV and expiry before tool output reaches an agent.
-// Mirrors android-phone/scripts/ph.py redact(): keep the two rule sets in step.
+// Mirrors android-phone/scripts/ph.py redact(): keep the two rule sets in step. pill-dia-mcp additionally
+// treats every Unicode horizontal space separator (\p{Zs}) and a tab as a card group separator.
 // Card numbers: a run is ASCII digit groups joined by dashes or horizontal spaces (any Unicode
 // space separator, e.g. the no-break and thin spaces pages put between card groups, or a tab;
 // never a line break). A group never touches a letter, digit

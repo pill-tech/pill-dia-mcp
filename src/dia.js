@@ -402,6 +402,7 @@ async function launchClosedDiaInDebugMode(call) {
   if (performance.now() - lastSeenRunning < RUNNING_RECHECK_MS && lastSeenRunning) return;
   if (await diaRunningCheck()) { lastSeenRunning = performance.now(); return; }
   try { await launchInDebugMode(); lastSeenRunning = performance.now(); }
+  // A failed launch holds back only further launches for a minute, never the CDP heal.
   catch { /* The Apple Event still launches Dia; the CDP heal path reports its own failure. */ }
 }
 export async function assertDiaRunningForReads() {
