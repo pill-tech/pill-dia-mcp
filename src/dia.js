@@ -564,7 +564,87 @@ function quoteAppleScriptString(value) {
   return JSON.stringify(value);
 }
 
-export async function focusDiaProfile(profileName, windowId) {
+// Dia's focus() selects a tab or profile inside Dia but does not bring Dia in
+// front of another app. These lines also raise the window inside Dia and
+// activate Dia itself. Every call is guarded: Dia's dictionary may lack one, and
+// the lookup tests run this source in a sandbox without ObjC.
+function jxaForegroundDia(windowExpr, tabCheck = "") {
+  return `
+let windowId = null, windowIndex = null, tabActive = null, diaPid = null;
+try { windowId = String(${windowExpr}.id()); } catch (_) {}
+try { if (Number(${windowExpr}.index()) !== 1) ${windowExpr}.index = 1; } catch (_) {}
+try { if (typeof Dia.activate === "function") Dia.activate(); } catch (_) {}
+try {
+  if (typeof ObjC !== "undefined") {
+    ObjC.import("AppKit");
+    const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(${quoteAppleScriptString(DIA_BUNDLE_ID)});
+    const app = apps && Number(apps.count) > 0 ? apps.objectAtIndex(0) : null;
+    if (app && !app.isNil()) {
+      diaPid = Number(app.processIdentifier);
+      app.activateWithOptions($.NSApplicationActivateIgnoringOtherApps);
+    }
+  }
+} catch (_) {}
+try { const index = Number(${windowExpr}.index()); if (Number.isInteger(index)) windowIndex = index; } catch (_) {}
+${tabCheck}`;
+}
+
+export const FOCUS_VERIFY_TIMEOUT_MS = 500;
+export const FOCUS_VERIFY_INTERVAL_MS = 50;
+const focusSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// Dia's own report cannot tell whether Dia is in front of other apps, so ask
+// macOS. Desktop input sent after focused:true must reach Dia, so focused is
+// true only when Dia is the frontmost app, the window is Dia's front window and
+// the tab is its window's active tab. frontmost null skips the read (unverified).
+export async function verifyDiaFocus(native, { kind = "tab", frontmost = frontmostApp, activate = activateApp, sleep = focusSleep, now = Date.now,
+  timeoutMs = FOCUS_VERIFY_TIMEOUT_MS, intervalMs = FOCUS_VERIFY_INTERVAL_MS } = {}) {
+  const read = async () => {
+    if (!frontmost) return null;
+    try { return await frontmost(); } catch (_) { throwIfCancelled(); return null; }
+  };
+  const diaPid = Number.isSafeInteger(native?.diaPid) && native.diaPid > 0 ? native.diaPid : null;
+  const deadline = now() + timeoutMs;
+  let front = await read(), retried = false;
+  while (frontmost && !isDiaApp(front)) {
+    if (!retried && diaPid !== null && activate) {
+      retried = true;
+      try { await activate(diaPid); } catch (_) { throwIfCancelled(); }
+    }
+    if (now() >= deadline) break;
+    await sleep(intervalMs);
+    throwIfCancelled();
+    front = await read();
+  }
+  const appFrontmost = isDiaApp(front);
+  const windowIndex = Number.isInteger(native?.windowIndex) ? native.windowIndex : null;
+  const windowFrontmost = windowIndex === null ? appFrontmost : appFrontmost && windowIndex === 1;
+  const tabActive = kind !== "tab" || native?.tabActive === null || native?.tabActive === undefined ? true : Boolean(native.tabActive);
+  const focused = Boolean(appFrontmost && windowFrontmost && tabActive);
+  const result = { windowId: typeof native?.windowId === "string" ? native.windowId : null, focused, appFrontmost, windowFrontmost, tabActive,
+    frontmostApp: front ? { name: String(front.name || ""), bundleId: String(front.bundleId || "") } : null };
+  if (!focused) result.warning = focusWarning({ front, appFrontmost, windowFrontmost, verified: Boolean(frontmost) });
+  return result;
+}
+
+function focusWarning({ front, appFrontmost, windowFrontmost, verified }) {
+  const noInput = "Do not send desktop keystrokes or clicks; they would not reach Dia.";
+  if (!appFrontmost) {
+    if (!verified || !front) return `Could not confirm that Dia is the frontmost app. ${noInput}`;
+    return `Dia did not come to the front: ${front.name || front.bundleId || "another app"} is still the frontmost app. ${noInput}`;
+  }
+  if (!windowFrontmost) return `Dia is in front, but this window did not become its front window. ${noInput}`;
+  return `Dia is in front, but this tab did not become the active tab of its window. ${noInput}`;
+}
+
+// Verification reads the real frontmost app only with the real runner or an
+// injected reader, so a test runner never reaches native macOS.
+function focusVerifier(run, { frontmost, activate } = {}) {
+  const real = run === runJxa;
+  return { frontmost: frontmost !== undefined ? frontmost : real ? frontmostApp : null, activate: activate !== undefined ? activate : real ? activateApp : null };
+}
+
+export async function focusDiaProfile(profileName, windowId, { run = runJxa, frontmost, activate, sleep, now, verifyTimeoutMs } = {}) {
   const source = `
 const Dia = Application(${quoteAppleScriptString(DIA_BUNDLE_ID)});
 ${JXA_STEP}
@@ -578,9 +658,12 @@ const profile = w.profiles().find(p => String(p.name()) === wanted);
 if (!profile) throw new Error("Unknown Dia profile: " + wanted);
 scriptStep("activate");
 profile.focus();
-JSON.stringify({ profile: String(profile.name()), focused: true });
+${jxaForegroundDia("w")}
+JSON.stringify({ profile: String(profile.name()), windowId, windowIndex, diaPid });
 `;
-  return changesInventory(() => runJxa(source, `focus profile ${profileName}`, "find_window"));
+  const native = await changesInventory(() => run(source, `focus profile ${profileName}`, "find_window"));
+  const verified = await verifyDiaFocus(native, { kind: "profile", ...focusVerifier(run, { frontmost, activate }), sleep, now, timeoutMs: verifyTimeoutMs });
+  return { profile: native.profile, ...verified };
 }
 
 function diaTabLookupJxa(wantedExpr) {
@@ -635,15 +718,18 @@ if (!found) throw new Error("Unknown Dia tab: " + wanted);
 `;
 }
 
-export async function focusDiaTab(tabId, { run = runJxa } = {}) {
+export async function focusDiaTab(tabId, { run = runJxa, frontmost, activate, sleep, now, verifyTimeoutMs } = {}) {
   const source = `
 const Dia = Application(${quoteAppleScriptString(DIA_BUNDLE_ID)});
 ${diaTabLookupJxa(quoteAppleScriptString(tabId))}
 scriptStep("activate");
 found.tab.focus();
-JSON.stringify({ tabId: wanted, profile: String(found.profile.name()), focused: true });
+${jxaForegroundDia("found.window", 'try { tabActive = String(found.window.activeTab().id()) === wanted; } catch (_) {}')}
+JSON.stringify({ tabId: wanted, profile: String(found.profile.name()), windowId, windowIndex, tabActive, diaPid });
 `;
-  return changesInventory(() => run(source, `focus tab ${tabId}`, "find_tab"));
+  const native = await changesInventory(() => run(source, `focus tab ${tabId}`, "find_tab"));
+  const verified = await verifyDiaFocus(native, { kind: "tab", ...focusVerifier(run, { frontmost, activate }), sleep, now, timeoutMs: verifyTimeoutMs });
+  return { tabId: native.tabId, profile: native.profile, ...verified };
 }
 
 export async function closeDiaTab(tabId, { run = runJxa } = {}) {

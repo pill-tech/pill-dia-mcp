@@ -168,22 +168,24 @@ const acknowledgementParam = z.number().int().optional().describe("To act after 
 
 async function guardNavigation(target, { binding, acknowledgeNavigation, mutating = true, timeoutMs } = {}) {
   binding ||= [...tabBindings.values()].find(candidate => candidate.targetId === target.targetId);
-  if (!binding) return { blocked: false, info: {} };
+  if (!binding) return { blocked: false, bound: false, info: {} };
   const navigation = await checkTargetNavigation(target, binding, target => callTarget(target, "Page.getNavigationHistory", {}, timeoutMs, { reuseSession: true }));
   throwIfCancelled();
+  // Where the history says the tab is, for callers that report it; never in info.
+  const currentUrl = typeof navigation.currentUrl === "string" ? navigation.currentUrl : null;
   if (acknowledgeNavigation !== undefined) {
     acknowledge(binding, acknowledgeNavigation);
-    return { blocked: false, info: {} };
+    return { blocked: false, bound: true, currentUrl, info: {} };
   }
   const change = navigation.change;
   if (change?.kind === "outside") {
     const { kind, ...navigatedOutsideSession } = change;
-    return { blocked: mutating, info: { ...(mutating ? {
+    return { blocked: mutating, bound: true, currentUrl, info: { ...(mutating ? {
       actionPerformed: false,
       hint: `Something outside this session navigated this tab (the user, another app or another agent). Read it with dia_page_state or dia_screenshot. To act on it anyway, repeat the call with acknowledgeNavigation: ${change.entryId}.`
     } : {}), navigatedOutsideSession } };
   }
-  return { blocked: false, info: change?.kind === "history" ? { navigationChange: change } : {} };
+  return { blocked: false, bound: true, currentUrl, info: change?.kind === "history" ? { navigationChange: change } : {} };
 }
 
 // preparedState is the fresh inventory this tool call already read (prepareNativeTab):
@@ -388,7 +390,7 @@ async function profileListing() {
 
 loggedServer.tool("dia_profiles", "List Dia profiles: by default one compact row per profile (name, CDP context, window and tab counts) plus the active profile and CDP reachability. detail \"full\" adds every window's tabs and CDP target matches, paged with a next cursor. Read-only: it never launches or restarts Dia. When Dia is not in debug mode, profiles still come back, with cdp.reachable false and no context mappings.", { detail: detailParam, cursor: cursorParam, profile: profileFilterParam }, async (args = {}) => safely(async () => shapeProfiles(await profileListing(), { detail: args.detail, cursor: args.cursor, profile: args.profile, maxBytes: LIST_PAGE_BYTES }), "dia_profiles"));
 
-loggedServer.tool("dia_profile_focus", "Switch the user's main Dia window to a profile and bring it forward. Foregrounding; only for steps the user asked to see.", { profileName: z.string().min(1), windowId: z.string().min(1).optional() }, async ({ profileName, windowId }) => safely(async () => {
+loggedServer.tool("dia_profile_focus", "Switch the user's main Dia window to a profile and bring Dia to the front. Foregrounding; only for steps the user asked to see. focused is checked against the frontmost macOS app: it is true only when Dia is in front with this window as its front window. If focused is not true (see warning and frontmostApp), do not send desktop keystrokes or clicks.", { profileName: z.string().min(1), windowId: z.string().min(1).optional() }, async ({ profileName, windowId }) => safely(async () => {
   const { inventory } = await readInventory({ retry: true });
   const { registry, targets } = await windowRegistry(inventory);
   const id = windowId || mainWindowId(inventory, registry, { targets });
@@ -397,7 +399,7 @@ loggedServer.tool("dia_profile_focus", "Switch the user's main Dia window to a p
   return focusDiaProfile(profileName, id);
 }, "dia_profile_focus"));
 
-loggedServer.tool("dia_tab_focus", "Focus a Dia tab (in any window, including agent windows) and bring its window forward. Foregrounding: use only when a step needs real focus or the user (OAuth approval, 2FA, payment confirmation). Dia may now open links from other apps in this window; check dia_page_state before acting after a human step.", { tabId: z.string().min(1) }, async ({ tabId }) => safely(async () => {
+loggedServer.tool("dia_tab_focus", "Focus a Dia tab (in any window, including agent windows) and bring Dia and its window to the front. Foregrounding: use only when a step needs real focus or the user (OAuth approval, 2FA, payment confirmation). To read a page's URL or text, use dia_page_state instead. focused is checked against the frontmost macOS app: it is true only when Dia is in front, the tab's window is its front window and the tab is selected. If focused is not true (see warning and frontmostApp), do not send desktop keystrokes or clicks. Dia may now open links from other apps in this window; check dia_page_state before acting after a human step.", { tabId: z.string().min(1) }, async ({ tabId }) => safely(async () => {
   const { inventory } = await readInventory({ retry: true });
   throwIfCancelled();
   await touchNative(tabId, inventory);
@@ -649,6 +651,15 @@ async function peerClosedWindow(entry) {
   } catch { throwIfCancelled(); return null; }
 }
 
+function takeOverPending(entry) {
+  const { pid, ownerStartTime, sessionId, daemonStartedAt, logicalOwner } = owner;
+  registerPendingWindow(entry.seed, { ...entry, pid, ownerStartTime: Number.isFinite(ownerStartTime) ? ownerStartTime : undefined,
+    sessionId, daemonStartedAt, logicalOwner });
+  const current = readRegistry().find(row => row.pending && row.seed === entry.seed);
+  if (!current || current.pid !== pid || current.createdAt !== entry.createdAt || current.closing) throw new Error('Pending ownership changed before close');
+  return current;
+}
+
 async function closeAgentWindow({ windowId, force = false, acknowledgeNavigation, emptyAfter }) {
   const pending = readRegistry().find(row => row.pending && pendingRecordId(row) === windowId);
   if (pending) {
@@ -669,8 +680,13 @@ async function closeAgentWindow({ windowId, force = false, acknowledgeNavigation
     if (!pending.seedTargetId) throw new Error('Window creation result is still unknown; no safe target to close yet');
     const pages = await withinCall(getBrowserTargets());
     const target = pages.find(row => row.targetId === pending.seedTargetId);
-    const current = readRegistry().find(row => row.pending && row.seed === pending.seed);
+    let current = readRegistry().find(row => row.pending && row.seed === pending.seed);
     if (!current || current.pid !== pending.pid || current.createdAt !== pending.createdAt || current.seedTargetId !== pending.seedTargetId || current.keepOpen !== pending.keepOpen || current.closing) throw new Error('Pending ownership changed before close');
+    // A later turn taking over a dead creator's record runs the recovery itself.
+    // Stamp the record, and so every cleanup marker copied from it, with this
+    // live process; under the dead pid a concurrent sweep would see them as
+    // abandoned mid-takeover.
+    if (!sameProcess(current, owner)) current = takeOverPending(current);
     if (target) {
       const inventory = (await withinCall(readInventory({ retry: true, allowStale: false }))).inventory;
       const preserveNavigated = async () => {
@@ -793,7 +809,7 @@ loggedServer.tool("dia_tab_create", "Create a new Dia tab in a selected profile.
   let recovered;
   if (!windowId && target === "agent") {
     recovered = claimRecoveredWindow(profileName, inventory, { read: readRegistry, register: registerWindow });
-    const existing = recovered || sessionWindowFor(profileName, inventory, registry, owner.pid, readRegistry);
+    const existing = recovered || sessionWindowFor(profileName, inventory, registry, owner.pid, readRegistry, undefined, { alive: sweepOptions.alive || pidAlive, dir: sweepOptions.dir || windowsDefaults.WINDOW_STATE_DIR, now: (sweepOptions.now || Date.now)(), logicalGraceMs: sweepOptions.logicalGraceMs });
     if (!existing) {
       endLookup();
       setLogTabRef({ tabSeen: false, tabAgeBucket: 'never_seen', tabAgeSource: 'new_window' });
@@ -851,7 +867,7 @@ loggedServer.tool("dia_tab_recreate", "Explicitly replace a hung or unwakeable s
     const own = classifyWindows(inventory, registry).filter(window => window.owner === 'this_session' && window.id !== oldWindowId);
     // A hung renderer can also wedge sibling tabs. Prefer another own window,
     // or create one, so the old window can be retired after verification.
-    const existing = sessionWindowFor(profileName, own, registry, owner.pid, readRegistry);
+    const existing = sessionWindowFor(profileName, own, registry, owner.pid, readRegistry, undefined, { alive: sweepOptions.alive || pidAlive, dir: sweepOptions.dir || windowsDefaults.WINDOW_STATE_DIR, now: (sweepOptions.now || Date.now)(), logicalGraceMs: sweepOptions.logicalGraceMs });
     if (!existing) {
       const { result } = await keepFocus(onNativeCreated => createAgentTab({ profileName, url, keepOpen, label, excludeWindowIds: [oldWindowId], onNativeCreated }));
       return { ...result.tab, windowId: result.window.windowId, keepOpen };
@@ -954,7 +970,7 @@ loggedServer.tool("dia_navigate", "Navigate an exact page in a selected Dia prof
   return { ...guard.info, profileName, tabId: state.tab?.id || null, targetId: state.target.targetId, url, result };
 }, "dia_navigate"));
 
-loggedServer.tool("dia_page_state", "Read an exact Dia page's current URL, title, and basic document state in the background. Set breakHang:true to explicitly stop scripts on a hung tab in your own agent window and probe it; returns recovered:true without repeating the interrupted action.", { profileName: z.string().min(1), tabId: z.string().optional(), targetId: z.string().optional(), breakHang: z.boolean().default(false), acknowledgeNavigation: acknowledgementParam }, async ({ profileName, tabId, targetId, breakHang, acknowledgeNavigation }) => safelyCdp(async () => {
+loggedServer.tool("dia_page_state", "Read an exact Dia page's current URL, title, and basic document state in the background. On a browser error page (such as ERR_CONNECTION_REFUSED), url is the address the tab tried to load, with isErrorPage:true and documentUrl holding the error page's own address. Set breakHang:true to explicitly stop scripts on a hung tab in your own agent window and probe it; returns recovered:true without repeating the interrupted action.", { profileName: z.string().min(1), tabId: z.string().optional(), targetId: z.string().optional(), breakHang: z.boolean().default(false), acknowledgeNavigation: acknowledgementParam }, async ({ profileName, tabId, targetId, breakHang, acknowledgeNavigation }) => safelyCdp(async () => {
   const state = await tabTarget({ profileName, tabId, targetId }, { mutation: breakHang, reuseInventoryForBoundTab: !breakHang });
   if (breakHang) {
     const guard = await guardNavigation(state.target, { acknowledgeNavigation, timeoutMs: 2000 });
@@ -966,8 +982,28 @@ loggedServer.tool("dia_page_state", "Read an exact Dia page's current URL, title
   const guard = await guardNavigation(state.target, { mutating: false });
   throwIfCancelled();
   const result = await evaluateTarget(state.target, "({url: location.href, title: document.title, readyState: document.readyState, text: document.body ? document.body.innerText.slice(0, 20000) : ''})");
-  return { ...guard.info, profileName, diaTabId: state.tab?.id || null, target: state.target, result: result.result?.value ?? result };
+  return { ...guard.info, profileName, diaTabId: state.tab?.id || null, target: state.target, result: await withNavigationUrl(result.result?.value ?? result, state.target, guard) };
 }, "dia_page_state"));
+
+// A failed load commits Chromium's error page, whose location.href is
+// chrome-error://chromewebdata/. The navigation entry and the target list keep
+// the address the tab tried to load, so report that one. Read-only: one history
+// read at most, and only after the page itself answered.
+async function withNavigationUrl(doc, target, guard) {
+  if (!doc || typeof doc !== "object" || typeof doc.url !== "string") return doc;
+  const errorPage = doc.url.startsWith("chrome-error://");
+  if (doc.url && !errorPage) return doc;
+  const usable = url => typeof url === "string" && url !== "" && !url.startsWith("chrome-error://") ? url : null;
+  let url = usable(guard.currentUrl);
+  if (!url && !guard.bound) {
+    try {
+      const history = await withinCall(callTarget(target, "Page.getNavigationHistory", {}, 2000, { reuseSession: true }));
+      url = usable(history?.entries?.[history.currentIndex]?.url);
+    } catch (_) { throwIfCancelled(); }
+  }
+  url ||= usable(target?.url);
+  return { ...doc, url: url || doc.url, ...(url ? { documentUrl: doc.url } : {}), ...(errorPage ? { isErrorPage: true } : {}) };
+}
 
 loggedServer.tool("dia_evaluate", "Evaluate arbitrary JavaScript in an exact Dia page target in the background. Broad page access is intentional. A 30 s timeout does not cancel the script; on evaluate_pending, read globalThis.__diaEval[callId] or reconcile server-side before retrying.", { profileName: z.string().min(1), tabId: z.string().optional(), targetId: z.string().optional(), expression: z.string(), awaitPromise: z.boolean().default(true), returnByValue: z.boolean().default(true), acknowledgeNavigation: acknowledgementParam }, async ({ profileName, tabId, targetId, expression, awaitPromise, returnByValue, acknowledgeNavigation }) => safelyCdp(async () => {
   const { state, guard } = await evaluatePhase('tabLookup', async () => {
@@ -1136,7 +1172,7 @@ function deferOwnWindows() {
 return { server, closeOwnWindows: () => ownerContext.run({ ...owner, closing: true }, closeOwnWindows), deferOwnWindows: () => ownerContext.run({ ...owner, closing: true }, deferOwnWindows), startSweeps: sweeper.start, stopSweeps, armSweeps };
 }
 
-export const VERSION = "0.1.5";
+export const VERSION = "0.1.6";
 
 // Runs the stdio MCP server until stdin closes or a signal arrives.
 export async function main() {

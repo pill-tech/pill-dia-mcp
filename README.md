@@ -18,7 +18,7 @@ Download `pill-dia-mcp-vX.Y.Z.tar.gz` from [Releases](https://github.com/pill-te
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
-tar -xzf pill-dia-mcp-v0.1.5.tar.gz
+tar -xzf pill-dia-mcp-v0.1.6.tar.gz
 pill-dia-mcp/bin/pill-dia-mcp --version
 ```
 
@@ -46,13 +46,13 @@ In [Pill](https://pill.dev) it is the built-in **Dia Browser** integration.
 |---|---|---|
 | `dia_profiles` | read-only | One row per profile: DevTools context, window and tab counts. `detail: "full"` adds every window's tabs, paged |
 | `dia_windows` | read-only | One row per window with its owner (`user`, `this_session`, `other_agent`, `orphaned_agent`), profile, tab count and active tab; filter by `profile` and `owner`. `detail: "full"` returns every field, paged |
-| `dia_page_state` | read-only | URL, title and document state of an exact page |
+| `dia_page_state` | read-only | URL, title and document state of an exact page (on a browser error page, the address it tried to load, with `isErrorPage`) |
 | `dia_screenshot` | read-only | PNG/JPEG capture of an exact page |
 | `dia_window_create` | standard | Agent window for a profile, behind your windows |
 | `dia_tab_create` | standard | New tab, by default in this session's agent window |
 | `dia_tab_activate` | standard | Select a tab inside its window without bringing Dia forward |
-| `dia_tab_focus` | standard | Bring a tab forward (OAuth approval, 2FA, payment) |
-| `dia_profile_focus` | standard | Switch your main window to a profile |
+| `dia_tab_focus` | standard | Bring Dia and a tab to the front (OAuth approval, 2FA, payment); `focused` is true only once Dia is the frontmost app |
+| `dia_profile_focus` | standard | Switch your main window to a profile and bring Dia to the front, reporting `focused` the same way |
 | `dia_window_close` | standard, destructive | Close an agent window; your windows are refused |
 | `dia_tab_close` | standard, destructive | Close an exact tab or page target |
 | `dia_tab_recreate` | standard, destructive | Replace a hung tab at the same URL |
@@ -109,7 +109,7 @@ Every call settles. DevTools HTTP 5 s, socket open 5 s, each DevTools command 30
 | `DIA_OSASCRIPT_TIMEOUT_MS` | `25000` | Deadline for each AppleScript call (at most 600000); a slow start under heavy load, an unresponsive Dia or an open Automation prompt end there |
 | `DIA_LIST_PAGE_BYTES` | `24000` | Page size budget for `detail: "full"` listings (at least 1000) |
 | `DIA_OWNER_ID` | `PILL_THREAD_ID`, else none | Names the conversation that owns this server's agent windows across server restarts (up to 256 characters; a longer one is ignored). Set it per conversation: one value shared by every server makes all conversations one owner |
-| `DIA_ORPHAN_GRACE_MS` | `1800000` | How long a named owner's window stays reserved after its last use with no server running for it (at most 7 days; `0` turns it off) |
+| `DIA_ORPHAN_GRACE_MS` | `1800000` | How long a named owner's window stays reserved after its last use whose creating server has exited (at most 7 days; `0` turns it off) |
 | `DIA_PID_ORPHAN_GRACE_MS` | `60000` | How long a crashed unnamed server's window is kept after its last use (at most 30 minutes; `0` turns it off) |
 
 Logs stay on your Mac. They hold metadata only (tools, timings, failure classes, hosts and opaque hashes), never page text, scripts, cookies or full URLs, with one file per day capped at 50 MB. Nothing is sent anywhere.

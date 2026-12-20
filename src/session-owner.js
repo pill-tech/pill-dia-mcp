@@ -111,11 +111,14 @@ export const pidOrphanGraceMs = (env = process.env) => graceSetting(env?.DIA_PID
 // explicit close request (or a close already running) is never held back.
 export function withinOrphanGrace(entry, { now = Date.now(), logicalGraceMs = orphanGraceMs(), pidGraceMs = pidOrphanGraceMs() } = {}) {
   if (!entry || entry.closeRequested || entry.closing) return false;
-  const lastActivity = Number.isFinite(entry.lastUsedAt) ? entry.lastUsedAt : Date.parse(entry.createdAt);
-  // A stamp from the future (the clock stepped back) proves nothing.
-  if (!Number.isFinite(lastActivity) || lastActivity > now + START_SKEW_MS) return false;
+  const stamp = Number.isFinite(entry.lastUsedAt) ? entry.lastUsedAt : Date.parse(entry.createdAt);
   const grace = logicalOwnerOf(entry.logicalOwner) ? logicalGraceMs : (!entry.sessionId ? pidGraceMs : 0);
-  return grace > 0 && now - lastActivity < grace;
+  if (!Number.isFinite(stamp) || !(grace > 0)) return false;
+  // A stamp from the future means the clock stepped back. Up to one grace ahead
+  // it counts as used now, so the window is not dropped at once and the hold
+  // stays under two graces; a stamp further ahead proves nothing.
+  if (stamp - now >= grace) return false;
+  return now - Math.min(stamp, now) < grace;
 }
 
 // Read lazily: most owner comparisons never need them.
@@ -152,7 +155,7 @@ export function entryAlive(entry, { alive = pidAlive, dir = process.env.DIA_AGEN
   // A named window outlives its creator for the orphan grace after its last
   // use; later turns of its owner refresh that by using it. Past the grace it
   // is an orphan for every bridge, its owner's included (which still classify
-  // it as their own, so they can reuse it until a sweep closes it).
+  // it as their own, but no longer reuse it for new tabs: sessionWindowFor).
   return creatorAlive(entry, { alive, dir, now, graceMs, ignoreSession }) || withinOrphanGrace(entry, { now, logicalGraceMs, pidGraceMs: 0 });
 }
 function creatorAlive(entry, { alive, dir, now, graceMs, ignoreSession }) {

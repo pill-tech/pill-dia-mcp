@@ -1,0 +1,238 @@
+// dia_tab_focus / dia_profile_focus report focused:true only when macOS says Dia
+// is the frontmost app, and dia_page_state reports the address a failed load
+// tried to reach instead of Chromium's chrome-error:// document.
+import { mock, test } from "node:test";
+import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import { promisify } from "node:util";
+import { runInNewContext } from "node:vm";
+
+// Guard before importing dia.js so a missing injection cannot reach real macOS.
+const forbidNative = () => assert.fail("native subprocess forbidden in focus tests");
+const guardedExecFile = mock.fn(forbidNative);
+guardedExecFile[promisify.custom] = forbidNative;
+childProcess.execFile = guardedExecFile;
+syncBuiltinESMExports();
+const { focusDiaTab, focusDiaProfile, verifyDiaFocus, FOCUS_VERIFY_TIMEOUT_MS } = await import("../src/dia.js");
+const { createBridge } = await import("../src/server.js");
+const { createInventoryReader } = await import("../src/inventory.js");
+
+const DIA = { name: "Dia", bundleId: "company.thebrowser.dia", pid: 4242 };
+const CHROME = { name: "Google Chrome", bundleId: "com.google.Chrome", pid: 77 };
+
+// A fake clock: sleep advances it, so polling never waits for real time.
+function clock() {
+  let time = 1_000;
+  const sleeps = [];
+  return { now: () => time, sleep: async ms => { sleeps.push(ms); time += ms; }, sleeps };
+}
+function fronts(...apps) {
+  const reads = [];
+  return { reads, frontmost: async () => { const app = apps.length > 1 ? apps.shift() : apps[0]; reads.push(app); if (app instanceof Error) throw app; return app; } };
+}
+
+test("verifyDiaFocus: Dia already in front is focused with one read, no activation and no wait", async () => {
+  const c = clock(), f = fronts(DIA), activate = mock.fn(async () => {});
+  const result = await verifyDiaFocus({ windowId: "w1", windowIndex: 1, tabActive: true, diaPid: 4242 }, { frontmost: f.frontmost, activate, ...c });
+  assert.deepEqual(result, { windowId: "w1", focused: true, appFrontmost: true, windowFrontmost: true, tabActive: true, frontmostApp: { name: "Dia", bundleId: "company.thebrowser.dia" } });
+  assert.equal(f.reads.length, 1); assert.equal(activate.mock.callCount(), 0); assert.deepEqual(c.sleeps, []);
+});
+
+test("verifyDiaFocus: another app staying in front is never focused; one activation retry, bounded polling", async () => {
+  const c = clock(), f = fronts(CHROME), activate = mock.fn(async () => {});
+  const result = await verifyDiaFocus({ windowId: "w1", windowIndex: 1, tabActive: true, diaPid: 4242 }, { frontmost: f.frontmost, activate, ...c });
+  assert.equal(result.focused, false);
+  assert.equal(result.appFrontmost, false); assert.equal(result.windowFrontmost, false);
+  assert.deepEqual(result.frontmostApp, { name: "Google Chrome", bundleId: "com.google.Chrome" });
+  assert.match(result.warning, /Google Chrome is still the frontmost app/);
+  assert.match(result.warning, /Do not send desktop keystrokes or clicks/);
+  assert.deepEqual(activate.mock.calls.map(call => call.arguments), [[4242]]);
+  assert.equal(c.sleeps.reduce((a, b) => a + b, 0), FOCUS_VERIFY_TIMEOUT_MS, "polls up to the timeout");
+  assert.ok(c.sleeps.every(ms => ms === 50));
+  assert.equal(f.reads.length, FOCUS_VERIFY_TIMEOUT_MS / 50 + 1);
+});
+
+test("verifyDiaFocus: the activation retry bringing Dia forward ends the poll as focused", async () => {
+  const c = clock(), f = fronts(CHROME, CHROME, DIA), activate = mock.fn(async () => {});
+  const result = await verifyDiaFocus({ windowId: "w1", windowIndex: 1, tabActive: true, diaPid: 4242 }, { frontmost: f.frontmost, activate, ...c });
+  assert.equal(result.focused, true); assert.equal(result.warning, undefined);
+  assert.equal(activate.mock.callCount(), 1); assert.equal(f.reads.length, 3); assert.deepEqual(c.sleeps, [50, 50]);
+});
+
+test("verifyDiaFocus: no Dia pid means no activation retry; a failing activation still polls", async () => {
+  let c = clock(), activate = mock.fn(async () => {});
+  await verifyDiaFocus({ windowIndex: 1, diaPid: null }, { frontmost: fronts(CHROME).frontmost, activate, ...c, timeoutMs: 100 });
+  assert.equal(activate.mock.callCount(), 0);
+  c = clock(); activate = mock.fn(async () => { throw new Error("activation refused"); });
+  const result = await verifyDiaFocus({ windowIndex: 1, diaPid: 4242 }, { frontmost: fronts(CHROME, DIA).frontmost, activate, ...c });
+  assert.equal(activate.mock.callCount(), 1); assert.equal(result.focused, true);
+});
+
+test("verifyDiaFocus: Dia in front but the window or tab did not surface is not focused", async () => {
+  const back = await verifyDiaFocus({ windowId: "w2", windowIndex: 2, tabActive: true }, { frontmost: fronts(DIA).frontmost, ...clock() });
+  assert.equal(back.appFrontmost, true); assert.equal(back.windowFrontmost, false); assert.equal(back.focused, false);
+  assert.match(back.warning, /this window did not become its front window/);
+  const tab = await verifyDiaFocus({ windowId: "w1", windowIndex: 1, tabActive: false }, { frontmost: fronts(DIA).frontmost, ...clock() });
+  assert.equal(tab.tabActive, false); assert.equal(tab.focused, false);
+  assert.match(tab.warning, /this tab did not become the active tab/);
+  // A profile focus has no tab to check.
+  const profile = await verifyDiaFocus({ windowId: "w1", windowIndex: 1, tabActive: false }, { kind: "profile", frontmost: fronts(DIA).frontmost, ...clock() });
+  assert.equal(profile.tabActive, true); assert.equal(profile.focused, true);
+  // Unknown window index or tab state falls back to the app check.
+  const unknown = await verifyDiaFocus({ windowId: null, windowIndex: null, tabActive: null }, { frontmost: fronts(DIA).frontmost, ...clock() });
+  assert.equal(unknown.windowFrontmost, true); assert.equal(unknown.tabActive, true); assert.equal(unknown.focused, true);
+});
+
+test("verifyDiaFocus: an unreadable frontmost app is never focused", async () => {
+  const c = clock();
+  const result = await verifyDiaFocus({ windowIndex: 1, diaPid: 4242 }, { frontmost: fronts(new Error("lsappinfo failed")).frontmost, activate: async () => {}, ...c });
+  assert.equal(result.focused, false); assert.equal(result.frontmostApp, null);
+  assert.match(result.warning, /Could not confirm that Dia is the frontmost app/);
+});
+
+// A JXA stand-in for one Dia window with one profile and two tabs.
+function jxaFixture({ objc = true, activateFn = true, windowIndex = 2, activeTabAfterFocus = true } = {}) {
+  const calls = [];
+  let index = windowIndex, active = "t1";
+  const tabs = ["t1", "t2"].map(id => ({ id: () => id, focus: () => { calls.push(["focus", id]); if (activeTabAfterFocus) active = id; } }));
+  const profile = { name: () => "Alpha", tabs: () => tabs, focus: () => calls.push(["profileFocus"]) };
+  const window = { id: () => "win-1", profiles: () => [profile], activeTab: () => tabs.find(tab => tab.id() === active) };
+  Object.defineProperty(window, "index", {
+    get: () => Object.assign(() => index, {}),
+    set: value => { calls.push(["index", value]); index = value; }
+  });
+  const windows = Object.assign(() => [window], { profiles: { tabs: { id: () => [[tabs.map(tab => tab.id())]] } }, 0: window });
+  windows[0].profiles[0] = profile;
+  const Dia = { windows };
+  if (activateFn) Dia.activate = () => calls.push(["activate"]);
+  const app = { isNil: () => false, processIdentifier: 4242, activateWithOptions: option => { calls.push(["appKit", option]); return true; } };
+  const context = {
+    Application: bundleId => { assert.equal(bundleId, "company.thebrowser.dia"); return Dia; },
+    console: { log: () => {} }
+  };
+  if (objc) {
+    context.ObjC = { import: name => calls.push(["import", name]) };
+    context.$ = { NSApplicationActivateIgnoringOtherApps: 2, NSRunningApplication: { runningApplicationsWithBundleIdentifier: id => {
+      calls.push(["lookup", id]); return { count: 1, objectAtIndex: () => app };
+    } } };
+  }
+  // The lookup indexes Dia.windows[w].profiles[p].tabs[t] after the bulk read.
+  window.profiles[0] = Object.assign(profile, { tabs: Object.assign(() => tabs, { 0: tabs[0], 1: tabs[1] }) });
+  return { calls, run: async source => JSON.parse(runInNewContext(source, context)) };
+}
+
+test("focusDiaTab raises the window, activates Dia through its dictionary and AppKit, and verifies", async () => {
+  const j = jxaFixture();
+  const result = await focusDiaTab("t2", { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() });
+  assert.deepEqual(result, { tabId: "t2", profile: "Alpha", windowId: "win-1", focused: true, appFrontmost: true, windowFrontmost: true, tabActive: true,
+    frontmostApp: { name: "Dia", bundleId: "company.thebrowser.dia" } });
+  assert.deepEqual(j.calls, [["focus", "t2"], ["index", 1], ["activate"], ["import", "AppKit"], ["lookup", "company.thebrowser.dia"], ["appKit", 2]]);
+});
+
+test("focusDiaTab passes Dia's pid for the retry and reports an unsurfaced tab", async () => {
+  const j = jxaFixture({ activeTabAfterFocus: false });
+  const activate = mock.fn(async () => {});
+  const result = await focusDiaTab("t2", { run: j.run, frontmost: fronts(CHROME, DIA).frontmost, activate, ...clock() });
+  assert.deepEqual(activate.mock.calls.map(call => call.arguments), [[4242]]);
+  assert.equal(result.appFrontmost, true); assert.equal(result.tabActive, false); assert.equal(result.focused, false);
+});
+
+test("focusDiaTab without ObjC or Dia.activate still focuses and verifies", async () => {
+  const j = jxaFixture({ objc: false, activateFn: false, windowIndex: 1 });
+  const result = await focusDiaTab("t1", { run: j.run, frontmost: fronts(CHROME).frontmost, ...clock() });
+  assert.deepEqual(j.calls, [["focus", "t1"]], "an already-front window is not reordered");
+  assert.equal(result.focused, false); assert.match(result.warning, /Google Chrome/);
+});
+
+test("focusDiaProfile activates Dia and returns verified focus for the window", async () => {
+  const j = jxaFixture();
+  const result = await focusDiaProfile("Alpha", "win-1", { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() });
+  assert.deepEqual(result, { profile: "Alpha", windowId: "win-1", focused: true, appFrontmost: true, windowFrontmost: true, tabActive: true,
+    frontmostApp: { name: "Dia", bundleId: "company.thebrowser.dia" } });
+  assert.deepEqual(j.calls.slice(0, 3), [["profileFocus"], ["index", 1], ["activate"]]);
+  const behind = await focusDiaProfile("Alpha", "win-1", { run: jxaFixture().run, frontmost: fronts(CHROME).frontmost, activate: async () => {}, ...clock() });
+  assert.equal(behind.focused, false);
+});
+
+test("focus with an injected runner and no frontmost reader never reaches native macOS", async () => {
+  const result = await focusDiaProfile("Alpha", "win-1", { run: jxaFixture().run });
+  assert.equal(guardedExecFile.mock.callCount(), 0);
+  assert.equal(result.focused, false);
+});
+
+// dia_page_state on a Chromium error page.
+const FAILED = "http://127.0.0.1:51180/callback?code=from-history";
+const LISTED = "http://127.0.0.1:51180/callback?code=from-target-list";
+function pageBridge({ bound = true, doc, history = () => ({ currentIndex: 0, entries: [{ id: 1, url: FAILED, transitionType: "typed" }] }), targetUrl = LISTED, evaluate } = {}) {
+  const calls = { history: 0 };
+  const native = { id: "tab", title: "", url: targetUrl, loading: false };
+  const bindings = new Map(bound ? [["tab", { profileName: "Alpha", targetId: "target", browserContextId: "context" }]] : []);
+  const readInventory = createInventoryReader({ hotMs: 0, file: null, now: () => 0, wait: async () => {}, log: () => {},
+    read: async () => [{ id: "user-window", name: "window", activeProfile: "Alpha", activeTabId: "tab", profiles: [{ name: "Alpha", index: 1, tabs: [native] }] }] });
+  const handlers = new Map();
+  createBridge({ readInventory, server: { tool: (name, _description, _schema, handler) => handlers.set(name, handler) },
+    windows: { registerPendingWindow: () => ({}), unregisterPendingWindow: () => {}, readRegistry: () => [], sweepAgentWindows: async () => [], registerWindow: () => {}, unregisterWindow: () => {} },
+    tabs: { tabBindings: bindings },
+    dia: { frontmostApp: async () => null },
+    cdp: { getBrowserTargets: async () => [{ type: "page", targetId: "target", browserContextId: "context", url: targetUrl }],
+      getVersion: async () => ({}), getBrowserContexts: async () => [],
+      evaluateTarget: evaluate || (async () => ({ result: { value: doc } })),
+      callTarget: async (_target, method) => { assert.equal(method, "Page.getNavigationHistory"); calls.history++; return history(); } } });
+  return { calls, run: async (args = {}) => {
+    const result = await handlers.get("dia_page_state")({ profileName: "Alpha", tabId: "tab", ...args });
+    return result.isError ? { error: result.content[0].text } : JSON.parse(result.content[0].text);
+  } };
+}
+const errorDoc = { url: "chrome-error://chromewebdata/", title: "127.0.0.1", readyState: "complete", text: "This site can't be reached" };
+
+test("dia_page_state on an error page reports the navigation URL from the guard's history read", async () => {
+  const f = pageBridge({ doc: errorDoc });
+  const result = await f.run();
+  assert.equal(result.error, undefined, result.error);
+  assert.deepEqual(result.result, { ...errorDoc, url: FAILED, documentUrl: "chrome-error://chromewebdata/", isErrorPage: true });
+  assert.equal(f.calls.history, 1, "the guard's read is reused, not repeated");
+  assert.equal(result.currentUrl, undefined, "nothing extra leaks into the tool result");
+});
+
+test("dia_page_state on an unbound error page reads the history once, then falls back to the target URL", async () => {
+  let f = pageBridge({ bound: false, doc: errorDoc });
+  let result = await f.run();
+  assert.equal(result.result.url, FAILED); assert.equal(result.result.isErrorPage, true); assert.equal(f.calls.history, 1);
+  f = pageBridge({ bound: false, doc: errorDoc, history: () => { throw new Error("history unavailable"); } });
+  result = await f.run();
+  assert.equal(result.error, undefined, result.error);
+  assert.equal(result.result.url, LISTED); assert.equal(result.result.documentUrl, "chrome-error://chromewebdata/");
+  f = pageBridge({ bound: false, doc: errorDoc, history: () => ({ currentIndex: 0, entries: [{ id: 1, url: "chrome-error://chromewebdata/" }] }) });
+  assert.equal((await f.run()).result.url, LISTED, "an error URL in the history is skipped");
+});
+
+test("dia_page_state on a bound tab whose history read failed uses the target URL without a second read", async () => {
+  const f = pageBridge({ doc: errorDoc, history: () => { throw new Error("history unavailable"); } });
+  const result = await f.run();
+  assert.equal(result.result.url, LISTED); assert.equal(result.result.isErrorPage, true);
+  assert.equal(f.calls.history, 1);
+});
+
+test("dia_page_state keeps the raw error URL when nothing better is known", async () => {
+  const f = pageBridge({ doc: errorDoc, targetUrl: "chrome-error://chromewebdata/", history: () => { throw new Error("history unavailable"); } });
+  const result = await f.run();
+  assert.equal(result.error, undefined, result.error);
+  assert.deepEqual(result.result, { ...errorDoc, isErrorPage: true });
+  assert.equal(f.calls.history, 1);
+});
+
+test("dia_page_state leaves ordinary pages untouched and adds no history read", async () => {
+  const doc = { url: "https://example.test/", title: "Example", readyState: "complete", text: "hello" };
+  const f = pageBridge({ bound: false, doc, targetUrl: "https://example.test/" });
+  const result = await f.run();
+  assert.deepEqual(result.result, doc);
+  assert.equal(f.calls.history, 0);
+});
+
+test("dia_page_state still surfaces a failing evaluation instead of masking it with a URL", async () => {
+  const f = pageBridge({ bound: false, evaluate: async () => { throw new Error("Renderer is not responding"); } });
+  const result = await f.run();
+  assert.match(result.error, /not responding/);
+  assert.equal(f.calls.history, 0);
+});

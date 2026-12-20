@@ -7,7 +7,7 @@ import { createBridgeShutdown } from '../src/bridge-lifecycle.js';
 import { readRegistry } from '../src/windows.js';
 import { safeLine } from '../src/toollog.js';
 
-function fixture(read = () => []) {
+function fixture(read = () => [], owner) {
   const events = [], order = [], timers = [];
   let finish;
   const closed = new Promise(resolve => { finish = resolve; });
@@ -16,7 +16,7 @@ function fixture(read = () => []) {
     log: row => { events.push(safeLine({ component: 'mcp', kind: 'event', ...row })); order.push(row.name); },
     stopSweeps: () => { order.push('stop'); return Promise.resolve(); },
     closeOwnWindows: () => { order.push('cleanup'); return closed; }, deferOwnWindows: () => order.push('defer'),
-    schedule: (fn, ms) => { timers.push({ fn, ms }); return { unref() {} }; } });
+    schedule: (fn, ms) => { timers.push({ fn, ms }); return { unref() {} }; }, ...(owner ? { owner: () => owner } : {}) });
   return { shutdown, events, order, timers, finish };
 }
 
@@ -61,4 +61,21 @@ test('corrupt registry does not become a zero-window exit', t => {
   writeFileSync(join(dir, 'broken.json'), '{');
   const f = fixture(() => readRegistry(dir, { strict: true })); f.shutdown('stdin_end');
   assert.equal(f.events[1].props.ownedAgentWindows, null); f.finish();
+});
+
+test('exit counts only windows this process opened: not an earlier PID holder, an HTTP session or a pending record', () => {
+  const rows = [
+    { pid: 10, ownerStartTime: 1_000, windowId: '201', profileName: 'Alpha' },
+    { pid: 10, windowId: '202', profileName: 'Alpha' },
+    { pid: 10, ownerStartTime: 9_000_000, windowId: '203' },
+    { pid: 10, sessionId: 's', daemonStartedAt: 'd', windowId: '204' },
+    { pid: 10, ownerStartTime: 1_000, pending: true, seed: 'PRIVATE' },
+    { pid: 11, ownerStartTime: 1_000, windowId: '205' }
+  ];
+  const f = fixture(() => rows, { pid: 10, ownerStartTime: 1_000 });
+  f.shutdown('stdin_end');
+  const props = f.events[1].props;
+  assert.equal(props.ownedAgentWindows, 2);
+  assert.deepEqual(props.ownedWindows.map(row => row.windowId), ['201', '202']);
+  f.finish();
 });

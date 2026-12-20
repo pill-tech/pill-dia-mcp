@@ -688,10 +688,15 @@ export async function sweepAgentWindows({ windows, registry, close, targets = as
 }
 
 // This session's reusable agent window for a profile (the most recent live one).
-export function sessionWindowFor(profileName, windows, registry, pid = currentOwner().pid, read = () => registry, logicalOwner) {
+// A window this conversation opened in an earlier turn is reused only while it
+// is still held for it (within the orphan grace). Past it, this bridge's own
+// sweep may be closing it, so a new window is safer than handing that one out.
+export function sessionWindowFor(profileName, windows, registry, pid = currentOwner().pid, read = () => registry, logicalOwner,
+  { alive = pidAlive, dir = WINDOW_STATE_DIR, now = Date.now(), logicalGraceMs = orphanGraceMs() } = {}) {
   const live = new Set(windows.map(window => window.id));
   const fresh = read(), self = ownerFor(pid, logicalOwner);
-  return fresh.filter(entry => !entry.pending && !entry.closeRequested && !closingSibling(entry, fresh) && ownerMatches(entry, self) && entry.profileName === profileName && live.has(entry.windowId))
+  const held = entry => sameProcess(entry, self) || entryAlive(entry, { alive, dir, now, logicalGraceMs });
+  return fresh.filter(entry => !entry.pending && !entry.closeRequested && !closingSibling(entry, fresh) && ownerMatches(entry, self) && entry.profileName === profileName && live.has(entry.windowId) && held(entry))
     .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))[0] || null;
 }
 

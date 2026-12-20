@@ -103,7 +103,15 @@ test('withinOrphanGrace uses last use, else creation, and never holds a requeste
   assert.equal(withinOrphanGrace({ ...entry, closing: true }, options), false);
   assert.equal(withinOrphanGrace({ logicalOwner: 'thr_A', createdAt: 'invalid' }, options), false, 'no valid timestamp: no grace');
   assert.equal(withinOrphanGrace({ ...entry, lastUsedAt: now + 1_000 }, options), true, 'within clock skew');
-  assert.equal(withinOrphanGrace({ ...entry, lastUsedAt: now + 600_000 }, options), false, 'a future stamp (clock stepped back) earns no grace');
+  // A clock step back leaves a stamp in the future: it counts as used now, so the
+  // hold stays bounded by the grace instead of ending at once.
+  const ahead = { ...entry, lastUsedAt: now + 600_000 };
+  assert.equal(withinOrphanGrace(ahead, options), true, 'a future stamp is clamped to now');
+  assert.equal(withinOrphanGrace(ahead, { ...options, now: now + GRACE }), true, 'still held until one grace after the stamp');
+  assert.equal(withinOrphanGrace(ahead, { ...options, now: now + 600_000 + GRACE - 1 }), true);
+  assert.equal(withinOrphanGrace(ahead, { ...options, now: now + 600_000 + GRACE }), false, 'the hold stays under two graces');
+  assert.equal(withinOrphanGrace({ ...entry, lastUsedAt: now + GRACE }, options), false, 'a stamp a whole grace ahead proves nothing');
+  assert.equal(withinOrphanGrace(ahead, { ...options, logicalGraceMs: 0 }), false, 'no grace still holds nothing');
   assert.equal(withinOrphanGrace({ createdAt: entry.createdAt }, options), true, 'PID-only entries take the PID grace');
   assert.equal(withinOrphanGrace({ createdAt: entry.createdAt }, { ...options, pidGraceMs: 0 }), false);
   assert.equal(withinOrphanGrace({ createdAt: entry.createdAt, sessionId: 's' }, options), false, 'HTTP sessions have their own heartbeat grace');
@@ -180,6 +188,8 @@ test('a later turn of the same thread owns its earlier turn window: this_session
   // own (reusable), but its own sweeps close it: idle windows never pile up.
   f.at = now + 10 * GRACE;
   assert.equal(f.classify().w, 'this_session');
+  // ...but no longer hands it out for new tabs while that sweep may be closing it.
+  assert.equal(windows.sessionWindowFor('Alpha', f.inventory, f.read(), undefined, undefined, undefined, { alive, now: f.at, logicalGraceMs: GRACE }), null);
   assert.equal(hasSweepWork(f.read(), { alive, now: f.at, logicalGraceMs: GRACE, pidGraceMs: 0 }), true);
   assert.deepEqual(await f.sweep(), ['w']);
   assert.equal(f.entry('w'), undefined);
@@ -378,4 +388,20 @@ test('in-flight records belong to their creating process: a dead turn pending or
 test('the pending listing never shows another conversation name', () => {
   const rows = windows.pendingAgentWindows([{ pending: true, seed: 'about:blank#dia-agent-window-1', pid: DEAD, logicalOwner: 'thr_secret', createdAt: new Date(now).toISOString() }], now);
   assert.equal(rows.length, 1); assert.equal(Object.hasOwn(rows[0], 'logicalOwner'), false);
+});
+
+test('sessionWindowFor reuses an earlier turn window only while it is held, and this process windows always', t => {
+  const f = fixture(t);
+  f.register('w', { pid: DEAD, ...turn1 });
+  ownerContext.run({ pid: process.pid, logicalOwner: 'thr_A' }, () => {
+    const lookup = at => windows.sessionWindowFor('Alpha', f.inventory, f.read(), undefined, undefined, undefined, { alive, now: at, logicalGraceMs: GRACE })?.windowId ?? null;
+    assert.equal(lookup(now), 'w', 'within the grace');
+    assert.equal(lookup(now - 60_000 + GRACE - 1), 'w', 'just inside the grace');
+    assert.equal(lookup(now - 60_000 + GRACE), null, 'past the grace: eligible for its own sweep');
+    // A live creator (another bridge of the same conversation) keeps it held.
+    assert.equal(windows.sessionWindowFor('Alpha', f.inventory, f.read(), undefined, undefined, undefined, { alive: () => true, now: now + 10 * GRACE, logicalGraceMs: GRACE })?.windowId, 'w');
+    // A window this very process opened is never filtered, however old.
+    f.register('mine', { createdAt: new Date(now - 10 * GRACE).toISOString() });
+    assert.equal(lookup(now + 10 * GRACE), 'mine');
+  });
 });

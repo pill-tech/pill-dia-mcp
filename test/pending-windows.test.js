@@ -8,6 +8,7 @@ import * as windows from "../src/windows.js";
 import { createBridge } from "../src/server.js";
 import { CdpCommandNotSentError } from "../src/cdp.js";
 import { createInventoryReader } from "../src/inventory.js";
+import { entryAlive } from "../src/session-owner.js";
 
 const seed = "about:blank#dia-agent-window-test";
 const page = (id, url, profileName = "Alpha") => ({ id, name: id, activeProfile: profileName, profiles: [{ name: profileName, tabs: [{ id: `${id}-tab`, url }] }] });
@@ -589,4 +590,29 @@ test("the next turn may take over a dead turn's pending record through dia_windo
   process.env.PILL_THREAD_ID = "thr_B";
   f.registerPendingWindow("about:blank#dia-agent-window-other", { pid: DEAD_PID, logicalOwner: "thr_A", profileName: "Alpha", seedTargetId: "other-target", createdAt: new Date(Date.now() - 60_000).toISOString() });
   assert.match((await f.run("dia_window_close", { windowId: "pending-other" })).error, /belongs to another session/);
+});
+
+test("a takeover stamps its cleanup markers with the live process, so a concurrent sweep never sees them as abandoned", async t => {
+  sameThread(t);
+  const f = bridge(t), stale = "about:blank#dia-agent-window-stale";
+  // The dead turn's seed tab is gone and left one empty window behind: recovery closes it.
+  f.inventory = [{ id: "orphan", name: "orphan", activeProfile: "Alpha", profiles: [{ name: "Alpha", tabs: [] }] }, ...f.inventory];
+  f.registerPendingWindow(stale, { pid: DEAD_PID, logicalOwner: "thr_A", profileName: "Alpha", seedTargetId: "stale-target", createdAt: new Date(Date.now() - 60_000).toISOString(),
+    beforeWindowIds: ["user"], beforeTabsByWindow: [{ id: "user", tabIds: ["user-tab"] }], beforeTargetIds: [] });
+  // Snapshot the registry at the native close, while the markers are published.
+  let snapshot;
+  f.closedWindows.push = (...ids) => { snapshot ??= f.readRegistry(); return Array.prototype.push.apply(f.closedWindows, ids); };
+  const result = await f.run("dia_window_close", { windowId: "pending-stale" });
+  assert.equal(result.error, undefined, result.error);
+  assert.equal(result.state, "closed");
+  const markers = snapshot.filter(entry => entry.pending ? entry.seed === stale : entry.windowId === "orphan");
+  assert.equal(markers.length, 2, "the pending record and the window claim");
+  for (const marker of markers) {
+    assert.equal(marker.closing, true);
+    assert.equal(marker.pid, process.pid, "stamped with the taking-over process, not the dead creator");
+    assert.equal(marker.logicalOwner, "thr_A");
+    assert.equal(entryAlive(marker, { dir: f.dir }), true, "alive for a concurrent sweep");
+  }
+  assert.deepEqual([...f.closedWindows], ["orphan"]);
+  assert.equal(f.readRegistry().some(entry => entry.windowId === "orphan" || (entry.pending && entry.seed === stale)), false);
 });

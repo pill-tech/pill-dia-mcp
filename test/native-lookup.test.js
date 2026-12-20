@@ -14,9 +14,10 @@ syncBuiltinESMExports();
 const { closeDiaTab, focusDiaTab, executeDiaJavascript } = await import("../src/dia.js");
 
 const javascript = "'script with quotes';\n42";
+const diaFront = { name: "Dia", bundleId: "company.thebrowser.dia", pid: 7 };
 const operations = [
   { name: "close", invoke: (id, run) => closeDiaTab(id, { run }), operation: id => `close Dia tab ${id}` },
-  { name: "focus", invoke: (id, run) => focusDiaTab(id, { run }), operation: id => `focus tab ${id}` },
+  { name: "focus", invoke: (id, run) => focusDiaTab(id, { run, frontmost: async () => diaFront }), operation: id => `focus tab ${id}` },
   { name: "execute", invoke: (id, run) => executeDiaJavascript(id, javascript, { run }), operation: id => `execute JavaScript in Dia tab ${id}` }
 ];
 
@@ -93,7 +94,10 @@ for (const operation of operations) {
     if (operation.name === "close") assert.deepEqual(result, {
       tabId: "400", profileName: "profile 24/3", title: "title 400", url: "about:blank", closed: true, route: "native_tab_close"
     });
-    if (operation.name === "focus") assert.deepEqual(result, { tabId: "400", profile: "profile 24/3", focused: true });
+    // The sandbox has no window id, index, active tab or ObjC: the guarded
+    // foregrounding steps fall back and the injected frontmost app decides.
+    if (operation.name === "focus") assert.deepEqual(result, { tabId: "400", profile: "profile 24/3", windowId: null, focused: true,
+      appFrontmost: true, windowFrontmost: true, tabActive: true, frontmostApp: { name: "Dia", bundleId: "company.thebrowser.dia" } });
     if (operation.name === "execute") {
       assert.deepEqual(result, { tabId: "400", result: "42" });
       assert.deepEqual(JSON.parse(JSON.stringify(f.actions[0].options)), { javascript });
@@ -187,4 +191,14 @@ test("execute keeps its scripting error and profile metadata", async () => {
     message: "Unable to execute JavaScript in Dia tab 400 through Dia scripting: JavaScript disabled"
   });
   assert.deepEqual(f.metadata.filter(line => line.startsWith("DIA_PROFILE_METADATA:")), ['DIA_PROFILE_METADATA:"profile 24/3"']);
+});
+
+test("focus with an injected runner and no frontmost reader never reads macOS and never claims focus", async () => {
+  const f = fixture();
+  const result = await focusDiaTab("400", { run: f.run });
+  assert.equal(guardedExecFile.mock.callCount(), 0);
+  assert.equal(result.focused, false);
+  assert.equal(result.frontmostApp, null);
+  assert.match(result.warning, /Could not confirm that Dia is the frontmost app/);
+  assert.deepEqual(f.actions.map(action => action.name), ["focus"]);
 });

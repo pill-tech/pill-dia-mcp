@@ -1,9 +1,10 @@
 import { emit } from './toollog.js';
 import { readRegistry } from './windows.js';
+import { ownerForPid, sameProcess } from './session-owner.js';
 
 export function createBridgeShutdown({ stopSweeps, closeOwnWindows, deferOwnWindows,
   read = () => readRegistry(undefined, { strict: true }), log = fields => emit('mcp', fields.name, fields),
-  runtime = process, now = Date.now, schedule = setTimeout }) {
+  runtime = process, now = Date.now, schedule = setTimeout, owner = () => ownerForPid(runtime.pid) }) {
   log({ name: 'bridge.start', props: { startedAt: new Date(now() - runtime.uptime() * 1000).toISOString(),
     ppid: runtime.ppid, node: runtime.version } });
   let shuttingDown = false;
@@ -12,7 +13,10 @@ export function createBridgeShutdown({ stopSweeps, closeOwnWindows, deferOwnWind
     shuttingDown = true;
     let ownedAgentWindows = null, ownedWindows = null, ownedAgentWindowsTruncated = 0;
     try {
-      const own = read().filter(entry => !entry.pending && entry.pid === runtime.pid && entry.windowId);
+      // Windows this process opened: a record left by an earlier holder of the
+      // PID, or by an HTTP session, is not counted as this bridge's.
+      const self = owner();
+      const own = read().filter(entry => !entry.pending && entry.windowId && sameProcess(entry, self));
       ownedAgentWindows = own.length;
       ownedWindows = own.slice(0, 20).map(entry => ({ windowId: entry.windowId, profile: entry.profileName || null, keepOpen: Boolean(entry.keepOpen) }));
       ownedAgentWindowsTruncated = Math.max(0, own.length - ownedWindows.length);
