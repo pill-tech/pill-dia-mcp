@@ -375,8 +375,12 @@ function reapplyVolatile(entry) {
   // Shared by concurrent callers and run outside any one caller's signal.
   entry.reapplying = inventoryCall.run({ ...inventoryCall.getStore(), signal: undefined }, async () => {
     try {
-      for (const [method, params] of [...entry.volatile]) {
+      // Snapshot the methods only: a newer override or a clear that lands while an
+      // earlier one is restored must win over this pass.
+      for (const method of [...entry.volatile.keys()]) {
         if (entry.closed || entry.socket?.readyState !== SOCKET_OPEN) return;
+        if (!entry.volatile.has(method)) continue;
+        const params = entry.volatile.get(method);
         // One override the page refuses must not keep the others from coming back.
         try { await cdpCall(entry.socket, method, params, VOLATILE_REAPPLY_TIMEOUT_MS, { closeOnAbort: false, diagnoseFailure: false }); }
         catch { /* Best effort: the remaining overrides are still restored. */ }

@@ -13,3 +13,7 @@ if (!process.env.XDG_STATE_HOME) process.env.XDG_STATE_HOME = mkdtempSync(join(t
 if (process.env.DIA_LOG_PROFILES === undefined) process.env.DIA_LOG_PROFILES = 'Alpha,Bravo,Charlie,Kilo,lima';
 // Tests stand in for osascript; read-only calls must not look for a real Dia process.
 if (process.env.DIA_ASSUME_RUNNING === undefined) process.env.DIA_ASSUME_RUNNING = '1';
+// Tests name logical owners themselves; one inherited from the shell running them
+// would make every plain test window another conversation's.
+delete process.env.DIA_OWNER_ID;
+delete process.env.PILL_THREAD_ID;

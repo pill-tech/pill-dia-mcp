@@ -10,7 +10,7 @@ import { inventorySnapshotFile } from './inventory-snapshot.js';
 import { reportLongLivedWindows } from './long-lived-windows.js';
 import { completeInventory, observeWindows, reconcileGoneWindows, restartEvidence } from './gone-windows.js';
 import { SAMPLE_CODES } from './resource-sample.js';
-import { ownerMatches, entryAlive } from './session-owner.js';
+import { ownerMatches, entryAlive, withinOrphanGrace, orphanGraceMs, pidOrphanGraceMs } from './session-owner.js';
 import { pruneBridgeState } from './state-prune.js';
 import { readScriptActivity } from './osascript-inflight.js';
 
@@ -18,10 +18,17 @@ export const devMaintenanceDisabled = (env = process.env, origin = getLogOrigin(
 
 // True when the registry holds an entry only a native sweep can settle: a pending
 // creation, a requested or unfinished close, or a window whose owner is gone. A
-// clean registry needs no startup sweep; the periodic timer still runs.
-export function hasSweepWork(registry, { alive = pidAlive, dir = WINDOW_STATE_DIR } = {}) {
+// clean registry needs no startup sweep; the periodic timer still runs. A dead
+// owner's keepOpen window is kept, not closed, and a window still held for its
+// owner (orphan grace) is not closed yet: neither is startup work.
+export function hasSweepWork(registry, { alive = pidAlive, dir = WINDOW_STATE_DIR, now = Date.now(), logicalGraceMs = orphanGraceMs(), pidGraceMs = pidOrphanGraceMs() } = {}) {
   try {
-    return registry.some(entry => entry.pending || entry.closeRequested || entry.closing || !entryAlive(entry, { alive, dir }));
+    return registry.some(entry => {
+      if (entry.pending || entry.closeRequested || entry.closing) return true;
+      if (entryAlive(entry, { alive, dir, now, logicalGraceMs })) return false;
+      if (entry.keepOpen) return false;
+      return !withinOrphanGrace(entry, { now, logicalGraceMs: 0, pidGraceMs });
+    });
   } catch { return true; }
 }
 const read = file => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } };
@@ -94,6 +101,10 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
   // Machine-wide AppleScript calls in flight. Test processes share one marker
   // folder across files, so they inject this rather than read each other's.
   scriptActivity = process.env.NODE_TEST_CONTEXT ? () => null : readScriptActivity,
+  // A background sweep that yielded to a busy osascript retries once soon,
+  // instead of waiting a whole interval.
+  contentionRetryMs = Number(process.env.DIA_SWEEP_CONTENTION_RETRY_MS) || 15_000, scheduleRetry = setTimeout, cancelRetry = clearTimeout,
+  logicalGraceMs = orphanGraceMs(), pidGraceMs = pidOrphanGraceMs(),
   intervalMs = Number(process.env.DIA_SWEEP_INTERVAL_MS) || 600_000,
   startupMinMs = Number(process.env.DIA_STARTUP_SWEEP_MIN_MS) || 120_000,
   failureCooldownMs = Number(process.env.DIA_SWEEP_FAILURE_COOLDOWN_MS) || 60_000,
@@ -101,7 +112,16 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
   snapshotFile = inventorySnapshotFile(),
   expireMs = Number(process.env.DIA_PENDING_EXPIRE_MS) || 1_800_000 } = {}) {
   const disabled = devMaintenanceDisabled(process.env, origin);
-  let timer, active = false, stopped = false, startupDone = false, running, controller, runMetadata;
+  let timer, retryTimer = null, active = false, stopped = false, startupDone = false, running, controller, runMetadata;
+  // One pending retry at most: repeated skips never stack timers.
+  const retryAfterContention = trigger => {
+    if (stopped || !active || retryTimer || !(contentionRetryMs > 0)) return;
+    retryTimer = scheduleRetry(() => {
+      retryTimer = null;
+      if (!stopped && active) void Promise.resolve(run(trigger)).catch(() => {});
+    }, contentionRetryMs);
+    retryTimer?.unref?.();
+  };
   const lastFile = join(dir, 'sweep-last-run');
   // Older live bridges replace lastFile with {at} on every pre-create sweep.
   // Keep periodic progress and consumed skip offsets outside their write path.
@@ -191,7 +211,7 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
           return Number.isFinite(timestamp) && timestamp >= 0 ? Math.max(0, at - timestamp) : null;
         };
         props.closedWindows.push({ windowId: id, profile: entry.profileName || null,
-          owner: ownerMatches(entry) ? 'this_session' : entryAlive(entry, { alive, dir: WINDOW_STATE_DIR }) ? 'other_agent' : 'orphaned_agent',
+          owner: ownerMatches(entry) ? 'this_session' : entryAlive(entry, { alive, dir: WINDOW_STATE_DIR, now: at, logicalGraceMs }) ? 'other_agent' : 'orphaned_agent',
           keepOpen: Boolean(entry.keepOpen), ownerPid: entry.pid, windowAgeMs: age(entry.createdAt), ownerIdleMs: age(entry.lastUsedAt) });
       } catch { /* Metadata must not reject a completed close or its drain promise. */ }
     };
@@ -229,7 +249,7 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
       for (const key of ['at', 'timerAt', 'failedAt', 'longLivedAt']) {
         if (!Number.isFinite(stamp[key]) || stamp[key] < 0 || stamp[key] > now()) delete stamp[key];
       }
-      for (const key of ['skippedThrough', 'failStreak', 'cooldownSkips']) {
+      for (const key of ['skippedThrough', 'failStreak', 'cooldownSkips', 'contentionSkips']) {
         if (!Number.isSafeInteger(stamp[key]) || stamp[key] < 0) delete stamp[key];
       }
       if (stamp.failedAt === undefined || !stamp.failStreak) {
@@ -262,14 +282,23 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
       }
       // A background sweep that would spawn its own osascript yields to one already
       // running on this machine (usually a tool's), instead of contending with it.
-      // Nothing is recorded: no failure, cooldown or schedule change.
+      // Only the skip is counted: no failure, cooldown or schedule change. The
+      // next completed sweep reports the count; one bounded retry follows.
       if ((trigger === 'startup' || trigger === 'timer') && (!initial || initial.inventoryShared || initial.inventoryReused)) {
         let inFlight = null;
         try { inFlight = scriptActivity()?.appleScriptInFlightMachine; } catch { /* Unknown activity never blocks a sweep. */ }
-        if (inFlight > 0) { skipped = true; return []; }
+        if (inFlight > 0) {
+          skipped = true;
+          stamp.contentionSkips = Math.min(Number.MAX_SAFE_INTEGER, (stamp.contentionSkips || 0) + 1);
+          try { writeFileSync(scheduleFile, JSON.stringify(stamp)); } catch { /* Counting only. */ }
+          retryAfterContention(trigger);
+          return [];
+        }
       }
       props.cooldownSkips = stamp.cooldownSkips || 0;
       delete stamp.cooldownSkips;
+      if (stamp.contentionSkips) props.contentionSkips = stamp.contentionSkips;
+      delete stamp.contentionSkips;
       const state = await freshState(initial, 'read_inventory');
       let windows = state.inventory;
       const readWindows = async () => {
@@ -287,7 +316,7 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
       props.pendingPruned = await at('expire_pending', () => expireDeadPendingWindows({ windows, registry: registry(), targets: readTargets,
         getWindowForTarget: trace('get_target_window', getWindowForTarget), ...registrations,
         refreshRegistry: registry, alive, now: now(), expireMs, onFailure: failure, assertLeader }));
-      const classified = at('classify_windows', () => classifyWindows(windows, registry(), { alive, now: now() }));
+      const classified = at('classify_windows', () => classifyWindows(windows, registry(), { alive, now: now(), logicalGraceMs }));
       props.keepOpenOrphans = classified.filter(window => window.owner === 'orphaned_agent' && window.keepOpen).length;
       for (const [key, owner] of [['otherAgent', 'other_agent'], ['user', 'user'], ['unknown', 'unknown']]) props[key] = classified.filter(window => window.owner === owner).length;
       const closed = await at('sweep_windows', () => sweepAgentWindows({ windows, registry: registry(),
@@ -299,7 +328,7 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
           return result;
         });
       }), ...registrations,
-        refreshRegistry: registry, readWindows, alive, now: now(), onFailure: failure, assertLeader, onClosed: markClosed, forgetMissing: false }));
+        refreshRegistry: registry, readWindows, alive, now: now(), onFailure: failure, assertLeader, onClosed: markClosed, forgetMissing: false, logicalGraceMs, pidGraceMs }));
       if (pruneState && trigger === 'timer') {
         // Housekeeping only: a failure is reported but never fails the sweep or
         // feeds the inventory cooldown.
@@ -343,7 +372,7 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
           const offset = skipOffset();
           const result = await at('resource_sample', () => resourceSample({ trigger, skippedStartups: Math.max(0, offset - (stamp.skippedThrough || 0)),
             readInventory: () => snapshot && !snapshot.inventoryStale ? snapshot.inventory.filter(window => !closedIds.has(window.id)) : null,
-            readRegistry: registry, classify: (inventory, registry) => classifyWindows(inventory, registry, { alive, now: now() }),
+            readRegistry: registry, classify: (inventory, registry) => classifyWindows(inventory, registry, { alive, now: now(), logicalGraceMs }),
             signal: inventoryCall.getStore()?.signal }));
           if (result?.emitted !== false) stamp.skippedThrough = offset;
           if (result?.ok === false && result.emitted !== false) unavailable(result.failureCode);
@@ -433,6 +462,6 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
       if (!immediate) { startupDone = true; return Promise.resolve([]); }
       return run('startup');
     },
-    stop: () => { stopped = true; active = false; if (timer) cancel(timer); controller?.abort(Object.assign(new Error('Sweep stopped'), { code: SWEEP_STOPPED })); return running; }
+    stop: () => { stopped = true; active = false; if (timer) cancel(timer); if (retryTimer) { cancelRetry(retryTimer); retryTimer = null; } controller?.abort(Object.assign(new Error('Sweep stopped'), { code: SWEEP_STOPPED })); return running; }
   };
 }

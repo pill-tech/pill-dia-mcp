@@ -1,4 +1,4 @@
-import { currentOwner, ownerMatches, entryAlive, pidAlive, ownProcessStartTime, START_SKEW_MS } from "./session-owner.js";
+import { currentOwner, ownerMatches, ownerForPid, entryAlive, pidAlive, ownProcessStartTime, START_SKEW_MS, logicalOwnerOf, withinOrphanGrace, orphanGraceMs, pidOrphanGraceMs } from "./session-owner.js";
 import { stateDir } from "./paths.js";
 import { seedMatches, matchAgentSeed } from "./window-match.js";
 import { withinCall, throwIfCancelled } from "./inventory-context.js";
@@ -36,29 +36,41 @@ function readEntry(file) {
 const optionalEntry = file => { try { return readEntry(file); } catch { return null; } };
 
 // Legacy writers drop unknown fields while promoting pending windows. Keep the
-// immutable HTTP identity outside their JSON rewrite/unregister paths.
+// immutable HTTP and logical owner identity outside their JSON rewrite/unregister paths.
 const ownerFile = (entry, dir) => join(dir, `owner-${entry.pending ? `pending-${pendingId(entry.seed)}` : safeName(entry.windowId)}.state`);
 function rememberOwner(entry, dir) {
   const file = ownerFile(entry, dir);
-  if (!entry.sessionId) { rmSync(file, { force: true }); return; }
+  const logicalOwner = logicalOwnerOf(entry.logicalOwner);
+  if (!entry.sessionId && !logicalOwner) { rmSync(file, { force: true }); return; }
   const temp = `${file}.${randomUUID()}.tmp`;
   try {
-    writeFileSync(temp, JSON.stringify({ pid: entry.pid, createdAt: entry.createdAt, sessionId: entry.sessionId, daemonStartedAt: entry.daemonStartedAt }), { mode: 0o600 });
+    writeFileSync(temp, JSON.stringify({ pid: entry.pid, createdAt: entry.createdAt, ...(entry.sessionId ? { sessionId: entry.sessionId, daemonStartedAt: entry.daemonStartedAt } : {}),
+      ...(logicalOwner ? { logicalOwner } : {}) }), { mode: 0o600 });
     renameSync(temp, file);
   } finally { rmSync(temp, { force: true }); }
 }
 function restoreOwner(entry, dir) {
-  if (entry?.sessionId || !entry) return entry;
+  if (!entry || (entry.sessionId && logicalOwnerOf(entry.logicalOwner))) return entry;
   const files = [ownerFile(entry, dir)];
   if (!entry.pending && pendingId(entry.seed)) files.push(ownerFile({ pending: true, seed: entry.seed }, dir));
   for (const file of files) {
     const state = optionalEntry(file);
-    if (state?.sessionId && state.pid === entry.pid && state.createdAt === entry.createdAt) {
-      Object.assign(entry, { sessionId: state.sessionId, daemonStartedAt: state.daemonStartedAt }); break;
-    }
+    if (!state || state.pid !== entry.pid || state.createdAt !== entry.createdAt) continue;
+    // Fill only what a legacy rewrite dropped; never replace a recorded identity.
+    if (entry.sessionId && state.sessionId !== entry.sessionId) continue;
+    const logicalOwner = logicalOwnerOf(state.logicalOwner);
+    if (!state.sessionId && !logicalOwner) continue;
+    if (!entry.sessionId && state.sessionId) Object.assign(entry, { sessionId: state.sessionId, daemonStartedAt: state.daemonStartedAt });
+    if (logicalOwner && entry.logicalOwner === undefined) entry.logicalOwner = logicalOwner;
+    break;
   }
   return entry;
 }
+
+// Lifecycle state belongs to the record its creator wrote. A legacy writer may
+// have left out the logical owner; the creator PID and createdAt still pin it.
+const lifecycleOwns = (state, entry) => state.createdAt === entry.createdAt && (ownerMatches(state, entry) ||
+  (!logicalOwnerOf(state.logicalOwner) && state.pid === entry.pid && (state.sessionId || null) === (entry.sessionId || null)));
 
 export function readRegistry(dir = WINDOW_STATE_DIR, { strict = false } = {}) {
   let names = [];
@@ -98,7 +110,7 @@ export function readRegistry(dir = WINDOW_STATE_DIR, { strict = false } = {}) {
     if (!entry.pending && request?.pid === entry.pid && request.createdAt === entry.createdAt &&
       typeof request.closeRequested === 'string' && Number.isFinite(Date.parse(request.closeRequested))) entry.closeRequested = request.closeRequested;
     const state = optionalEntry(join(dir, `lifecycle-${safeName(entry.windowId)}.state`));
-    if (!entry.pending && state && ownerMatches(state, entry) && state.createdAt === entry.createdAt) {
+    if (!entry.pending && state && lifecycleOwns(state, entry)) {
       for (const key of ['lastUsedAt', 'lifecycleVersion', 'lifecycleTargets', 'frozen', 'lastFreezeFailure']) {
         if (Object.hasOwn(state, key)) entry[key] = state[key];
       }
@@ -131,8 +143,10 @@ export function updateWindowLifecycle(entry, patch, dir = WINDOW_STATE_DIR) {
   if (!current || !ownerMatches(current, entry) || current.createdAt !== entry.createdAt) return null;
   const file = join(dir, `lifecycle-${safeName(entry.windowId)}.state`);
   const previous = optionalEntry(file);
-  const state = { ...(previous && ownerMatches(previous, entry) && previous.createdAt === entry.createdAt ? previous : {}),
-    ...patch, pid: entry.pid, createdAt: entry.createdAt, ...(entry.sessionId ? { sessionId: entry.sessionId, daemonStartedAt: entry.daemonStartedAt } : {}) };
+  const logicalOwner = logicalOwnerOf(entry.logicalOwner);
+  const { logicalOwner: _previousLogical, ...kept } = previous && lifecycleOwns(previous, entry) ? previous : {};
+  const state = { ...kept, ...patch, pid: entry.pid, createdAt: entry.createdAt, ...(entry.sessionId ? { sessionId: entry.sessionId, daemonStartedAt: entry.daemonStartedAt } : {}),
+    ...(logicalOwner ? { logicalOwner } : {}) };
   const temp = `${file}.${randomUUID()}.tmp`;
   try { writeFileSync(temp, JSON.stringify(state), { mode: 0o600 }); renameSync(temp, file); }
   finally { rmSync(temp, { force: true }); }
@@ -191,8 +205,11 @@ function ownerStart(options, pid, createdAt) {
 export function registerWindow(windowId, options = {}) {
   // A copied legacy owner has an explicit pid and must remain a stdio owner.
   const inherited = Object.hasOwn(options, 'pid') ? {} : currentOwner();
-  const { label = "", profileName = "", keepOpen = false, pid = currentOwner().pid, sessionId = inherited.sessionId, daemonStartedAt = inherited.daemonStartedAt, createdAt = new Date().toISOString(), bridgeBuild = pid === process.pid ? getLogBuild() : null, recoveredFromPending = false, adopted = false, closing = false, seed = null, seedTargetId = null, dir = WINDOW_STATE_DIR, exclusive = false, preserveOwner = false } = options;
-  const entry = { windowId: String(windowId), pid, label, profileName, keepOpen: Boolean(keepOpen), createdAt, ...(sessionId ? { sessionId, daemonStartedAt } : {}) };
+  const { label = "", profileName = "", keepOpen = false, pid = currentOwner().pid, sessionId = inherited.sessionId, daemonStartedAt = inherited.daemonStartedAt, logicalOwner: requestedLogicalOwner = inherited.logicalOwner, createdAt = new Date().toISOString(), bridgeBuild = pid === process.pid ? getLogBuild() : null, recoveredFromPending = false, adopted = false, closing = false, seed = null, seedTargetId = null, dir = WINDOW_STATE_DIR, exclusive = false, preserveOwner = false } = options;
+  // pid stays the creator's for the window's whole life, also when a later
+  // turn of the same logical owner uses it: sidecar files key on it.
+  const logicalOwner = logicalOwnerOf(requestedLogicalOwner);
+  const entry = { windowId: String(windowId), pid, label, profileName, keepOpen: Boolean(keepOpen), createdAt, ...(sessionId ? { sessionId, daemonStartedAt } : {}), ...(logicalOwner ? { logicalOwner } : {}) };
   const ownerStartTime = ownerStart(options, pid, createdAt);
   if (ownerStartTime !== undefined) entry.ownerStartTime = ownerStartTime;
   if (bridgeBuild) entry.bridgeBuild = bridgeBuild;
@@ -251,11 +268,12 @@ export function retainConflictedWindow(windowId, entry, dir = WINDOW_STATE_DIR) 
 
 export function registerPendingWindow(seed, options = {}) {
   const inherited = Object.hasOwn(options, 'pid') ? {} : currentOwner();
-  const { label = "", profileName = "", keepOpen = false, pid = currentOwner().pid, sessionId = inherited.sessionId, daemonStartedAt = inherited.daemonStartedAt, createdAt = new Date().toISOString(), seedTargetId = null, beforeWindowIds, beforeTabsByWindow, beforeTabIds, beforeTargetIds, seedProfiles, closing = false, windowId = null, state = "pending", reason = null, dir = WINDOW_STATE_DIR } = options;
+  const { label = "", profileName = "", keepOpen = false, pid = currentOwner().pid, sessionId = inherited.sessionId, daemonStartedAt = inherited.daemonStartedAt, logicalOwner: requestedLogicalOwner = inherited.logicalOwner, createdAt = new Date().toISOString(), seedTargetId = null, beforeWindowIds, beforeTabsByWindow, beforeTabIds, beforeTargetIds, seedProfiles, closing = false, windowId = null, state = "pending", reason = null, dir = WINDOW_STATE_DIR } = options;
   const id = pendingId(seed);
   if (!id) throw new Error("Invalid agent window seed");
   const ownerStartTime = ownerStart(options, pid, createdAt);
-  const owner = { ...(sessionId ? { sessionId, daemonStartedAt } : {}), ...(ownerStartTime !== undefined ? { ownerStartTime } : {}) };
+  const logicalOwner = logicalOwnerOf(requestedLogicalOwner);
+  const owner = { ...(sessionId ? { sessionId, daemonStartedAt } : {}), ...(ownerStartTime !== undefined ? { ownerStartTime } : {}), ...(logicalOwner ? { logicalOwner } : {}) };
   if (["closed", "adopted"].includes(state)) {
     // Old bridge processes must not mistake history for live pending ownership.
     mkdirSync(dir, { recursive: true });
@@ -411,16 +429,24 @@ export function unregisterWindow(windowId, dir = WINDOW_STATE_DIR) {
 
 export { pidAlive };
 
+// The owner a PID-scoped lookup compares with. An explicit foreign PID never
+// inherits this process's logical owner or start time unless one is passed.
+const ownerFor = (pid, logicalOwner) => {
+  const owner = ownerForPid(pid);
+  return logicalOwner === undefined ? owner : { ...owner, logicalOwner };
+};
+
 // owner: "this_session" (opened by this MCP process), "other_agent" (another live
 // agent session), "orphaned_agent" (its session ended), "user" (not an agent window),
 // or "unknown" (a candidate for an unresolved pending entry; never route as main).
-export function classifyWindows(windows, registry, { pid = currentOwner().pid, alive = pidAlive, targets = [], now = Date.now() } = {}) {
+export function classifyWindows(windows, registry, { pid = currentOwner().pid, logicalOwner, alive = pidAlive, targets = [], now = Date.now(), logicalGraceMs = orphanGraceMs() } = {}) {
+  const self = ownerFor(pid, logicalOwner);
   const { byId, ambiguous, conflicts } = ownership(windows, registry, targets);
   return windows.map(window => {
     const entry = byId.get(window.id);
     if (conflicts.has(window.id)) return { ...window, owner: "unknown", ageMs: null };
     if (!entry) return { ...window, owner: ambiguous.has(window.id) ? "unknown" : "user", ageMs: null };
-    const owner = ownerMatches(entry, { ...currentOwner(), pid }) ? "this_session" : entryAlive(entry, { alive: alive, dir: WINDOW_STATE_DIR }) ? "other_agent" : "orphaned_agent";
+    const owner = ownerMatches(entry, self) ? "this_session" : entryAlive(entry, { alive: alive, dir: WINDOW_STATE_DIR, now, logicalGraceMs }) ? "other_agent" : "orphaned_agent";
     const last = entry.lastUsedAt ?? entry.createdAt;
     const used = typeof last === 'number' ? last : Date.parse(last);
     return { ...window, owner, ageMs: windowAge(entry, now), idleMs: Number.isFinite(used) ? Math.max(0, now - used) : null,
@@ -503,7 +529,13 @@ export function blankRecoveredWindow(entry, inventory) {
 export async function sweepAgentWindows({ windows, registry, close, targets = async () => [], closeTarget,
   alive = pidAlive, unregister = unregisterWindow, unregisterPending = unregisterPendingWindow,
   register = registerWindow, registerIfAbsent = (id, entry) => register(id, { ...entry, exclusive: true }),
-  refreshRegistry = () => registry, readWindows = async () => windows, now = Date.now(), onFailure = () => {}, assertLeader = () => {}, onClosed = () => {}, forgetMissing = true }) {
+  refreshRegistry = () => registry, readWindows = async () => windows, now = Date.now(), onFailure = () => {}, assertLeader = () => {}, onClosed = () => {}, forgetMissing = true,
+  logicalGraceMs = orphanGraceMs(), pidGraceMs = pidOrphanGraceMs() }) {
+  // A logical owner's window is held for its next turn (entryAlive); a crashed
+  // PID-only bridge gets a short reconnect grace before its window is closed.
+  // A bridge closing its own windows on exit never holds them for itself.
+  const held = entry => entryAlive(entry, { alive, dir: WINDOW_STATE_DIR, now, logicalGraceMs }) ||
+    (!entry.pending && !(currentOwner().closing && ownerMatches(entry)) && withinOrphanGrace(entry, { now, logicalGraceMs: 0, pidGraceMs }));
   await reconcileAbandonedClosingWindows({ registry, readWindows, targets, refreshRegistry, unregister, unregisterPending, onFailure, assertLeader });
   assertLeader();
   throwIfCancelled();
@@ -517,7 +549,7 @@ export async function sweepAgentWindows({ windows, registry, close, targets = as
   const closingNow = (entry, windowId = entry.windowId) => Boolean(closingSibling({ ...entry, windowId }, refreshRegistry()));
   const pendingConflict = (entry, ids, pages) => {
     const fresh = refreshRegistry();
-    return fresh.some(other => !other.pending && ids.includes(other.windowId) && (other.keepOpen || other.closing || entryAlive(other, { alive: alive, dir: WINDOW_STATE_DIR }) ||
+    return fresh.some(other => !other.pending && ids.includes(other.windowId) && (other.keepOpen || other.closing || entryAlive(other, { alive, dir: WINDOW_STATE_DIR, now, logicalGraceMs }) ||
       !ownerMatches(other, entry) || other.createdAt !== entry.createdAt || other.keepOpen !== entry.keepOpen || (other.seed && other.seed !== entry.seed))) ||
       [...registry, ...fresh].some(other => other.pending && other.seed !== entry.seed &&
         pendingCandidates(windows, other, pages, fresh).some(window => ids.includes(window.id)));
@@ -525,7 +557,7 @@ export async function sweepAgentWindows({ windows, registry, close, targets = as
   const publishRecovery = (entry, windowId) => {
     const owner = refreshRegistry().find(other => !other.pending && other.windowId === windowId);
     if (owner && (!ownerMatches(owner, entry) || owner.createdAt !== entry.createdAt || owner.keepOpen !== entry.keepOpen ||
-      owner.closing || entryAlive(owner, { alive: alive, dir: WINDOW_STATE_DIR }) || (owner.seed && owner.seed !== entry.seed))) return null;
+      owner.closing || entryAlive(owner, { alive, dir: WINDOW_STATE_DIR, now, logicalGraceMs }) || (owner.seed && owner.seed !== entry.seed))) return null;
     return owner ? register(windowId, { ...entry, recoveredFromPending: true, preserveOwner: true }) :
       registerIfAbsent(windowId, { ...entry, recoveredFromPending: true });
   };
@@ -535,16 +567,16 @@ export async function sweepAgentWindows({ windows, registry, close, targets = as
     // when native inventory omitted it. Wait for a unique native match.
     if (!windowId) return;
     const current = currentRecord(entry);
-    if (!current || entryAlive(current, { alive: alive, dir: WINDOW_STATE_DIR }) || current.keepOpen || closingNow(entry, windowId)) return;
+    if (!current || entryAlive(current, { alive, dir: WINDOW_STATE_DIR, now, logicalGraceMs }) || current.keepOpen || closingNow(entry, windowId)) return;
     // Seed closure is not proof of window closure: another tab may have opened
     // while a previous close awaited. Keep ownership until a fresh native read.
     if (entry.pending && windowId && !publishRecovery(entry, windowId)) return;
     const result = await observed("tabs", "tab.close", () => {
       assertLeader();
       const current = currentRecord(entry);
-      if (!current || entryAlive(current, { alive: alive, dir: WINDOW_STATE_DIR }) || current.keepOpen || closingNow(entry, windowId)) throw new Error("Agent window ownership changed before seed cleanup");
+      if (!current || entryAlive(current, { alive, dir: WINDOW_STATE_DIR, now, logicalGraceMs }) || current.keepOpen || closingNow(entry, windowId)) throw new Error("Agent window ownership changed before seed cleanup");
       const owner = refreshRegistry().find(other => !other.pending && other.windowId === windowId);
-      if (owner && (owner.keepOpen || entryAlive(owner, { alive: alive, dir: WINDOW_STATE_DIR }) || !ownerMatches(owner, entry) || owner.createdAt !== entry.createdAt ||
+      if (owner && (owner.keepOpen || entryAlive(owner, { alive, dir: WINDOW_STATE_DIR, now, logicalGraceMs }) || !ownerMatches(owner, entry) || owner.createdAt !== entry.createdAt ||
         (owner.seed && owner.seed !== entry.seed))) throw new Error("Agent window ownership changed before seed cleanup");
       return closeTarget(target.targetId);
     }, { ids: { targetId: target.targetId } });
@@ -574,7 +606,7 @@ export async function sweepAgentWindows({ windows, registry, close, targets = as
     }
     if (entry.pending) {
       for (const window of pendingCandidates(windows, entry)) retained.add(window.id);
-      if (entryAlive(entry, { alive: alive, dir: WINDOW_STATE_DIR })) continue;
+      if (entryAlive(entry, { alive, dir: WINDOW_STATE_DIR, now, logicalGraceMs })) continue;
       // Failed target discovery is not evidence that a page is gone.
       let pages;
       try { pages = await targets(); } catch (error) { throwIfCancelled(); onFailure(error); continue; }
@@ -623,7 +655,7 @@ export async function sweepAgentWindows({ windows, registry, close, targets = as
       } catch (error) { throwIfCancelled(); onFailure(error); }
       continue;
     }
-    if ((entryAlive(entry, { alive, dir: WINDOW_STATE_DIR }) || entry.keepOpen) && !current.closeRequested) continue;
+    if ((held(entry) || entry.keepOpen) && !current.closeRequested) continue;
     let sweepReason = current.closeRequested ? 'close_requested' : null;
     if (entry.recoveredFromPending && !current.closeRequested) {
       // Recovery is permanent, including when a blank seed is promoted before
@@ -646,7 +678,7 @@ export async function sweepAgentWindows({ windows, registry, close, targets = as
     try { await observed("windows", "window.close", () => {
       assertLeader();
       const current = currentRecord(entry);
-      if (!current || ((entryAlive(current, { alive, dir: WINDOW_STATE_DIR }) || current.keepOpen) && !current.closeRequested) || closingNow(entry)) throw new Error("Agent window ownership changed before sweep");
+      if (!current || ((held(current) || current.keepOpen) && !current.closeRequested) || closingNow(entry)) throw new Error("Agent window ownership changed before sweep");
       return close(entry.windowId);
     }, { ids: { windowId: entry.windowId }, props: { route: 'native', inventory: 'fresh', closedTargets: 0, ...(sweepReason ? { sweepReason } : {}) } }); closed.push(entry.windowId); onClosed(entry.windowId); } catch (error) { throwIfCancelled(); onFailure(error); continue; }
     if (currentRecord(entry) && !closingNow(entry)) unregister(entry.windowId);
@@ -655,18 +687,18 @@ export async function sweepAgentWindows({ windows, registry, close, targets = as
 }
 
 // This session's reusable agent window for a profile (the most recent live one).
-export function sessionWindowFor(profileName, windows, registry, pid = currentOwner().pid, read = () => registry) {
+export function sessionWindowFor(profileName, windows, registry, pid = currentOwner().pid, read = () => registry, logicalOwner) {
   const live = new Set(windows.map(window => window.id));
-  const fresh = read();
-  return fresh.filter(entry => !entry.pending && !entry.closeRequested && !closingSibling(entry, fresh) && ownerMatches(entry, { ...currentOwner(), pid }) && entry.profileName === profileName && live.has(entry.windowId))
+  const fresh = read(), self = ownerFor(pid, logicalOwner);
+  return fresh.filter(entry => !entry.pending && !entry.closeRequested && !closingSibling(entry, fresh) && ownerMatches(entry, self) && entry.profileName === profileName && live.has(entry.windowId))
     .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))[0] || null;
 }
 
 // Only this process can claim its recovered windows. Keep the fresh read and
 // write synchronous so concurrent tool calls cannot both acquire cleanup rights.
-export function claimRecoveredWindow(profileName, windows, { read = readRegistry, register = registerWindow, pid = currentOwner().pid } = {}) {
-  const fresh = read();
-  const entry = fresh.find(entry => !entry.pending && !entry.closeRequested && !closingSibling(entry, fresh) && entry.recoveredFromPending && !entry.adopted && ownerMatches(entry, { ...currentOwner(), pid }) && entry.profileName === profileName && windows.some(window => window.id === entry.windowId));
+export function claimRecoveredWindow(profileName, windows, { read = readRegistry, register = registerWindow, pid = currentOwner().pid, logicalOwner } = {}) {
+  const fresh = read(), self = ownerFor(pid, logicalOwner);
+  const entry = fresh.find(entry => !entry.pending && !entry.closeRequested && !closingSibling(entry, fresh) && entry.recoveredFromPending && !entry.adopted && ownerMatches(entry, self) && entry.profileName === profileName && windows.some(window => window.id === entry.windowId));
   return entry ? register(entry.windowId, { ...entry, adopted: true }) : null;
 }
 
@@ -684,8 +716,9 @@ export function assertWindowNotClosing(windowId, registry, { allowOrphan = false
   if (marker && (!allowOrphan || entryAlive(marker, { alive: ownerAlive, dir: WINDOW_STATE_DIR }))) throw new Error(`Dia window ${windowId} is closing; wait for native cleanup to settle`);
 }
 
-export function assertProfileNotClosing(profileName, registry, pid = currentOwner().pid) {
-  const entry = registry.find(entry => entry.closing && ownerMatches(entry, { ...currentOwner(), pid }) && entry.profileName === profileName);
+export function assertProfileNotClosing(profileName, registry, pid = currentOwner().pid, logicalOwner) {
+  const self = ownerFor(pid, logicalOwner);
+  const entry = registry.find(entry => entry.closing && ownerMatches(entry, self) && entry.profileName === profileName);
   if (entry) throw new Error(`Dia window for this session/profile is closing; wait for native cleanup to settle${entry.pending ? `; recover with dia_window_close({windowId:"pending-${pendingId(entry.seed)}"})` : ''}`);
 }
 

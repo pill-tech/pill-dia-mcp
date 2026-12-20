@@ -80,18 +80,77 @@ export function ownProcessStartTime({ read = readProcessStartTime, now = Date.no
   return ownStart;
 }
 
-// Read lazily: most owner comparisons never need it.
-const stdioOwner = Object.freeze({ pid: process.pid, get ownerStartTime() { return ownProcessStartTime(); } });
+// A logical owner names the agent conversation (a thread) behind a bridge, not
+// the process. One thread may start a new short-lived bridge every turn; windows
+// it opened stay its own across those turns. DIA_OWNER_ID wins over PILL_THREAD_ID.
+export const MAX_LOGICAL_OWNER_LENGTH = 256;
+export const logicalOwnerOf = value => typeof value === 'string' && value !== '' && value.length <= MAX_LOGICAL_OWNER_LENGTH ? value : undefined;
+export function readLogicalOwner(env = process.env) {
+  for (const key of ['DIA_OWNER_ID', 'PILL_THREAD_ID']) {
+    const value = typeof env?.[key] === 'string' ? env[key].trim() : '';
+    if (value) return logicalOwnerOf(value);
+  }
+  return undefined;
+}
+
+// How long a window whose bridge exited stays reserved for its owner's next turn.
+export const DEFAULT_ORPHAN_GRACE_MS = 1_800_000;
+export const MAX_ORPHAN_GRACE_MS = 7 * 86_400_000;
+// A crashed bridge without a logical owner gets a short reconnect window.
+export const DEFAULT_PID_ORPHAN_GRACE_MS = 60_000;
+export const MAX_PID_ORPHAN_GRACE_MS = 1_800_000;
+const graceSetting = (raw, fallback, max) => {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? Math.min(value, max) : fallback;
+};
+export const orphanGraceMs = (env = process.env) => graceSetting(env?.DIA_ORPHAN_GRACE_MS, DEFAULT_ORPHAN_GRACE_MS, MAX_ORPHAN_GRACE_MS);
+export const pidOrphanGraceMs = (env = process.env) => graceSetting(env?.DIA_PID_ORPHAN_GRACE_MS, DEFAULT_PID_ORPHAN_GRACE_MS, MAX_PID_ORPHAN_GRACE_MS);
+// True while an entry whose owner is gone is still held for that owner. An
+// explicit close request (or a close already running) is never held back.
+export function withinOrphanGrace(entry, { now = Date.now(), logicalGraceMs = orphanGraceMs(), pidGraceMs = pidOrphanGraceMs() } = {}) {
+  if (!entry || entry.closeRequested || entry.closing) return false;
+  const lastActivity = Number.isFinite(entry.lastUsedAt) ? entry.lastUsedAt : Date.parse(entry.createdAt);
+  if (!Number.isFinite(lastActivity)) return false;
+  const grace = logicalOwnerOf(entry.logicalOwner) ? logicalGraceMs : (!entry.sessionId ? pidGraceMs : 0);
+  return grace > 0 && now - lastActivity < grace;
+}
+
+// Read lazily: most owner comparisons never need them.
+const stdioOwner = Object.freeze({ pid: process.pid, get ownerStartTime() { return ownProcessStartTime(); }, get logicalOwner() { return readLogicalOwner(); } });
 export const currentOwner = () => ownerContext.getStore() || stdioOwner;
-export const ownerMatches = (entry, owner = currentOwner()) => entry.pid === owner.pid &&
-  (entry.sessionId || null) === (owner.sessionId || null) &&
-  (!entry.sessionId || entry.daemonStartedAt === owner.daemonStartedAt) &&
-  // A record from an earlier process that held this PID is not ours.
-  (!Number.isFinite(entry.ownerStartTime) || !Number.isFinite(owner.ownerStartTime) || Math.abs(entry.ownerStartTime - owner.ownerStartTime) <= START_SKEW_MS);
+// The owner to compare with for a given PID. Another process's PID never takes
+// this process's logical owner or start time.
+export function ownerForPid(pid, current = currentOwner()) {
+  if (pid === current.pid) return current;
+  const { ownerStartTime: _start, logicalOwner: _logical, ...rest } = { ...current };
+  return { ...rest, pid };
+}
+export const ownerMatches = (entry, owner = currentOwner()) => {
+  const mine = logicalOwnerOf(entry?.logicalOwner), theirs = logicalOwnerOf(owner?.logicalOwner);
+  // Logical owners match only each other, never a bare PID (recycled or not).
+  if (mine || theirs) return Boolean(mine && theirs && mine === theirs) &&
+    (entry.sessionId || null) === (owner.sessionId || null) && (!entry.sessionId || entry.daemonStartedAt === owner.daemonStartedAt);
+  return entry.pid === owner.pid &&
+    (entry.sessionId || null) === (owner.sessionId || null) &&
+    (!entry.sessionId || entry.daemonStartedAt === owner.daemonStartedAt) &&
+    // A record from an earlier process that held this PID is not ours.
+    (!Number.isFinite(entry.ownerStartTime) || !Number.isFinite(owner.ownerStartTime) || Math.abs(entry.ownerStartTime - owner.ownerStartTime) <= START_SKEW_MS);
+};
 export const sessionHash = id => createHash('sha256').update(id).digest('hex').slice(0, 24);
 export const ownerIds = owner => owner?.sessionId ? { session: sessionHash(owner.sessionId), transport: 'http' } : {};
-export function entryAlive(entry, { alive = pidAlive, dir = process.env.DIA_AGENT_WINDOW_DIR || join(stateDir(), 'windows'), now = Date.now(), graceMs = 30_000, ignoreSession = false } = {}) {
+export function entryAlive(entry, { alive = pidAlive, dir = process.env.DIA_AGENT_WINDOW_DIR || join(stateDir(), 'windows'), now = Date.now(), graceMs = 30_000, logicalGraceMs = orphanGraceMs(), ignoreSession = false } = {}) {
   if (currentOwner().closing && ownerMatches(entry)) return false;
+  if (logicalOwnerOf(entry.logicalOwner)) {
+    // This bridge is the window's logical owner on a later turn.
+    if (ownerMatches(entry)) return true;
+    if (creatorAlive(entry, { alive, dir, now, graceMs, ignoreSession })) return true;
+    // Held for the owner's next turn: others see another agent's window.
+    return withinOrphanGrace(entry, { now, logicalGraceMs, pidGraceMs: 0 });
+  }
+  return creatorAlive(entry, { alive, dir, now, graceMs, ignoreSession });
+}
+function creatorAlive(entry, { alive, dir, now, graceMs, ignoreSession }) {
   if (!entry.sessionId || ignoreSession) return alive(entry.pid, entry);
   let state;
   try { state = JSON.parse(readFileSync(join(dir, 'sessions', `${entry.pid}.json`), 'utf8')); } catch {}

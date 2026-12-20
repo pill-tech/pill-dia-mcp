@@ -71,9 +71,11 @@ function consumeProfileMetadata(stderr) {
 // Leaves room for a slow osascript start under host load. Worst case for a read with
 // its retry is 2 × 25 s + 2 s, well inside the 90 s tool and sweep deadlines.
 export const DEFAULT_OSASCRIPT_TIMEOUT_MS = 25_000;
+// Ten minutes, far below setTimeout's 2^31 - 1 ms limit (larger values fire at once).
+export const MAX_OSASCRIPT_TIMEOUT_MS = 600_000;
 export function osascriptTimeoutMs(env = process.env) {
   const value = Number(env.DIA_OSASCRIPT_TIMEOUT_MS);
-  return Number.isFinite(value) && value > 0 ? value : DEFAULT_OSASCRIPT_TIMEOUT_MS;
+  return Number.isFinite(value) && value > 0 ? Math.min(value, MAX_OSASCRIPT_TIMEOUT_MS) : DEFAULT_OSASCRIPT_TIMEOUT_MS;
 }
 export const OSASCRIPT_TIMEOUT_MS = osascriptTimeoutMs();
 // One message for both the deadline and the wrapped failure. It must keep starting

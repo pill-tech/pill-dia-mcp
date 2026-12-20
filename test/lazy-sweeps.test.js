@@ -109,6 +109,11 @@ test('hasSweepWork is true only for entries a native sweep must settle', () => {
   assert.equal(hasSweepWork([{ ...own, keepOpen: true }], { alive }), false);
   for (const flag of ['pending', 'closeRequested', 'closing']) assert.equal(hasSweepWork([own, { ...own, [flag]: true }], { alive }), true, flag);
   assert.equal(hasSweepWork([own, { ...own, pid: DEAD }], { alive }), true, 'orphaned');
+  assert.equal(hasSweepWork([own, { ...own, pid: DEAD, keepOpen: true }], { alive }), false, 'a dead owner keepOpen window is kept, not swept');
+  for (const flag of ['closeRequested', 'closing']) assert.equal(hasSweepWork([{ ...own, pid: DEAD, keepOpen: true, [flag]: true }], { alive }), true, `keepOpen ${flag}`);
+  const recent = { ...own, pid: DEAD, createdAt: new Date().toISOString() };
+  assert.equal(hasSweepWork([recent], { alive, pidGraceMs: 60_000 }), false, 'a crashed bridge window within its reconnect grace');
+  assert.equal(hasSweepWork([recent], { alive, pidGraceMs: 0 }), true);
   assert.equal(hasSweepWork(null, { alive }), true, 'an unreadable registry sweeps as before');
 });
 
@@ -116,28 +121,90 @@ function sweeperFixture(t, activity) {
   const dir = mkdtempSync(join(tmpdir(), 'dia-sweep-contention-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const f = { dir, reads: 0, swept: 0, logs: [], at: now, activity };
-  f.sweeper = createWindowSweeper({ dir, now: () => f.at, alive: pid => pid === process.pid, snapshotFile: join(dir, 'snapshot.json'),
+  f.options = { dir, now: () => f.at, alive: pid => pid === process.pid, snapshotFile: join(dir, 'snapshot.json'),
     acquire: async () => ({ assertLeader() {}, release: async () => {} }), schedule: () => ({ unref() {} }), cancel() {}, longLived: null, pruneState: null,
     scriptActivity: () => { if (f.activity instanceof Error) throw f.activity; return f.activity; },
     readInventory: async () => { f.reads++; return { inventory: [page('user')] }; }, readRegistry: () => windows.readRegistry(dir),
-    sweepAgentWindows: async () => { f.swept++; return []; }, targets: async () => [], logger: line => f.logs.push(safeLine(line)) });
+    sweepAgentWindows: async () => { f.swept++; return []; }, targets: async () => [], logger: line => f.logs.push(safeLine(line)) };
+  f.sweeper = createWindowSweeper(f.options);
   f.schedule = () => existsSync(join(dir, 'sweep-schedule')) ? readFileSync(join(dir, 'sweep-schedule'), 'utf8') : null;
   return f;
 }
 
-for (const trigger of ['startup', 'timer']) test(`a background ${trigger} sweep yields to an osascript in flight without recording anything`, async t => {
+for (const trigger of ['startup', 'timer']) test(`a background ${trigger} sweep yields to an osascript in flight and only counts the skip`, async t => {
   const f = sweeperFixture(t, { appleScriptInFlightMachine: 1 });
-  writeFileSync(join(f.dir, 'sweep-schedule'), JSON.stringify({ at: now - 3_600_000, timerAt: now - 3_600_000, failedAt: now - 3_600_000, failStreak: 2 }));
-  const before = f.schedule();
+  const saved = { at: now - 3_600_000, timerAt: now - 3_600_000, failedAt: now - 3_600_000, failStreak: 2 };
+  writeFileSync(join(f.dir, 'sweep-schedule'), JSON.stringify(saved));
   assert.deepEqual(await f.sweeper.run(trigger), []);
+  await f.sweeper.run(trigger);
   assert.equal(f.reads, 0); assert.equal(f.swept, 0);
   assert.deepEqual(f.logs.filter(line => line.name === 'windows.sweep'), []);
-  assert.equal(f.schedule(), before, 'no failure, cooldown or schedule change');
+  assert.deepEqual(JSON.parse(f.schedule()), { ...saved, contentionSkips: 2 }, 'no failure, cooldown or schedule change');
   f.activity = { appleScriptInFlightMachine: 0 };
   await f.sweeper.run(trigger);
   assert.equal(f.reads, 1); assert.equal(f.swept, 1);
   const sweep = f.logs.find(line => line.name === 'windows.sweep');
   assert.equal(sweep.ok, true); assert.equal(sweep.props.trigger, trigger);
+  assert.equal(sweep.props.contentionSkips, 2, 'the completed sweep reports the skips');
+  assert.equal(JSON.parse(f.schedule()).contentionSkips, undefined, 'and consumes them');
+  await f.sweeper.run('create', { inventory: [page('user')], inventoryStale: false });
+  assert.equal(f.logs.filter(line => line.name === 'windows.sweep')[1].props.contentionSkips, undefined);
+});
+
+test('a contention skip schedules one bounded retry that never stacks and stops with the sweeper', async t => {
+  const f = sweeperFixture(t, { appleScriptInFlightMachine: 1 });
+  const retries = [], cancelled = [];
+  f.sweeper = createWindowSweeper({ ...f.options, contentionRetryMs: 15_000,
+    scheduleRetry: (fn, ms) => { const handle = { fn, ms, unrefed: false, unref() { this.unrefed = true; } }; retries.push(handle); return handle; },
+    cancelRetry: handle => cancelled.push(handle) });
+  assert.deepEqual(await f.sweeper.run('timer'), []);
+  assert.equal(retries.length, 0, 'a sweeper that was never started schedules no retry');
+  await f.sweeper.start();
+  assert.equal(retries.length, 1); assert.equal(retries[0].ms, 15_000); assert.equal(retries[0].unrefed, true);
+  await f.sweeper.run('timer'); await f.sweeper.run('timer');
+  assert.equal(retries.length, 1, 'repeated skips share one pending retry');
+  f.activity = { appleScriptInFlightMachine: 0 };
+  retries[0].fn();
+  assert.equal(await until(() => f.swept === 1), true, 'the retry ran the skipped sweep');
+  const sweep = f.logs.find(line => line.name === 'windows.sweep');
+  assert.equal(sweep.props.trigger, 'startup'); assert.equal(sweep.props.contentionSkips, 4, 'every skip, also before start, is reported');
+  f.activity = { appleScriptInFlightMachine: 1 };
+  f.at += 3_600_000;
+  await f.sweeper.run('timer');
+  assert.equal(retries.length, 2, 'a later skip may schedule the next retry');
+  await f.sweeper.stop();
+  assert.deepEqual(cancelled, [retries[1]], 'stop cancels the pending retry');
+  retries[1].fn();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(f.swept, 1, 'a cancelled retry never sweeps');
+});
+
+test('the first tool call arms sweeps off its reply path and outside its log and owner context', async t => {
+  const f = fixture(t);
+  f.register('dead', { pid: DEAD });
+  const seen = [];
+  const { logContext } = await import('../src/toollog.js');
+  const { ownerContext } = await import('../src/session-owner.js');
+  const { bridge, call } = f.bridge({ sweepOptions: { alive: pid => { seen.push([logContext.getStore(), ownerContext.getStore()]); return pid === process.pid; } } });
+  assert.equal((await call('dia_windows')).isError, undefined);
+  const afterReply = seen.length;
+  assert.equal(f.ticks.length, 0, 'the timer was not armed on the reply path');
+  assert.equal(await until(() => f.ticks.length === 1), true);
+  assert.equal(await until(() => f.sweeps().length === 1), true, 'the dead window was found as startup work');
+  assert.ok(seen.length > afterReply, 'the deferred liveness checks ran after the reply');
+  assert.ok(seen.slice(afterReply).every(([log, owner]) => log?.callId === undefined && owner === undefined), 'no tool context leaked into the sweep');
+  await bridge.stopSweeps();
+});
+
+test('stopping sweeps before the deferred arm runs cancels it', async t => {
+  const f = fixture(t);
+  f.register('dead', { pid: DEAD });
+  const { bridge, call } = f.bridge();
+  bridge.armSweeps();
+  await bridge.stopSweeps();
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(f.ticks.length, 0); assert.deepEqual(f.sweeps(), []); assert.deepEqual(f.closed, []);
+  assert.equal((await call('dia_windows')).isError, undefined);
 });
 
 test('a skipped startup sweep leaves the startup pending for the next tool inventory', async t => {

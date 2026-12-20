@@ -331,7 +331,7 @@ for (const navigated of [false, true]) test(`a lazily promoted seed stays protec
   const url = navigated ? "https://bank.test/" : seed;
   inventory[0].profiles[0].tabs[0].url = url;
   const closed = [];
-  await windows.sweepAgentWindows({ windows: inventory, readWindows: async () => navigated ? inventory : [], registry: f.readRegistry(), targets: async () => [{ targetId: "target", url }], alive: () => false,
+  await windows.sweepAgentWindows({ windows: inventory, readWindows: async () => navigated ? inventory : [], registry: f.readRegistry(), targets: async () => [{ targetId: "target", url }], alive: () => false, pidGraceMs: 0,
     close: async () => assert.fail("recovered windows must not use native whole-window close"), closeTarget: async id => { closed.push(id); return { success: true }; },
     register: f.registerWindow, unregister: f.unregisterWindow, unregisterPending: f.unregisterPendingWindow });
   assert.deepEqual(closed, navigated ? [] : ["target"]);
@@ -386,7 +386,7 @@ for (const recovered of [false, true]) test(`sweep refreshes targets after closi
   if (recovered) await windows.resolvePendingWindows(inventory, f.readRegistry(), { register: f.registerWindow, unregisterPending: f.unregisterPendingWindow });
   let targets = [{ targetId: "target-a", url: seed }, { targetId: "target-b", url: seedB }];
   const closed = [];
-  await windows.sweepAgentWindows({ windows: inventory, registry: f.readRegistry().sort((a, b) => a.seed === seed ? -1 : b.seed === seed ? 1 : 0), targets: async () => targets.map(target => ({ ...target })), alive: () => false,
+  await windows.sweepAgentWindows({ windows: inventory, registry: f.readRegistry().sort((a, b) => a.seed === seed ? -1 : b.seed === seed ? 1 : 0), targets: async () => targets.map(target => ({ ...target })), alive: () => false, pidGraceMs: 0,
     close: async () => assert.fail("no native closure for recovered windows"), closeTarget: async id => {
       closed.push(id);
       assert.equal(id, "target-a", "B has navigated while A's close was pending");
@@ -415,7 +415,7 @@ for (const promoted of [false, true]) test(`ordinary sweep refreshes ownership c
   const f = registry(t), inventory = [page("a", "https://task.test/"), page("b", "https://bank.test/")];
   f.registerWindow("a", { pid: 123, profileName: "Alpha" }); f.registerWindow("b", { pid: 123, profileName: "Alpha" });
   const closed = [];
-  await windows.sweepAgentWindows({ windows: inventory, registry: f.readRegistry(), alive: () => false,
+  await windows.sweepAgentWindows({ windows: inventory, registry: f.readRegistry(), alive: () => false, pidGraceMs: 0,
     refreshRegistry: f.readRegistry, unregister: f.unregisterWindow, close: async id => {
       closed.push(id);
       if (id === "a") {
@@ -437,7 +437,7 @@ for (const recovered of [false, true]) test(`a tab opened during a sibling close
   let targets = [{ targetId: "target-a", url: seed }, { targetId: "target-b", url: seedB }];
   const closed = [];
   await windows.sweepAgentWindows({ windows: initial, registry: f.readRegistry().sort((a, b) => a.seed === seed ? -1 : b.seed === seed ? 1 : 0),
-    targets: async () => targets.map(target => ({ ...target })), readWindows: async () => current, alive: () => false,
+    targets: async () => targets.map(target => ({ ...target })), readWindows: async () => current, alive: () => false, pidGraceMs: 0,
     close: async () => assert.fail("no native close"), closeTarget: async id => {
       closed.push(id); targets = targets.filter(target => target.targetId !== id);
       if (id === "target-a") {

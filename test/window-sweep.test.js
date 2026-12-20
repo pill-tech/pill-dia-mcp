@@ -34,7 +34,8 @@ function fixture(t) {
     readInventory: async () => { f.reads++; return { inventory: f.inventory }; }, targets: async () => [],
     close: async id => { f.closed.push(id); f.inventory = f.inventory.filter(window => window.id !== id); },
     closeTarget: async () => assert.fail('unexpected seed close'), sweepAgentWindows: windows.sweepAgentWindows,
-    logger: input => f.logs.push(safeLine(input)) };
+    // These cases sweep a dead PID's window at once; the reconnect grace has its own tests.
+    pidGraceMs: 0, logger: input => f.logs.push(safeLine(input)) };
   f.make = options => createWindowSweeper({ ...f.options, ...options });
   return f;
 }

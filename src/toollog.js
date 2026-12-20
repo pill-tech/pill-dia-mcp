@@ -354,7 +354,7 @@ export function safeLine(input, now = new Date(), { stamp = true } = {}) {
     if (input.props?.statePruned && typeof input.props.statePruned === 'object') props.statePruned = Object.fromEntries(['guards', 'bridges', 'sessions']
       .map(key => [key, Number.isSafeInteger(input.props.statePruned[key]) && input.props.statePruned[key] >= 0 ? input.props.statePruned[key] : 0]));
     if (input.props?.statePruneFailed === true) props.statePruneFailed = true;
-    for (const key of ['failStreak', 'cooldownMs', 'cooldownSkips']) {
+    for (const key of ['failStreak', 'cooldownMs', 'cooldownSkips', 'contentionSkips']) {
       if (Number.isSafeInteger(input.props?.[key]) && input.props[key] >= 0) props[key] = input.props[key];
     }
     if (SWEEP_STEPS.has(input.props?.failedStep)) props.failedStep = input.props.failedStep;

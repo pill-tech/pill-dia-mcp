@@ -41,7 +41,8 @@ export function createWindowLifecycle({ callTarget, callBrowser, breakTargetHang
   const record = id => read().find(entry => !entry.pending && entry.windowId === id);
   const ownership = entry => {
     // This process is alive by definition; only another owner needs the identity check (ps).
-    const mine = ownerMatches(entry, { pid }), alive = mine ? !(currentOwner().closing && ownerMatches(entry)) : entryAlive(entry, { alive: pidAlive, dir });
+    const self = pid === currentOwner().pid ? currentOwner() : { pid };
+    const mine = ownerMatches(entry, self), alive = mine ? !(currentOwner().closing && ownerMatches(entry)) : entryAlive(entry, { alive: pidAlive, dir });
     return { owner: mine ? 'this_session' : alive ? 'other_agent' : 'orphaned_agent', ownerAlive: alive };
   };
   const event = (name, entry, reason, count, failures, skippedTargets = [], details = {}) => log(name, {
@@ -236,7 +237,8 @@ export function createWindowLifecycle({ callTarget, callBrowser, breakTargetHang
         // A freeze can win the guard after a cached lookup. Its wake must use
         // fresh inventory, while an unfrozen cache hit still holds the lease.
         if (cached && entry.frozen) { release(); return 'fresh'; }
-        const patch = { lastUsedAt: now(), ...(entry.pid === pid ? { lifecycleVersion: 1 } : {}) };
+        // A later turn of the window's logical owner keeps it wakeable too.
+        const patch = { lastUsedAt: now(), ...(entry.pid === pid || ownerMatches(entry, currentOwner()) ? { lifecycleVersion: 1 } : {}) };
         if (reference) patch.lifecycleTargets = [...(entry.lifecycleTargets || []).filter(ref => ref.tabId !== reference.tabId), reference];
         update(entry, patch);
         if (!cached) await wake({ ...entry, ...(patch.lifecycleTargets ? { lifecycleTargets: patch.lifecycleTargets } : {}) }, window, reason, reference, inventory);

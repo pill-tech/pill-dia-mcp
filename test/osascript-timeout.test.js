@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { runOsascript, OSASCRIPT_TIMEOUT_MS, DEFAULT_OSASCRIPT_TIMEOUT_MS, osascriptTimeoutMs, osascriptTimeoutMessage } from '../src/dia.js';
+import { runOsascript, OSASCRIPT_TIMEOUT_MS, DEFAULT_OSASCRIPT_TIMEOUT_MS, MAX_OSASCRIPT_TIMEOUT_MS, osascriptTimeoutMs, osascriptTimeoutMessage } from '../src/dia.js';
 import { isScriptTimeout } from '../src/inventory-context.js';
 import { errorTag } from '../src/toollog.js';
 
@@ -15,6 +15,13 @@ test('the AppleScript deadline defaults to 25 s and takes a positive DIA_OSASCRI
   assert.equal(osascriptTimeoutMs({ DIA_OSASCRIPT_TIMEOUT_MS: '4000' }), 4000);
   for (const value of ['0', '-5', 'abc', 'Infinity', '']) assert.equal(osascriptTimeoutMs({ DIA_OSASCRIPT_TIMEOUT_MS: value }), 25_000, value);
   assert.equal(OSASCRIPT_TIMEOUT_MS, osascriptTimeoutMs(process.env));
+});
+
+test('a huge DIA_OSASCRIPT_TIMEOUT_MS is clamped, so setTimeout never overflows to 1 ms', () => {
+  assert.equal(MAX_OSASCRIPT_TIMEOUT_MS, 600_000);
+  assert.ok(MAX_OSASCRIPT_TIMEOUT_MS < 2 ** 31 - 1);
+  assert.equal(osascriptTimeoutMs({ DIA_OSASCRIPT_TIMEOUT_MS: '600000' }), 600_000);
+  for (const value of ['600001', String(2 ** 31), '1e12']) assert.equal(osascriptTimeoutMs({ DIA_OSASCRIPT_TIMEOUT_MS: value }), MAX_OSASCRIPT_TIMEOUT_MS, value);
 });
 
 test('a server started with DIA_OSASCRIPT_TIMEOUT_MS uses it', async () => {

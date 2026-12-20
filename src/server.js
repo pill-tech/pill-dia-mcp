@@ -1,4 +1,4 @@
-import { currentOwner, ownerMatches, ownerContext, ownerIds, entryAlive } from "./session-owner.js";
+import { currentOwner, ownerMatches, ownerContext, ownerIds, entryAlive, logicalOwnerOf } from "./session-owner.js";
 import { annotateTools, READ_ONLY_TOOLS } from "./tool-annotations.js";
 import { writeCapture } from "./capture-dir.js";
 import { isMainModule } from "./main-module.js";
@@ -112,15 +112,27 @@ export function createBridge({ owner = currentOwner(), runTool = fn => fn(), sha
   // lazySweeps: an idle bridge (initialize and tools/list only) makes no AppleScript
   // calls and schedules no timer. Sweeps arm once the first tool call has finished;
   // the startup sweep runs only when the registry holds work for it.
-  let sweepsArmed = !lazySweeps, sweepsStopped = false;
+  // The registry read (and any ps it needs) runs on a later turn of the event loop,
+  // off the first call's reply path, and outside its log and owner context so the
+  // timer never keeps that call's context alive.
+  let sweepsArmed = !lazySweeps, sweepsStopped = false, armTimer = null;
   function armSweeps() {
     if (sweepsArmed || sweepsStopped) return;
     sweepsArmed = true;
-    let immediate = true;
-    try { immediate = hasSweepWork(readRegistry(), { alive: sweepOptions.alive || pidAlive, dir: sweepOptions.dir || windowsDefaults.WINDOW_STATE_DIR }); } catch { /* Sweep as before. */ }
-    ownerContext.exit(() => void Promise.resolve(sweeper.start({ immediate })).catch(() => {}));
+    armTimer = logContext.exit(() => ownerContext.exit(() => setImmediate(() => logContext.exit(() => ownerContext.exit(() => {
+      armTimer = null;
+      if (sweepsStopped) return;
+      let immediate = true;
+      try { immediate = hasSweepWork(readRegistry(), { alive: sweepOptions.alive || pidAlive, dir: sweepOptions.dir || windowsDefaults.WINDOW_STATE_DIR,
+        now: (sweepOptions.now || Date.now)(), logicalGraceMs: sweepOptions.logicalGraceMs, pidGraceMs: sweepOptions.pidGraceMs }); } catch { /* Sweep as before. */ }
+      void Promise.resolve(sweeper.start({ immediate })).catch(() => {});
+    })))));
   }
-  const stopSweeps = () => { sweepsStopped = true; return sweeper.stop(); };
+  const stopSweeps = () => {
+    sweepsStopped = true;
+    if (armTimer) { clearImmediate(armTimer); armTimer = null; }
+    return sweeper.stop();
+  };
   const createMappedTab = async (profile, url, options) => {
     const created = await mapTab(profile, url, { targets: getBrowserTargets, navigate: navigateTarget, bindings: tabBindings, history: tabHistory, close: closeDiaTab, checkNavigation: (target, binding) => checkTargetNavigation(target, binding, target => callTarget(target, "Page.getNavigationHistory", {}, undefined, { reuseSession: true })), ...options });
     try { await memoryStore?.remember([{ profile, browserContextId: created.browserContextId, mappingStatus: "mapped", mappingSource: "created_tab_binding" }]); }
@@ -966,7 +978,7 @@ loggedServer.tool("dia_evaluate", "Evaluate arbitrary JavaScript in an exact Dia
   return { ...guard.info, profileName, diaTabId: state.tab?.id || null, target: state.target, result };
 }, "dia_evaluate"));
 
-loggedServer.tool("dia_cdp", "Send an arbitrary Chrome DevTools Protocol command to an exact Dia page target and get its reply. Broad CDP access is intentional. Tab overrides (Emulation.*, Network.*, injected scripts) stay on the tab across calls until you clear them or the tab closes, the MCP session ends or the server exits; Browser.* permission and download overrides and Storage.overrideQuotaForOrigin apply to a whole profile until reset or their connection ends (tab close, session end, server exit); without browserContextId they reach Chromium's default (last used) profile, so pass the tab's browserContextId from dia_profiles. Clearing an override reverts it. Enabled domains (Network.enable, DOM.getDocument...) stay on until disabled. Commands that pause the page until an event is answered (Fetch.*, Network.setRequestInterception, Security.setOverrideCertificateErrors) are refused: there is no event stream.", { profileName: z.string().min(1), tabId: z.string().optional(), targetId: z.string().optional(), method: z.string().min(1), params: z.record(z.string(), z.unknown()).default({}), acknowledgeNavigation: acknowledgementParam }, async ({ profileName, tabId, targetId, method, params, acknowledgeNavigation }) => safelyCdp(async () => {
+loggedServer.tool("dia_cdp", "Send an arbitrary Chrome DevTools Protocol command to an exact Dia page target and get its reply. Broad CDP access is intentional. Tab overrides (Emulation.*, Network.*, injected scripts) stay on the tab across calls until you clear them or the tab closes, the MCP session ends or the server exits; Browser.* permission and download overrides and Storage.overrideQuotaForOrigin apply to a whole profile until reset or their connection ends (tab close, session end, server exit); Browser.* overrides without browserContextId reach Chromium's default (last used) profile, so pass the tab's browserContextId from dia_profiles (Storage.overrideQuotaForOrigin takes none: it acts on the tab's own profile). Clearing an override reverts it. Enabled domains (Network.enable, DOM.getDocument...) stay on until disabled. Commands that pause the page until an event is answered (Fetch.*, Network.setRequestInterception, Security.setOverrideCertificateErrors) are refused: there is no event stream.", { profileName: z.string().min(1), tabId: z.string().optional(), targetId: z.string().optional(), method: z.string().min(1), params: z.record(z.string(), z.unknown()).default({}), acknowledgeNavigation: acknowledgementParam }, async ({ profileName, tabId, targetId, method, params, acknowledgeNavigation }) => safelyCdp(async () => {
   const refused = refusedCdpMethodError(method);
   if (refused) throw refused;
   const state = await tabTarget({ profileName, tabId, targetId }, { reuseInventoryForBoundTab: true });
@@ -1023,6 +1035,11 @@ loggedServer.tool("dia_upload", "Set files on an exact input[type=file] in a sel
 // Close this session's agent windows when the MCP process ends (session closed or
 // reconnected). keepOpen windows stay for the user. Windows of crashed sessions are
 // swept after a bridge's first tool call, periodically, and before creating another window.
+// A window with a logical owner (DIA_OWNER_ID or PILL_THREAD_ID) outlives this turn's
+// bridge: its owner's next turn reuses it, and the orphan grace bounds how long it waits.
+// Only an explicit close request still closes it here.
+const closesOnExit = entry => !logicalOwnerOf(entry.logicalOwner) || Boolean(entry.closeRequested);
+const ownOnExit = entry => ownerMatches(entry, owner) && !entry.keepOpen && closesOnExit(entry);
 let cleanedUp = false;
 async function keepOutsideNavigationWindows(inventory) {
   const controller = new AbortController();
@@ -1030,7 +1047,7 @@ async function keepOutsideNavigationWindows(inventory) {
   const timer = setTimeout(() => controller.abort(new Error("Shutdown navigation check timed out")), 2_000);
   try {
     await logContext.run({ write: logger }, () => inventoryCall.run({ signal: controller.signal }, async () => {
-      const own = readRegistry().filter(entry => ownerMatches(entry, owner) && !entry.keepOpen && !entry.closeRequested && entry.windowId);
+      const own = readRegistry().filter(entry => ownOnExit(entry) && !entry.closeRequested && entry.windowId);
       const boundWindows = own.map(entry => {
         const window = inventory.find(window => window.id === entry.windowId);
         const tabIds = new Set(window?.profiles.flatMap(profile => profile.tabs.map(tab => tab.id)) || []);
@@ -1060,7 +1077,7 @@ async function keepOutsideNavigationWindows(inventory) {
 }
 async function finishOwnClose(error, inventory = 'failed') {
   await keepOutsideNavigationWindows([]);
-  for (const entry of readRegistry().filter(entry => !entry.pending && ownerMatches(entry, owner) && !entry.keepOpen)) {
+  for (const entry of readRegistry().filter(entry => !entry.pending && ownOnExit(entry))) {
     try {
       if (isScriptFailure(error)) await closeWithoutInventory(entry, { error, inventory });
       else requestWindowClose(entry);
@@ -1073,7 +1090,7 @@ async function closeOwnWindows() {
   try {
     await stopSweeps();
     if (sharedResources) releaseDownloadSubscriptions(owner); else closeDownloadSubscriptions();
-    const own = readRegistry().filter(entry => ownerMatches(entry, owner) && !entry.keepOpen);
+    const own = readRegistry().filter(ownOnExit);
     if (!own.length) return;
     // Shutdown must reconcile pending duplicates before closing ordinary records,
     // just like the cross-session sweep. A navigated seed may be in either form.
@@ -1081,16 +1098,16 @@ async function closeOwnWindows() {
       const { inventory } = await readInventory({ retry: true });
       await keepOutsideNavigationWindows(inventory);
       const failures = [];
-      await sweepAgentWindows({ windows: inventory, registry: readRegistry().filter(entry => ownerMatches(entry, owner) && !entry.keepOpen), close: closeDiaWindow,
+      await sweepAgentWindows({ windows: inventory, registry: readRegistry().filter(ownOnExit), close: closeDiaWindow,
         targets: getBrowserTargets, closeTarget, alive: pidAlive, onFailure: error => failures.push(error),
         register: registerWindow, unregister: unregisterWindow, unregisterPending: unregisterPendingWindow,
-        refreshRegistry: () => readRegistry().filter(entry => ownerMatches(entry, owner) && !entry.keepOpen), readWindows: async () => (await readInventory({ retry: true })).inventory });
+        refreshRegistry: () => readRegistry().filter(ownOnExit), readWindows: async () => (await readInventory({ retry: true })).inventory });
       if (failures.length) await finishOwnClose(failures[0], 'fresh');
     } catch (error) { await finishOwnClose(error); }
   } finally { clearOwnerNavigationIntents(owner); }
 }
 function deferOwnWindows() {
-  for (const entry of readRegistry().filter(entry => !entry.pending && ownerMatches(entry, owner) && !entry.keepOpen && !entry.closing)) {
+  for (const entry of readRegistry().filter(entry => !entry.pending && ownOnExit(entry) && !entry.closing)) {
     try {
       if (!entry.closeRequested && [...tabBindings.values()].some(binding => binding.windowId === entry.windowId && binding.pendingNavigation?.change.kind === 'outside')) {
         registerWindow(entry.windowId, { ...entry, keepOpen: true }); continue;
@@ -1103,7 +1120,7 @@ function deferOwnWindows() {
 return { server, closeOwnWindows: () => ownerContext.run({ ...owner, closing: true }, closeOwnWindows), deferOwnWindows: () => ownerContext.run({ ...owner, closing: true }, deferOwnWindows), startSweeps: sweeper.start, stopSweeps, armSweeps };
 }
 
-export const VERSION = "0.1.4";
+export const VERSION = "0.1.5";
 
 // Runs the stdio MCP server until stdin closes or a signal arrives.
 export async function main() {

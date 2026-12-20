@@ -15,7 +15,7 @@ const ownerA = { pid: 4242, daemonStartedAt: '2026-12-19T00:00:00.000Z', session
 const ownerB = { pid: 4242, daemonStartedAt: '2026-12-19T00:00:00.000Z', sessionId: 'session-b' };
 const persist = (target, method, params = {}) => callTarget(target, method, params, undefined, { persistSession: true });
 
-function fixture(t, { holdOpen = false, hang = new Set(), failing = new Set() } = {}) {
+function fixture(t, { holdOpen = false, hang = new Set(), failing = new Set(), held = new Set(), releases = [] } = {}) {
   const sockets = [], requests = [], opens = [];
   class Socket extends EventTarget {
     readyState = 0;
@@ -28,6 +28,7 @@ function fixture(t, { holdOpen = false, hang = new Set(), failing = new Set() } 
       const { id, method, params } = JSON.parse(text);
       requests.push({ method, params, socket: this });
       if (hang.has(method)) return;
+      if (held.has(method)) { releases.push(() => this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id, result: {} }) }))); return; }
       if (failing.has(method)) { queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id, error: { code: -32000, message: `${method} refused` } }) }))); return; }
       let result = {};
       if (method === 'Page.captureScreenshot') result = { data: 'iVBORw0KGgo=' };
@@ -481,4 +482,28 @@ test('m5: one refused override does not stop the others from being restored', as
   await settle(); await settle();
   assert.deepEqual(sentOn(f, session, mark).map(([method]) => method), VOLATILE, 'every override was sent again despite the first refusal');
   assert.equal(session.readyState, 1);
+});
+
+test('m-a: an override set or cleared while a restore is in flight is never overwritten by that restore', async t => {
+  const held = new Set(), releases = [];
+  const f = fixture(t, { held, releases }), target = page();
+  await persist(target, 'Emulation.setEmulatedMedia', { media: 'print' });
+  await persist(target, 'Emulation.setDefaultBackgroundColorOverride', { color: { r: 0, g: 0, b: 0, a: 0 } });
+  await persist(target, 'Emulation.setEmulatedOSTextScale', { scale: 1.5 });
+  const session = f.only('Emulation.setEmulatedMedia');
+  held.add('Emulation.setEmulatedMedia');
+  const mark = f.requests.length;
+  await evaluateTarget(target, 'innerWidth');
+  await settle();
+  assert.equal(releases.length, 1, 'the background restore waits on its first override');
+  held.clear();
+  // Newer calls on the session itself land while the restore is paused.
+  await persist(target, 'Emulation.setDefaultBackgroundColorOverride', {});
+  await persist(target, 'Emulation.setEmulatedOSTextScale', { scale: 3 });
+  const restoreFrom = f.requests.length;
+  releases.shift()();
+  await settle(); await settle();
+  assert.deepEqual(sentOn(f, session, restoreFrom), [['Emulation.setEmulatedOSTextScale', { scale: 3 }]],
+    'the cleared color is skipped and the newer text scale is sent, never the stale snapshot');
+  assert.ok(sentOn(f, session, mark).length >= 4);
 });

@@ -18,7 +18,7 @@ Download `pill-dia-mcp-vX.Y.Z.tar.gz` from [Releases](https://github.com/pill-te
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
-tar -xzf pill-dia-mcp-v0.1.4.tar.gz
+tar -xzf pill-dia-mcp-v0.1.5.tar.gz
 pill-dia-mcp/bin/pill-dia-mcp --version
 ```
 
@@ -75,7 +75,7 @@ Screenshots are written to a private folder under the system temporary directory
 `dia_cdp` keeps one DevTools connection per MCP session and tab for commands whose effect lasts only while their connection stays open, so later `dia_evaluate`, `dia_screenshot`, `dia_navigate` and `dia_cdp` calls see them:
 
 - Tab overrides (`Emulation.*`, `Network.*`, injected scripts, `DeviceOrientation.*`, `WebAuthn.*` and the like) stay on that tab until you clear them, or until the tab closes, the MCP session ends or the server exits.
-- `Browser.*` permission and download overrides and `Storage.overrideQuotaForOrigin` apply to a whole browser profile, not just the tab, until you reset them or their connection ends (the tab closes, the MCP session ends, the server exits or Dia drops it). Without `browserContextId` they reach Chromium's default profile, the one last used, not necessarily this tab's: pass the tab's `browserContextId` from `dia_profiles`.
+- `Browser.*` permission and download overrides and `Storage.overrideQuotaForOrigin` apply to a whole browser profile, not just the tab, until you reset them or their connection ends (the tab closes, the MCP session ends, the server exits or Dia drops it). `Browser.*` overrides without `browserContextId` reach Chromium's default profile, the one last used, not necessarily this tab's: pass the tab's `browserContextId` from `dia_profiles`. `Storage.overrideQuotaForOrigin` has no `browserContextId`; it acts on the tab's own profile.
 - Clearing an override reverts it; the connection itself stays open until the tab closes, the MCP session ends, the server exits or Dia drops it (the next command opens a new one).
 - Chromium resets the emulated media type, default background color, OS text scale, ad highlighting and the navigator platform (of a user agent or navigator override) whenever another of this server's DevTools connections leaves the page; `dia_cdp` sends them again automatically. Media features survive such a detach, but an emulated media type is re-sent together with the features of the same call, since `Emulation.setEmulatedMedia` replaces both.
 - Domains you enable (`Network.enable`, `DOM.getDocument`, `Log.enable`...) stay enabled, and keep buffering, until you disable them or the tab or session closes.
@@ -85,6 +85,8 @@ Screenshots are written to a private folder under the system temporary directory
 ### Agent windows
 
 `dia_window_create` opens a window over DevTools without activating Dia, creates the profile tab in it, and returns `windowId`, `tabId` and `targetId` for the page tools. Close it with `dia_window_close` when finished. Ownership is one small JSON file per window under the state directory, shared by every server process on the Mac; a server closes its windows on exit and sweeps windows of sessions that died, starting after its first tool call (an idle server makes no AppleScript calls).
+
+Clients that start a new server for every turn of one conversation can name that conversation with `DIA_OWNER_ID` (or `PILL_THREAD_ID`, which Pill sets). Windows then belong to that name, not to one process: they stay open when a turn's server exits, and the next turn's server with the same name sees them as its own. Another conversation sees them as another live agent's windows: it cannot reuse them, and closing one needs `force: true`. A window nobody has used for `DIA_ORPHAN_GRACE_MS` is swept as an orphan; `dia_window_close` still closes it at once. A server without such a name that crashed keeps its windows for `DIA_PID_ORPHAN_GRACE_MS` after their last use, then they are swept.
 
 Background clicks can be ignored by controls that need real user activation (OAuth consent, some payment forms). Use `dia_tab_focus` for those steps only.
 
@@ -104,8 +106,11 @@ Every call settles. DevTools HTTP 5 s, socket open 5 s, each DevTools command 30
 | `DIA_LOG_PROFILES` | empty | Comma-separated profile names logs may record; others are logged as `other` |
 | `DIA_ENSURE_LOG` | `~/Library/Logs/pill-dia-mcp-debug.log` | Debug-mode launcher log |
 | `DIA_TOOL_TIMEOUT_MS` | `90000` | Whole-tool deadline |
-| `DIA_OSASCRIPT_TIMEOUT_MS` | `25000` | Deadline for each AppleScript call; a slow start under heavy load, an unresponsive Dia or an open Automation prompt end there |
+| `DIA_OSASCRIPT_TIMEOUT_MS` | `25000` | Deadline for each AppleScript call (at most 600000); a slow start under heavy load, an unresponsive Dia or an open Automation prompt end there |
 | `DIA_LIST_PAGE_BYTES` | `24000` | Page size budget for `detail: "full"` listings (at least 1000) |
+| `DIA_OWNER_ID` | `PILL_THREAD_ID`, else none | Names the conversation that owns this server's agent windows across server restarts (up to 256 characters) |
+| `DIA_ORPHAN_GRACE_MS` | `1800000` | How long a named owner's window stays reserved after its last use with no server running for it (at most 7 days; `0` turns it off) |
+| `DIA_PID_ORPHAN_GRACE_MS` | `60000` | How long a crashed unnamed server's window is kept after its last use (at most 30 minutes; `0` turns it off) |
 
 Logs stay on your Mac. They hold metadata only (tools, timings, failure classes, hosts and opaque hashes), never page text, scripts, cookies or full URLs, with one file per day capped at 50 MB. Nothing is sent anywhere.
 
