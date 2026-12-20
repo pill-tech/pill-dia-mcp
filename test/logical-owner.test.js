@@ -390,6 +390,22 @@ test('the pending listing never shows another conversation name', () => {
   assert.equal(rows.length, 1); assert.equal(Object.hasOwn(rows[0], 'logicalOwner'), false);
 });
 
+// A window kept for the user (keepOpen: they navigated in it, or it was handed
+// off) is never closed by a sweep, but past the grace it is theirs: a later turn
+// must not open its tabs there.
+test('sessionWindowFor never reuses a past-grace keepOpen window from an earlier turn', t => {
+  const f = fixture(t);
+  f.register('kept', { pid: DEAD, keepOpen: true, ...turn1 });
+  assert.equal(f.entry('kept').keepOpen, true);
+  ownerContext.run({ pid: process.pid, logicalOwner: 'thr_A' }, () => {
+    const lookup = at => windows.sessionWindowFor('Alpha', f.inventory, f.read(), undefined, undefined, undefined, { alive, now: at, logicalGraceMs: GRACE })?.windowId ?? null;
+    assert.equal(lookup(now), 'kept', 'within the grace it is still the turn window');
+    assert.equal(lookup(now - 60_000 + GRACE), null, 'past the grace keepOpen does not hold it for reuse');
+    assert.equal(lookup(now + 10 * GRACE), null);
+  });
+  assert.equal(f.entry('kept').keepOpen, true, 'the lookup leaves the record untouched');
+});
+
 test('sessionWindowFor reuses an earlier turn window only while it is held, and this process windows always', t => {
   const f = fixture(t);
   f.register('w', { pid: DEAD, ...turn1 });

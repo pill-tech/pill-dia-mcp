@@ -14,7 +14,8 @@ const guardedExecFile = mock.fn(forbidNative);
 guardedExecFile[promisify.custom] = forbidNative;
 childProcess.execFile = guardedExecFile;
 syncBuiltinESMExports();
-const { focusDiaTab, focusDiaProfile, verifyDiaFocus, FOCUS_VERIFY_TIMEOUT_MS } = await import("../src/dia.js");
+const { focusDiaTab, focusDiaProfile, verifyDiaFocus, FOCUS_VERIFY_TIMEOUT_MS, FOCUS_RETRY_AFTER_POLLS } = await import("../src/dia.js");
+const { inventoryCall } = await import("../src/inventory-context.js");
 const { createBridge } = await import("../src/server.js");
 const { createInventoryReader } = await import("../src/inventory.js");
 
@@ -54,10 +55,51 @@ test("verifyDiaFocus: another app staying in front is never focused; one activat
 });
 
 test("verifyDiaFocus: the activation retry bringing Dia forward ends the poll as focused", async () => {
-  const c = clock(), f = fronts(CHROME, CHROME, DIA), activate = mock.fn(async () => {});
+  const c = clock(), f = fronts(CHROME, CHROME, CHROME, DIA), activate = mock.fn(async () => {});
   const result = await verifyDiaFocus({ windowId: "w1", windowIndex: 1, tabActive: true, diaPid: 4242 }, { frontmost: f.frontmost, activate, ...c });
   assert.equal(result.focused, true); assert.equal(result.warning, undefined);
-  assert.equal(activate.mock.callCount(), 1); assert.equal(f.reads.length, 3); assert.deepEqual(c.sleeps, [50, 50]);
+  assert.equal(activate.mock.callCount(), 1); assert.equal(f.reads.length, 4); assert.deepEqual(c.sleeps, [50, 50, 50]);
+});
+
+test("verifyDiaFocus: Dia settling on the first or second poll needs no activation retry", async () => {
+  assert.equal(FOCUS_RETRY_AFTER_POLLS, 2);
+  for (const sequence of [[CHROME, DIA], [CHROME, CHROME, DIA]]) {
+    const c = clock(), f = fronts(...sequence), activate = mock.fn(async () => {});
+    const result = await verifyDiaFocus({ windowId: "w1", windowIndex: 1, tabActive: true, diaPid: 4242 }, { frontmost: f.frontmost, activate, ...c });
+    assert.equal(result.focused, true);
+    assert.equal(activate.mock.callCount(), 0, `settled after ${sequence.length - 1} poll(s) without a retry`);
+    assert.equal(f.reads.length, sequence.length); assert.deepEqual(c.sleeps, sequence.slice(1).map(() => 50));
+  }
+});
+
+test("verifyDiaFocus: two missed polls trigger the single retry, before the deadline only", async () => {
+  const c = clock(), order = [];
+  const f = fronts(CHROME, CHROME, CHROME, CHROME, DIA);
+  const frontmost = async () => { order.push("read"); return f.frontmost(); };
+  const activate = mock.fn(async () => { order.push("activate"); });
+  const result = await verifyDiaFocus({ windowIndex: 1, diaPid: 4242 }, { frontmost, activate, ...c });
+  assert.equal(result.focused, true);
+  assert.deepEqual(order, ["read", "read", "read", "activate", "read", "read"], "the retry follows the second missed poll, once");
+  // A deadline reached before two polls end means no retry at all: nothing would read its result.
+  const short = mock.fn(async () => {});
+  await verifyDiaFocus({ windowIndex: 1, diaPid: 4242 }, { frontmost: fronts(CHROME).frontmost, activate: short, ...clock(), timeoutMs: 100 });
+  assert.equal(short.mock.callCount(), 0);
+});
+
+test("verifyDiaFocus: cancelling the tool interrupts an in-flight frontmost read or activation", async () => {
+  const hang = () => new Promise(() => {});
+  for (const stage of ["frontmost", "activate"]) {
+    const controller = new AbortController(), c = clock();
+    let started;
+    const reached = new Promise(resolve => { started = resolve; });
+    const frontmost = stage === "frontmost" ? async () => { started(); return hang(); } : fronts(CHROME).frontmost;
+    const activate = async () => { started(); return hang(); };
+    const pending = inventoryCall.run({ signal: controller.signal }, () =>
+      verifyDiaFocus({ windowIndex: 1, diaPid: 4242 }, { frontmost, activate, ...c }));
+    await reached;
+    controller.abort(new Error(`tool cancelled during ${stage}`));
+    await assert.rejects(pending, new RegExp(`tool cancelled during ${stage}`));
+  }
 });
 
 test("verifyDiaFocus: no Dia pid means no activation retry; a failing activation still polls", async () => {
@@ -65,7 +107,7 @@ test("verifyDiaFocus: no Dia pid means no activation retry; a failing activation
   await verifyDiaFocus({ windowIndex: 1, diaPid: null }, { frontmost: fronts(CHROME).frontmost, activate, ...c, timeoutMs: 100 });
   assert.equal(activate.mock.callCount(), 0);
   c = clock(); activate = mock.fn(async () => { throw new Error("activation refused"); });
-  const result = await verifyDiaFocus({ windowIndex: 1, diaPid: 4242 }, { frontmost: fronts(CHROME, DIA).frontmost, activate, ...c });
+  const result = await verifyDiaFocus({ windowIndex: 1, diaPid: 4242 }, { frontmost: fronts(CHROME, CHROME, CHROME, DIA).frontmost, activate, ...c });
   assert.equal(activate.mock.callCount(), 1); assert.equal(result.focused, true);
 });
 
@@ -133,7 +175,7 @@ test("focusDiaTab raises the window, activates Dia through its dictionary and Ap
 test("focusDiaTab passes Dia's pid for the retry and reports an unsurfaced tab", async () => {
   const j = jxaFixture({ activeTabAfterFocus: false });
   const activate = mock.fn(async () => {});
-  const result = await focusDiaTab("t2", { run: j.run, frontmost: fronts(CHROME, DIA).frontmost, activate, ...clock() });
+  const result = await focusDiaTab("t2", { run: j.run, frontmost: fronts(CHROME, CHROME, CHROME, DIA).frontmost, activate, ...clock() });
   assert.deepEqual(activate.mock.calls.map(call => call.arguments), [[4242]]);
   assert.equal(result.appFrontmost, true); assert.equal(result.tabActive, false); assert.equal(result.focused, false);
 });
@@ -153,6 +195,107 @@ test("focusDiaProfile activates Dia and returns verified focus for the window", 
   assert.deepEqual(j.calls.slice(0, 3), [["profileFocus"], ["index", 1], ["activate"]]);
   const behind = await focusDiaProfile("Alpha", "win-1", { run: jxaFixture().run, frontmost: fronts(CHROME).frontmost, activate: async () => {}, ...clock() });
   assert.equal(behind.focused, false);
+});
+
+// Dia with the user's window in front and an agent window behind it. Every
+// specifier resolves when used, like JXA's: Dia.windows[i] (and the profile and
+// tab specifiers under it) names whichever window is at index i at that moment,
+// so a window raised by focus() moves out from under it. Dia.windows.byId names
+// one window wherever it sits. Dia's dictionary makes index read-only.
+function multiWindowFixture({ focusRaises = true, indexWritable = false, minimized = false, unminimizeRaises = false } = {}) {
+  const calls = [];
+  const USER = { id: "user-win", profile: "Personal", tabs: ["u1", "u2"], active: "u1", minimized: false };
+  const AGENT = { id: "agent-win", profile: "pill.dev", tabs: ["a1", "a2"], active: "a1", minimized };
+  let order = [USER, AGENT];
+  const raise = (win, why) => { calls.push(["raise", win.id, why]); order = [win, ...order.filter(w => w !== win)]; };
+  const indexed = (list, at, extra = {}) => new Proxy(Object.assign(list, extra), {
+    get: (target, key) => typeof key === "string" && /^\d+$/.test(key) ? at(Number(key)) : Reflect.get(target, key)
+  });
+  const tabSpec = (resolve, ti) => {
+    const tab = () => { const win = resolve(), id = win.tabs[ti]; if (!id) throw new Error("Invalid index."); return { win, id }; };
+    return { id: () => tab().id, focus: () => { const { win, id } = tab(); calls.push(["tabFocus", win.id, id]); win.active = id; if (focusRaises) raise(win, "focus"); } };
+  };
+  const windowSpec = resolveWindow => {
+    const resolve = () => { const win = resolveWindow(); if (!win) throw new Error("Invalid index."); return win; };
+    const profile = { name: () => resolve().profile,
+      focus: () => { const win = resolve(); calls.push(["profileFocus", win.id, win.profile]); if (focusRaises) raise(win, "focus"); },
+      tabs: indexed(() => resolve().tabs.map((_, ti) => tabSpec(resolve, ti)), ti => tabSpec(resolve, ti)) };
+    const spec = { id: () => resolve().id, activeTab: () => ({ id: () => resolve().active }),
+      profiles: indexed(() => [profile], pi => pi === 0 ? profile : undefined) };
+    Object.defineProperty(spec, "index", { get: () => () => order.indexOf(resolve()) + 1, set: value => {
+      calls.push(["setIndex", resolve().id, value]);
+      if (!indexWritable) throw new Error("Can't set index of window. Access not allowed.");
+      if (value === 1) raise(resolve(), "index");
+    } });
+    Object.defineProperty(spec, "minimized", { get: () => () => resolve().minimized, set: value => {
+      const win = resolve(); calls.push(["minimized", win.id, value]); win.minimized = value; if (!value && unminimizeRaises) raise(win, "unminimize");
+    } });
+    return spec;
+  };
+  const positional = i => windowSpec(() => order[i]);
+  const windows = indexed(() => order.map((_, i) => positional(i)), positional, {
+    byId: id => windowSpec(() => order.find(win => win.id === id)),
+    profiles: { tabs: { id: () => order.map(win => [win.tabs.slice()]) } }
+  });
+  const Dia = { windows, activate: () => calls.push(["activate"]) };
+  const app = { isNil: () => false, processIdentifier: 4242, activateWithOptions: () => { calls.push(["appKit"]); return true; } };
+  const context = { Application: () => Dia, console: { log: () => {} }, ObjC: { import: () => {} },
+    $: { NSApplicationActivateIgnoringOtherApps: 2, NSRunningApplication: { runningApplicationsWithBundleIdentifier: () => ({ count: 1, objectAtIndex: () => app }) } } };
+  return { calls, USER, AGENT, order: () => order.map(win => win.id), run: async source => JSON.parse(runInNewContext(source, context)) };
+}
+
+for (const variant of [
+  { name: "focus() raises the window (Dia's behaviour)", options: { focusRaises: true, indexWritable: false } },
+  { name: "focus() leaves the order and index = 1 raises it", options: { focusRaises: false, indexWritable: true } }
+]) {
+  test(`focusDiaTab on a window behind the user's reports the target window, not the one that slid into its index: ${variant.name}`, async () => {
+    const j = multiWindowFixture(variant.options);
+    const result = await focusDiaTab("a2", { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() });
+    assert.deepEqual(result, { tabId: "a2", profile: "pill.dev", windowId: "agent-win", focused: true, appFrontmost: true, windowFrontmost: true, tabActive: true,
+      frontmostApp: { name: "Dia", bundleId: "company.thebrowser.dia" } });
+    assert.deepEqual(j.order(), ["agent-win", "user-win"]);
+    assert.equal(j.USER.active, "u1", "the user's window keeps its tab");
+    assert.ok(!j.calls.some(call => call[1] === "user-win"), "nothing touches the user's window");
+  });
+
+  test(`focusDiaProfile on a window behind the user's reports the target window and profile: ${variant.name}`, async () => {
+    const j = multiWindowFixture(variant.options);
+    const result = await focusDiaProfile("pill.dev", "agent-win", { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() });
+    assert.deepEqual(result, { profile: "pill.dev", windowId: "agent-win", focused: true, appFrontmost: true, windowFrontmost: true, tabActive: true,
+      frontmostApp: { name: "Dia", bundleId: "company.thebrowser.dia" } });
+    assert.deepEqual(j.order(), ["agent-win", "user-win"]);
+    assert.ok(!j.calls.some(call => call[1] === "user-win"), "nothing touches the user's window");
+  });
+}
+
+test("focus on a window that never comes forward reports it honestly as not focused", async () => {
+  for (const focus of [
+    j => focusDiaTab("a2", { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() }),
+    j => focusDiaProfile("pill.dev", "agent-win", { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() })
+  ]) {
+    const j = multiWindowFixture({ focusRaises: false, indexWritable: false });
+    const result = await focus(j);
+    assert.equal(result.windowId, "agent-win"); assert.equal(result.profile, "pill.dev");
+    assert.equal(result.windowFrontmost, false); assert.equal(result.focused, false);
+    assert.match(result.warning, /this window did not become its front window/);
+    assert.deepEqual(j.order(), ["user-win", "agent-win"]);
+  }
+});
+
+test("focus un-minimizes the target window and finds its tab or profile again if that reordered the windows", async () => {
+  for (const unminimizeRaises of [false, true]) {
+    let j = multiWindowFixture({ minimized: true, unminimizeRaises });
+    const tab = await focusDiaTab("a2", { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() });
+    assert.equal(j.AGENT.minimized, false); assert.equal(j.AGENT.active, "a2"); assert.equal(j.USER.active, "u1");
+    assert.deepEqual(j.calls.find(call => call[0] === "tabFocus"), ["tabFocus", "agent-win", "a2"]);
+    assert.equal(tab.focused, true); assert.equal(tab.windowId, "agent-win"); assert.equal(tab.profile, "pill.dev");
+    j = multiWindowFixture({ minimized: true, unminimizeRaises });
+    const profile = await focusDiaProfile("pill.dev", "agent-win", { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() });
+    assert.equal(j.AGENT.minimized, false);
+    assert.deepEqual(j.calls.find(call => call[0] === "profileFocus"), ["profileFocus", "agent-win", "pill.dev"]);
+    assert.equal(profile.focused, true); assert.equal(profile.windowId, "agent-win");
+    assert.deepEqual(j.order(), ["agent-win", "user-win"]);
+  }
 });
 
 test("focus with an injected runner and no frontmost reader never reaches native macOS", async () => {

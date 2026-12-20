@@ -1,5 +1,5 @@
 import { emit, errorTag, errorProps, setLogProfile, logContext } from "./toollog.js";
-import { changesInventory, inventoryCall, logInventory, throwIfCancelled } from "./inventory-context.js";
+import { changesInventory, inventoryCall, logInventory, throwIfCancelled, withinCall } from "./inventory-context.js";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { StringDecoder } from "node:string_decoder";
@@ -568,11 +568,39 @@ function quoteAppleScriptString(value) {
 // front of another app. These lines also raise the window inside Dia and
 // activate Dia itself. Every call is guarded: Dia's dictionary may lack one, and
 // the lookup tests run this source in a sandbox without ObjC.
+//
+// Window, profile and tab specifiers from the lookup are positional
+// (Dia.windows[i]...). focus() brings its window forward, which reorders Dia's
+// windows, so after it a positional specifier names whichever window now sits at
+// that index: the user's. The caller therefore records the window id and profile
+// name before focus() (jxaCaptureFocusTarget), and everything after it resolves
+// the window again by that id.
+const JXA_WINDOW_BY_ID = `
+function diaWindowById(id, fallback) {
+  if (id !== null) {
+    try { const byId = Dia.windows.byId(id); if (byId && String(byId.id()) === id) return byId; } catch (_) {}
+    try { const match = Dia.windows().find(x => String(x.id()) === id); if (match) return match; } catch (_) {}
+  }
+  return fallback;
+}`;
+
+// Records the target window's id and profile name, then un-minimizes the window.
+// Un-minimizing can itself reorder Dia's windows; reports whether it did anything
+// so the caller can resolve its specifiers again before focus().
+function jxaCaptureFocusTarget(windowExpr, profileExpr) {
+  return `${JXA_WINDOW_BY_ID}
+let targetWindowId = null;
+try { targetWindowId = String(${windowExpr}.id()); } catch (_) {}
+const profileName = String(${profileExpr}.name());
+let unminimized = false;
+try { const win = ${windowExpr}; if (win.minimized()) { win.minimized = false; unminimized = true; } } catch (_) {}
+`;
+}
+
 function jxaForegroundDia(windowExpr, tabCheck = "") {
   return `
-let windowId = null, windowIndex = null, tabActive = null, diaPid = null;
-try { windowId = String(${windowExpr}.id()); } catch (_) {}
-try { if (Number(${windowExpr}.index()) !== 1) ${windowExpr}.index = 1; } catch (_) {}
+let windowId = targetWindowId, windowIndex = null, tabActive = null, diaPid = null;
+try { const win = diaWindowById(targetWindowId, ${windowExpr}); if (Number(win.index()) !== 1) win.index = 1; } catch (_) {}
 try { if (typeof Dia.activate === "function") Dia.activate(); } catch (_) {}
 try {
   if (typeof ObjC !== "undefined") {
@@ -585,12 +613,14 @@ try {
     }
   }
 } catch (_) {}
-try { const index = Number(${windowExpr}.index()); if (Number.isInteger(index)) windowIndex = index; } catch (_) {}
+const finalWindow = diaWindowById(targetWindowId, ${windowExpr});
+try { const index = Number(finalWindow.index()); if (Number.isInteger(index)) windowIndex = index; } catch (_) {}
 ${tabCheck}`;
 }
 
 export const FOCUS_VERIFY_TIMEOUT_MS = 500;
 export const FOCUS_VERIFY_INTERVAL_MS = 50;
+export const FOCUS_RETRY_AFTER_POLLS = 2;
 const focusSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // Dia's own report cannot tell whether Dia is in front of other apps, so ask
@@ -601,20 +631,23 @@ export async function verifyDiaFocus(native, { kind = "tab", frontmost = frontmo
   timeoutMs = FOCUS_VERIFY_TIMEOUT_MS, intervalMs = FOCUS_VERIFY_INTERVAL_MS } = {}) {
   const read = async () => {
     if (!frontmost) return null;
-    try { return await frontmost(); } catch (_) { throwIfCancelled(); return null; }
+    try { return await withinCall(frontmost()); } catch (_) { throwIfCancelled(); return null; }
   };
   const diaPid = Number.isSafeInteger(native?.diaPid) && native.diaPid > 0 ? native.diaPid : null;
   const deadline = now() + timeoutMs;
-  let front = await read(), retried = false;
+  let front = await read(), retried = false, polls = 0;
   while (frontmost && !isDiaApp(front)) {
-    if (!retried && diaPid !== null && activate) {
-      retried = true;
-      try { await activate(diaPid); } catch (_) { throwIfCancelled(); }
-    }
     if (now() >= deadline) break;
-    await sleep(intervalMs);
+    // macOS activates apps asynchronously, so Dia usually comes forward within a
+    // poll or two. Only then pay for one more activation (an osascript start).
+    if (!retried && polls >= FOCUS_RETRY_AFTER_POLLS && diaPid !== null && activate) {
+      retried = true;
+      try { await withinCall(activate(diaPid)); } catch (_) { throwIfCancelled(); }
+    }
+    await withinCall(sleep(intervalMs));
     throwIfCancelled();
     front = await read();
+    polls++;
   }
   const appFrontmost = isDiaApp(front);
   const windowIndex = Number.isInteger(native?.windowIndex) ? native.windowIndex : null;
@@ -654,12 +687,16 @@ const w = wantedWindow ? Dia.windows().find(x => String(x.id()) === wantedWindow
 if (!w) throw new Error("Unknown Dia window: " + wantedWindow);
 const wanted = ${quoteAppleScriptString(profileName)};
 scriptStep("find_profile");
-const profile = w.profiles().find(p => String(p.name()) === wanted);
+let profile = w.profiles().find(p => String(p.name()) === wanted);
 if (!profile) throw new Error("Unknown Dia profile: " + wanted);
+${jxaCaptureFocusTarget("w", "profile")}
+if (unminimized) {
+  try { const again = diaWindowById(targetWindowId, null); const match = again && again.profiles().find(p => String(p.name()) === wanted); if (match) profile = match; } catch (_) {}
+}
 scriptStep("activate");
 profile.focus();
 ${jxaForegroundDia("w")}
-JSON.stringify({ profile: String(profile.name()), windowId, windowIndex, diaPid });
+JSON.stringify({ profile: profileName, windowId, windowIndex, diaPid });
 `;
   const native = await changesInventory(() => run(source, `focus profile ${profileName}`, "find_window"));
   const verified = await verifyDiaFocus(native, { kind: "profile", ...focusVerifier(run, { frontmost, activate }), sleep, now, timeoutMs: verifyTimeoutMs });
@@ -722,10 +759,17 @@ export async function focusDiaTab(tabId, { run = runJxa, frontmost, activate, sl
   const source = `
 const Dia = Application(${quoteAppleScriptString(DIA_BUNDLE_ID)});
 ${diaTabLookupJxa(quoteAppleScriptString(tabId))}
+${jxaCaptureFocusTarget("found.window", "found.profile")}
+if (unminimized) {
+  try {
+    const again = diaWindowById(targetWindowId, null);
+    if (again) walk: for (const p of again.profiles()) for (const t of p.tabs()) if (String(t.id()) === wanted) { found = { window: again, profile: p, tab: t }; break walk; }
+  } catch (_) {}
+}
 scriptStep("activate");
 found.tab.focus();
-${jxaForegroundDia("found.window", 'try { tabActive = String(found.window.activeTab().id()) === wanted; } catch (_) {}')}
-JSON.stringify({ tabId: wanted, profile: String(found.profile.name()), windowId, windowIndex, tabActive, diaPid });
+${jxaForegroundDia("found.window", 'try { tabActive = String(finalWindow.activeTab().id()) === wanted; } catch (_) {}')}
+JSON.stringify({ tabId: wanted, profile: profileName, windowId, windowIndex, tabActive, diaPid });
 `;
   const native = await changesInventory(() => run(source, `focus tab ${tabId}`, "find_tab"));
   const verified = await verifyDiaFocus(native, { kind: "tab", ...focusVerifier(run, { frontmost, activate }), sleep, now, timeoutMs: verifyTimeoutMs });
