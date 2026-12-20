@@ -1,4 +1,4 @@
-import { currentOwner, ownerMatches, ownerForPid, entryAlive, pidAlive, ownProcessStartTime, START_SKEW_MS, logicalOwnerOf, withinOrphanGrace, orphanGraceMs, pidOrphanGraceMs } from "./session-owner.js";
+import { currentOwner, ownerMatches, ownerForPid, sameProcess, entryAlive, pidAlive, ownProcessStartTime, START_SKEW_MS, logicalOwnerOf, withinOrphanGrace, orphanGraceMs, pidOrphanGraceMs } from "./session-owner.js";
 import { stateDir } from "./paths.js";
 import { seedMatches, matchAgentSeed } from "./window-match.js";
 import { withinCall, throwIfCancelled } from "./inventory-context.js";
@@ -412,7 +412,8 @@ export function windowCreationRecords(dir = WINDOW_STATE_DIR) {
 }
 
 export function pendingAgentWindows(registry, now = Date.now()) {
-  return registry.filter(entry => entry.pending).map(entry => ({ ...entry, recordId: `pending-${pendingId(entry.seed)}`, state: entry.state || "pending", reason: entry.reason || "identity_unresolved", ageMs: Math.max(0, now - Date.parse(entry.createdAt)) }));
+  // A record's logical owner names another conversation: never list it.
+  return registry.filter(entry => entry.pending).map(({ logicalOwner: _logicalOwner, ...entry }) => ({ ...entry, recordId: `pending-${pendingId(entry.seed)}`, state: entry.state || "pending", reason: entry.reason || "identity_unresolved", ageMs: Math.max(0, now - Date.parse(entry.createdAt)) }));
 }
 
 export function unregisterWindow(windowId, dir = WINDOW_STATE_DIR) {
@@ -535,7 +536,7 @@ export async function sweepAgentWindows({ windows, registry, close, targets = as
   // PID-only bridge gets a short reconnect grace before its window is closed.
   // A bridge closing its own windows on exit never holds them for itself.
   const held = entry => entryAlive(entry, { alive, dir: WINDOW_STATE_DIR, now, logicalGraceMs }) ||
-    (!entry.pending && !(currentOwner().closing && ownerMatches(entry)) && withinOrphanGrace(entry, { now, logicalGraceMs: 0, pidGraceMs }));
+    (!entry.pending && !(currentOwner().closing && sameProcess(entry)) && withinOrphanGrace(entry, { now, logicalGraceMs: 0, pidGraceMs }));
   await reconcileAbandonedClosingWindows({ registry, readWindows, targets, refreshRegistry, unregister, unregisterPending, onFailure, assertLeader });
   assertLeader();
   throwIfCancelled();
@@ -718,7 +719,8 @@ export function assertWindowNotClosing(windowId, registry, { allowOrphan = false
 
 export function assertProfileNotClosing(profileName, registry, pid = currentOwner().pid, logicalOwner) {
   const self = ownerFor(pid, logicalOwner);
-  const entry = registry.find(entry => entry.closing && ownerMatches(entry, self) && entry.profileName === profileName);
+  // A closing marker blocks only the process still running that close.
+  const entry = registry.find(entry => entry.closing && sameProcess(entry, self) && entry.profileName === profileName);
   if (entry) throw new Error(`Dia window for this session/profile is closing; wait for native cleanup to settle${entry.pending ? `; recover with dia_window_close({windowId:"pending-${pendingId(entry.seed)}"})` : ''}`);
 }
 

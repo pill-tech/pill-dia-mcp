@@ -67,7 +67,7 @@ for (const stalled of [false, true]) {
     if (route === 'tool') {
       const result = await f.call('dia_window_close', { windowId: 'peer' });
       assert.equal(result.isError, true);
-      assert.match(result.content[0].text, /another live agent session/);
+      assert.match(result.content[0].text, /another agent session/);
       assert.deepEqual(f.reads, []);
     } else if (route === 'shutdown') await f.bridge.closeOwnWindows();
     else f.bridge.deferOwnWindows();

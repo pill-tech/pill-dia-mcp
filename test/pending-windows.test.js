@@ -544,3 +544,49 @@ for (const tool of ['dia_windows', 'dia_profiles']) test(`${tool} never promotes
   assert.equal(f.readRegistry()[0].pending, true);
   assert.equal(result.windows[0].owner, 'unknown');
 });
+
+// In-flight records belong to the process that wrote them. A later turn of the
+// same conversation (same PILL_THREAD_ID, new process) is never locked out by
+// a dead turn's unresolved creation or close, and its own sweeps settle them.
+const DEAD_PID = 2147483646;
+function sameThread(t) {
+  const saved = { DIA_OWNER_ID: process.env.DIA_OWNER_ID, PILL_THREAD_ID: process.env.PILL_THREAD_ID };
+  delete process.env.DIA_OWNER_ID; process.env.PILL_THREAD_ID = "thr_A";
+  t.after(() => { for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key]; else process.env[key] = value; });
+}
+
+for (const [label, ageMs] of [["within its expiry", 60_000], ["past its expiry", 31 * 60_000]]) {
+  test(`a dead earlier turn's unresolved pending creation (${label}) never blocks the next turn's create`, async t => {
+    sameThread(t);
+    const f = bridge(t), stale = "about:blank#dia-agent-window-stale";
+    f.registerPendingWindow(stale, { pid: DEAD_PID, logicalOwner: "thr_A", profileName: "Alpha", createdAt: new Date(Date.now() - ageMs).toISOString() });
+    assert.equal(f.readRegistry()[0].logicalOwner, "thr_A");
+    const result = await f.run("dia_window_create", { profileName: "Alpha" });
+    assert.equal(result.error, undefined, result.error);
+    assert.equal(result.windowId, "agent");
+    const left = f.readRegistry().filter(entry => entry.pending && entry.seed === stale);
+    assert.equal(left.length, ageMs > 30 * 60_000 ? 0 : 1, ageMs > 30 * 60_000 ? "expired by this turn's sweep" : "kept until it expires");
+  });
+}
+
+test("a dead earlier turn's closing marker never blocks the next turn's create, which reconciles it", async t => {
+  sameThread(t);
+  const f = bridge(t);
+  f.registerWindow("old", { pid: DEAD_PID, logicalOwner: "thr_A", profileName: "Alpha", closing: true, createdAt: new Date(Date.now() - 60_000).toISOString() });
+  assert.equal(f.readRegistry()[0].closing, true);
+  const result = await f.run("dia_window_create", { profileName: "Alpha" });
+  assert.equal(result.error, undefined, result.error);
+  assert.equal(f.readRegistry().some(entry => entry.windowId === "old"), false, "the dead close was reconciled: no window, no target left");
+});
+
+test("the next turn may take over a dead turn's pending record through dia_window_close", async t => {
+  sameThread(t);
+  const f = bridge(t), stale = "about:blank#dia-agent-window-stale";
+  f.registerPendingWindow(stale, { pid: DEAD_PID, logicalOwner: "thr_A", profileName: "Alpha", seedTargetId: "stale-target", createdAt: new Date(Date.now() - 60_000).toISOString() });
+  const result = await f.run("dia_window_close", { windowId: "pending-stale" });
+  assert.doesNotMatch(result.error || "", /belongs to another session/);
+  // Another conversation still may not.
+  process.env.PILL_THREAD_ID = "thr_B";
+  f.registerPendingWindow("about:blank#dia-agent-window-other", { pid: DEAD_PID, logicalOwner: "thr_A", profileName: "Alpha", seedTargetId: "other-target", createdAt: new Date(Date.now() - 60_000).toISOString() });
+  assert.match((await f.run("dia_window_close", { windowId: "pending-other" })).error, /belongs to another session/);
+});

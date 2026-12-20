@@ -179,6 +179,22 @@ test('a contention skip schedules one bounded retry that never stacks and stops 
   assert.equal(f.swept, 1, 'a cancelled retry never sweeps');
 });
 
+test('a retry skipped again schedules no further retry; the next scheduled pass gets its own', async t => {
+  const f = sweeperFixture(t, { appleScriptInFlightMachine: 1 });
+  const retries = [];
+  f.sweeper = createWindowSweeper({ ...f.options, contentionRetryMs: 15_000,
+    scheduleRetry: fn => { const handle = { fn, unref() {} }; retries.push(handle); return handle; }, cancelRetry() {} });
+  await f.sweeper.start();
+  assert.equal(retries.length, 1);
+  retries[0].fn();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(retries.length, 1, 'still contended: the retry gives up until the next scheduled pass');
+  assert.equal(f.swept, 0);
+  await f.sweeper.run('timer');
+  assert.equal(retries.length, 2, 'a scheduled pass retries once again');
+  await f.sweeper.stop();
+});
+
 test('the first tool call arms sweeps off its reply path and outside its log and owner context', async t => {
   const f = fixture(t);
   f.register('dead', { pid: DEAD });

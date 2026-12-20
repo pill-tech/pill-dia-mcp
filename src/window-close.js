@@ -17,7 +17,7 @@ export function emptyAfterTargetClose(window, inventory, entry, old) {
 
 export function assertMayCloseWindow(owner, windowId, ownerPid, { force = false } = {}) {
   if (owner === 'this_session' || owner === 'orphaned_agent' || (owner === 'other_agent' && force)) return;
-  if (owner === 'other_agent') throw new Error(`Window ${windowId} belongs to another live agent session (pid ${ownerPid}); it was not closed.`);
+  if (owner === 'other_agent') throw new Error(`Window ${windowId} belongs to another agent session (still running, or kept for that conversation's next turn; opened by pid ${ownerPid}); it was not closed.`);
   if (owner === 'user') throw new Error(`Window ${windowId} is the user's own Dia window, not an agent window; it was not closed.`);
   throw new Error(`Window ${windowId} has unresolved pending agent ownership; it was not closed.`);
 }

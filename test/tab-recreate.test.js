@@ -54,7 +54,7 @@ test('orphaned keepOpen tab is recreated with keepOpen', async () => {
 });
 for (const owner of ['other_agent', 'user', 'unknown']) test(`${owner} refused without any creation or close`, async () => {
   const f = fixture({ owner });
-  await assert.rejects(f.run(), owner === 'other_agent' ? /another live agent.*123/ : owner === 'user' ? /user's own/ : /unresolved/);
+  await assert.rejects(f.run(), owner === 'other_agent' ? /another agent session.*pid 123/ : owner === 'user' ? /user's own/ : /unresolved/);
   assert.deepEqual(f.created, []); assert.deepEqual(f.closed, []);
 });
 test('failed new tab check preserves old tab, bindings and window', async () => {

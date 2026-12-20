@@ -86,9 +86,10 @@ export function ownProcessStartTime({ read = readProcessStartTime, now = Date.no
 export const MAX_LOGICAL_OWNER_LENGTH = 256;
 export const logicalOwnerOf = value => typeof value === 'string' && value !== '' && value.length <= MAX_LOGICAL_OWNER_LENGTH ? value : undefined;
 export function readLogicalOwner(env = process.env) {
+  // A DIA_OWNER_ID too long to use falls through to PILL_THREAD_ID.
   for (const key of ['DIA_OWNER_ID', 'PILL_THREAD_ID']) {
-    const value = typeof env?.[key] === 'string' ? env[key].trim() : '';
-    if (value) return logicalOwnerOf(value);
+    const value = logicalOwnerOf(typeof env?.[key] === 'string' ? env[key].trim() : '');
+    if (value) return value;
   }
   return undefined;
 }
@@ -111,7 +112,8 @@ export const pidOrphanGraceMs = (env = process.env) => graceSetting(env?.DIA_PID
 export function withinOrphanGrace(entry, { now = Date.now(), logicalGraceMs = orphanGraceMs(), pidGraceMs = pidOrphanGraceMs() } = {}) {
   if (!entry || entry.closeRequested || entry.closing) return false;
   const lastActivity = Number.isFinite(entry.lastUsedAt) ? entry.lastUsedAt : Date.parse(entry.createdAt);
-  if (!Number.isFinite(lastActivity)) return false;
+  // A stamp from the future (the clock stepped back) proves nothing.
+  if (!Number.isFinite(lastActivity) || lastActivity > now + START_SKEW_MS) return false;
   const grace = logicalOwnerOf(entry.logicalOwner) ? logicalGraceMs : (!entry.sessionId ? pidGraceMs : 0);
   return grace > 0 && now - lastActivity < grace;
 }
@@ -126,29 +128,32 @@ export function ownerForPid(pid, current = currentOwner()) {
   const { ownerStartTime: _start, logicalOwner: _logical, ...rest } = { ...current };
   return { ...rest, pid };
 }
+// The process (and HTTP session) that wrote a record, whatever its logical owner.
+// In-flight records (a pending creation, a closing marker) belong to it alone.
+export const sameProcess = (entry, owner = currentOwner()) => entry.pid === owner.pid &&
+  (entry.sessionId || null) === (owner.sessionId || null) &&
+  (!entry.sessionId || entry.daemonStartedAt === owner.daemonStartedAt) &&
+  // A record from an earlier process that held this PID is not ours.
+  (!Number.isFinite(entry.ownerStartTime) || !Number.isFinite(owner.ownerStartTime) || Math.abs(entry.ownerStartTime - owner.ownerStartTime) <= START_SKEW_MS);
 export const ownerMatches = (entry, owner = currentOwner()) => {
   const mine = logicalOwnerOf(entry?.logicalOwner), theirs = logicalOwnerOf(owner?.logicalOwner);
   // Logical owners match only each other, never a bare PID (recycled or not).
   if (mine || theirs) return Boolean(mine && theirs && mine === theirs) &&
     (entry.sessionId || null) === (owner.sessionId || null) && (!entry.sessionId || entry.daemonStartedAt === owner.daemonStartedAt);
-  return entry.pid === owner.pid &&
-    (entry.sessionId || null) === (owner.sessionId || null) &&
-    (!entry.sessionId || entry.daemonStartedAt === owner.daemonStartedAt) &&
-    // A record from an earlier process that held this PID is not ours.
-    (!Number.isFinite(entry.ownerStartTime) || !Number.isFinite(owner.ownerStartTime) || Math.abs(entry.ownerStartTime - owner.ownerStartTime) <= START_SKEW_MS);
+  return sameProcess(entry, owner);
 };
 export const sessionHash = id => createHash('sha256').update(id).digest('hex').slice(0, 24);
 export const ownerIds = owner => owner?.sessionId ? { session: sessionHash(owner.sessionId), transport: 'http' } : {};
 export function entryAlive(entry, { alive = pidAlive, dir = process.env.DIA_AGENT_WINDOW_DIR || join(stateDir(), 'windows'), now = Date.now(), graceMs = 30_000, logicalGraceMs = orphanGraceMs(), ignoreSession = false } = {}) {
-  if (currentOwner().closing && ownerMatches(entry)) return false;
-  if (logicalOwnerOf(entry.logicalOwner)) {
-    // This bridge is the window's logical owner on a later turn.
-    if (ownerMatches(entry)) return true;
-    if (creatorAlive(entry, { alive, dir, now, graceMs, ignoreSession })) return true;
-    // Held for the owner's next turn: others see another agent's window.
-    return withinOrphanGrace(entry, { now, logicalGraceMs, pidGraceMs: 0 });
-  }
-  return creatorAlive(entry, { alive, dir, now, graceMs, ignoreSession });
+  // A bridge on its way out declares only its own records dead.
+  if (currentOwner().closing && sameProcess(entry)) return false;
+  // A pending creation or a closing marker lives only as long as its creator.
+  if (entry.pending || entry.closing || !logicalOwnerOf(entry.logicalOwner)) return creatorAlive(entry, { alive, dir, now, graceMs, ignoreSession });
+  // A named window outlives its creator for the orphan grace after its last
+  // use; later turns of its owner refresh that by using it. Past the grace it
+  // is an orphan for every bridge, its owner's included (which still classify
+  // it as their own, so they can reuse it until a sweep closes it).
+  return creatorAlive(entry, { alive, dir, now, graceMs, ignoreSession }) || withinOrphanGrace(entry, { now, logicalGraceMs, pidGraceMs: 0 });
 }
 function creatorAlive(entry, { alive, dir, now, graceMs, ignoreSession }) {
   if (!entry.sessionId || ignoreSession) return alive(entry.pid, entry);

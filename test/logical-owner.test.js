@@ -11,7 +11,7 @@ import { hasSweepWork } from '../src/window-sweep.js';
 import { createWindowLifecycle } from '../src/window-lifecycle.js';
 import { createBridge } from '../src/server.js';
 import { safeLine } from '../src/toollog.js';
-import { ownerContext, ownerMatches, ownerForPid, entryAlive, readLogicalOwner, orphanGraceMs, pidOrphanGraceMs, withinOrphanGrace,
+import { ownerContext, ownerMatches, ownerForPid, sameProcess, entryAlive, readLogicalOwner, orphanGraceMs, pidOrphanGraceMs, withinOrphanGrace,
   DEFAULT_ORPHAN_GRACE_MS, DEFAULT_PID_ORPHAN_GRACE_MS, MAX_ORPHAN_GRACE_MS, MAX_PID_ORPHAN_GRACE_MS, currentOwner } from '../src/session-owner.js';
 
 const DEAD = 2147483646;
@@ -53,7 +53,7 @@ function fixture(t) {
         updateWindowLifecycle: (entry, patch) => windows.updateWindowLifecycle(entry, patch, dir),
         unregisterWindow: id => windows.unregisterWindow(id, dir), unregisterPendingWindow: seed => windows.unregisterPendingWindow(seed, dir) },
       dia: { closeDiaWindow: async id => { f.closed.push(id); f.inventory = f.inventory.filter(window => window.id !== id); } },
-      cdp: { getBrowserTargets: async () => [], closeTargetViaBrowser: async () => ({ success: true }) } });
+      cdp: { getBrowserTargets: async () => [], closeTargetViaBrowser: async () => ({ success: true }), ...options.cdp }, ...(options.tabs ? { tabs: options.tabs } : {}) });
     t.after(() => bridge.stopSweeps());
     return { bridge, call: (name, args = {}) => handlers.get(name)(args) };
   };
@@ -68,6 +68,7 @@ test('the logical owner is DIA_OWNER_ID, else PILL_THREAD_ID, trimmed and bounde
   assert.equal(readLogicalOwner({ PILL_THREAD_ID: '' }), undefined);
   assert.equal(readLogicalOwner({ PILL_THREAD_ID: 'x'.repeat(256) }), 'x'.repeat(256));
   assert.equal(readLogicalOwner({ PILL_THREAD_ID: 'x'.repeat(257) }), undefined, 'too long');
+  assert.equal(readLogicalOwner({ DIA_OWNER_ID: 'x'.repeat(257), PILL_THREAD_ID: 'thr_A' }), 'thr_A', 'an unusable DIA_OWNER_ID falls through');
 });
 
 test('the stdio owner reads its logical owner from the environment, DIA_OWNER_ID first', t => {
@@ -101,6 +102,8 @@ test('withinOrphanGrace uses last use, else creation, and never holds a requeste
   assert.equal(withinOrphanGrace({ ...entry, closeRequested: new Date(now).toISOString() }, options), false);
   assert.equal(withinOrphanGrace({ ...entry, closing: true }, options), false);
   assert.equal(withinOrphanGrace({ logicalOwner: 'thr_A', createdAt: 'invalid' }, options), false, 'no valid timestamp: no grace');
+  assert.equal(withinOrphanGrace({ ...entry, lastUsedAt: now + 1_000 }, options), true, 'within clock skew');
+  assert.equal(withinOrphanGrace({ ...entry, lastUsedAt: now + 600_000 }, options), false, 'a future stamp (clock stepped back) earns no grace');
   assert.equal(withinOrphanGrace({ createdAt: entry.createdAt }, options), true, 'PID-only entries take the PID grace');
   assert.equal(withinOrphanGrace({ createdAt: entry.createdAt }, { ...options, pidGraceMs: 0 }), false);
   assert.equal(withinOrphanGrace({ createdAt: entry.createdAt, sessionId: 's' }, options), false, 'HTTP sessions have their own heartbeat grace');
@@ -118,6 +121,11 @@ test('ownerMatches is symmetric for logical owners and unchanged without them', 
   assert.equal(ownerMatches({ ...a, sessionId: 's', daemonStartedAt: 'd' }, { ...b, sessionId: 's', daemonStartedAt: 'd' }), true);
   assert.equal(ownerMatches({ ...a, sessionId: 's', daemonStartedAt: 'd' }, { ...b, sessionId: 't', daemonStartedAt: 'd' }), false);
   assert.equal(ownerMatches({ ...a, sessionId: 's', daemonStartedAt: 'd' }, b), false);
+  // The writing process, whatever the name: in-flight records belong to it alone.
+  assert.equal(sameProcess(a, b), false, 'same name, other process');
+  assert.equal(sameProcess(a, c), true, 'same process, other name');
+  assert.equal(sameProcess({ pid: 1, ownerStartTime: 0 }, { pid: 1, ownerStartTime: 60_000 }), false);
+  assert.equal(sameProcess({ pid: 1, sessionId: 's', daemonStartedAt: 'd' }, { pid: 1, sessionId: 's', daemonStartedAt: 'e' }), false);
 });
 
 test('a foreign PID never inherits this process logical owner or start time', t => {
@@ -157,7 +165,7 @@ test('logicalOwner is persisted on the record and its owner and lifecycle state;
   assert.equal(existsSync(join(f.dir, 'owner-w.state')), false);
 });
 
-test('a later turn of the same thread owns its earlier turn window: this_session, reused, not swept', async t => {
+test('a later turn of the same thread owns its earlier turn window: this_session, reused, kept within the grace', async t => {
   const f = fixture(t);
   f.register('w', { pid: DEAD, ...turn1 });
   withEnv(t, { DIA_OWNER_ID: undefined, PILL_THREAD_ID: 'thr_A' });
@@ -168,22 +176,26 @@ test('a later turn of the same thread owns its earlier turn window: this_session
   // DIA_OWNER_ID wins over PILL_THREAD_ID.
   process.env.PILL_THREAD_ID = 'thr_other'; process.env.DIA_OWNER_ID = 'thr_A';
   assert.equal(f.classify().w, 'this_session');
-  // Long after the grace, the owner itself still owns it.
+  // Past the grace with its creator dead, the owner still classifies it as its
+  // own (reusable), but its own sweeps close it: idle windows never pile up.
   f.at = now + 10 * GRACE;
   assert.equal(f.classify().w, 'this_session');
-  assert.deepEqual(await f.sweep(), []);
+  assert.equal(hasSweepWork(f.read(), { alive, now: f.at, logicalGraceMs: GRACE, pidGraceMs: 0 }), true);
+  assert.deepEqual(await f.sweep(), ['w']);
+  assert.equal(f.entry('w'), undefined);
 });
 
-test('a later turn startup sweep never closes the earlier turn window', async t => {
+test('a later turn startup sweep keeps the earlier turn window within the grace and closes its own long idle one', async t => {
   const f = fixture(t);
-  f.register('w', { pid: DEAD, ...turn1, createdAt: new Date(now - 10 * GRACE).toISOString() });
+  f.register('w', { pid: DEAD, ...turn1 });
+  f.register('stale', { pid: DEAD, ...turn1, createdAt: new Date(now - 10 * GRACE).toISOString() });
   f.register('dead', { pid: DEAD, createdAt: new Date(now - 10 * GRACE).toISOString() });
   // Sweeps run outside any tool's owner context: the stdio owner names the thread.
   withEnv(t, { DIA_OWNER_ID: undefined, PILL_THREAD_ID: 'thr_A' });
   const { call } = f.bridge();
   assert.equal((await call('dia_windows')).isError, undefined);
   for (let i = 0; i < 100 && !f.logs.some(line => line.name === 'windows.sweep'); i++) await new Promise(resolve => setTimeout(resolve, 10));
-  assert.deepEqual(f.closed, ['dead'], 'only the plain orphan was swept');
+  assert.deepEqual(f.closed.sort(), ['dead', 'stale'], 'the plain orphan and the long idle named window were swept');
   assert.ok(f.entry('w'));
 });
 
@@ -214,7 +226,7 @@ test('another thread sees a reserved window as another agent: no reuse, no close
     const { call } = f.bridge(owner);
     const result = await call('dia_window_close', { windowId: 'w' });
     assert.equal(result.isError, true);
-    assert.match(result.content[0].text, /another live agent session/);
+    assert.match(result.content[0].text, /another agent session/);
     assert.deepEqual(f.closed, []);
   }
   assert.equal(f.entry('w').closeRequested, undefined);
@@ -308,4 +320,62 @@ test('hasSweepWork leaves a dead owner keepOpen window to the periodic sweep unl
   assert.equal(hasSweepWork([{ ...dead, closeRequested: new Date(now).toISOString() }], options), true);
   assert.equal(hasSweepWork([{ ...dead, closing: true }], options), true);
   assert.equal(hasSweepWork([{ ...dead, keepOpen: false }], options), true);
+});
+
+// The user navigated a bound tab in a named window (a payment or sign-in step).
+function navigatedBinding(f, windowId) {
+  const targetId = `${windowId}-target`;
+  const binding = { tabId: `${windowId}-tab`, windowId, targetId, nav: { entryId: 1, index: 0, entryIds: [1] } };
+  const history = { currentIndex: 1, entries: [{ id: 1, url: 'https://example.test/', transitionType: 'typed' },
+    { id: 2, url: 'https://bank.test/pay', userTypedURL: 'https://bank.test/pay', transitionType: 'typed' }] };
+  return { tabs: { tabBindings: new Map([[binding.tabId, binding]]) }, binding,
+    cdp: { getBrowserTargets: async () => [{ type: 'page', targetId, url: 'https://bank.test/pay' }],
+      callTarget: async (target, method) => { assert.equal(method, 'Page.getNavigationHistory'); return history; } } };
+}
+
+test('bridge exit keeps a named window the user navigated in for good, past the grace', async t => {
+  const f = fixture(t);
+  f.register('w', { pid: process.pid, ...turn1 });
+  const nav = navigatedBinding(f, 'w');
+  const { bridge } = f.bridge({ pid: process.pid, logicalOwner: 'thr_A' }, nav);
+  await bridge.closeOwnWindows();
+  assert.deepEqual(f.closed, []);
+  assert.equal(f.entry('w').keepOpen, true, 'kept for the user');
+  assert.equal(nav.binding.pendingNavigation.change.kind, 'outside');
+  assert.ok(f.logs.some(line => line.name === 'window.kept_after_outside_navigation'));
+  // Its creator gone and the grace long over, no sweep closes it.
+  f.at = now + 10 * GRACE;
+  for (const owner of [{ pid: DEAD, logicalOwner: 'thr_B' }, { pid: DEAD, logicalOwner: 'thr_A' }]) {
+    assert.deepEqual(await ownerContext.run(owner, () => f.sweep({ alive: () => false })), []);
+  }
+  assert.ok(f.entry('w'));
+});
+
+test('a deferred exit also keeps a named window with an outside navigation', async t => {
+  const f = fixture(t);
+  f.register('w', { pid: process.pid, ...turn1 });
+  const nav = navigatedBinding(f, 'w');
+  nav.binding.pendingNavigation = { state: { entryId: 2, index: 1, entryIds: [1, 2] }, change: { kind: 'outside', entryId: 2, to: 'https://bank.test/pay' } };
+  f.bridge({ pid: process.pid, logicalOwner: 'thr_A' }, nav).bridge.deferOwnWindows();
+  assert.equal(f.entry('w').keepOpen, true);
+  assert.equal(f.entry('w').closeRequested, undefined);
+});
+
+test('in-flight records belong to their creating process: a dead turn pending or closing record is dead for its own thread too', () => {
+  const pending = { pending: true, seed: 'about:blank#dia-agent-window-1', pid: DEAD, logicalOwner: 'thr_A', createdAt: new Date(now).toISOString() };
+  const closing = { windowId: 'c', closing: true, pid: DEAD, logicalOwner: 'thr_A', createdAt: new Date(now).toISOString() };
+  ownerContext.run({ pid: process.pid, logicalOwner: 'thr_A' }, () => {
+    assert.equal(entryAlive(pending, { alive, now, logicalGraceMs: GRACE }), false);
+    assert.equal(entryAlive(closing, { alive, now, logicalGraceMs: GRACE }), false);
+    assert.doesNotThrow(() => windows.assertProfileNotClosing('Alpha', [{ ...closing, profileName: 'Alpha' }]), 'a dead turn close never blocks the next turn');
+  });
+  ownerContext.run({ pid: DEAD, logicalOwner: 'thr_A' }, () => {
+    assert.throws(() => windows.assertProfileNotClosing('Alpha', [{ ...closing, profileName: 'Alpha' }]), /closing/, 'the process running the close is still blocked');
+  });
+  assert.equal(entryAlive({ ...pending, pid: process.pid }, { alive, now, logicalGraceMs: GRACE }), true, 'a live creator keeps it');
+});
+
+test('the pending listing never shows another conversation name', () => {
+  const rows = windows.pendingAgentWindows([{ pending: true, seed: 'about:blank#dia-agent-window-1', pid: DEAD, logicalOwner: 'thr_secret', createdAt: new Date(now).toISOString() }], now);
+  assert.equal(rows.length, 1); assert.equal(Object.hasOwn(rows[0], 'logicalOwner'), false);
 });

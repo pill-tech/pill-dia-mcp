@@ -113,12 +113,13 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
   expireMs = Number(process.env.DIA_PENDING_EXPIRE_MS) || 1_800_000 } = {}) {
   const disabled = devMaintenanceDisabled(process.env, origin);
   let timer, retryTimer = null, active = false, stopped = false, startupDone = false, running, controller, runMetadata;
-  // One pending retry at most: repeated skips never stack timers.
+  // One pending retry at most: repeated skips never stack timers, and a retry
+  // that is skipped again schedules none, so each startup or timer pass retries once.
   const retryAfterContention = trigger => {
     if (stopped || !active || retryTimer || !(contentionRetryMs > 0)) return;
     retryTimer = scheduleRetry(() => {
       retryTimer = null;
-      if (!stopped && active) void Promise.resolve(run(trigger)).catch(() => {});
+      if (!stopped && active) void Promise.resolve(run(trigger, undefined, false, { retry: true })).catch(() => {});
     }, contentionRetryMs);
     retryTimer?.unref?.();
   };
@@ -132,7 +133,7 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
   const skipOffset = () => { try { return statSync(skipsFile).size; } catch { return 0; } };
   const cooldownMs = streak => Math.min(intervalMs,
     (Number.isSafeInteger(failureCooldownMs) && failureCooldownMs > 0 ? failureCooldownMs : 60_000) * 2 ** Math.min(streak - 1, 53));
-  const execute = async (trigger, initial, metadata, changed) => {
+  const execute = async (trigger, initial, metadata, changed, retry = false) => {
     const started = now(), failures = [];
     const props = { trigger, closed: 0, closedWindows: [], closedWindowsTruncated: 0,
       keepOpenOrphans: 0, otherAgent: 0, user: 0, unknown: 0, pendingPruned: 0, failures };
@@ -291,7 +292,7 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
           skipped = true;
           stamp.contentionSkips = Math.min(Number.MAX_SAFE_INTEGER, (stamp.contentionSkips || 0) + 1);
           try { writeFileSync(scheduleFile, JSON.stringify(stamp)); } catch { /* Counting only. */ }
-          retryAfterContention(trigger);
+          if (!retry) retryAfterContention(trigger);
           return [];
         }
       }
@@ -406,7 +407,7 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
       metadata.complete = Boolean(lock && !skipped && !failures.length && !stopped && !inventoryCall.getStore()?.signal?.aborted);
     }
   };
-  const run = (trigger, initial, withResult = false) => {
+  const run = (trigger, initial, withResult = false, { retry = false } = {}) => {
     if (stopped || disabled) return Promise.resolve(withResult ? { closed: [], changed: false, complete: false } : []);
     // The sweep owns its logging/cancellation context. Carry only the create
     // call's mutation counter across that boundary, including coalesced callers.
@@ -434,7 +435,7 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
       const timeout = setTimeout(() => controller.abort(new Error('Sweep deadline exceeded')), 90_000);
       timeout.unref();
       return inventoryCall.run({ signal: controller.signal, noAutoHeal: true, noLaunch: true,
-        caller: trigger === 'startup' ? 'startup_sweep' : trigger === 'timer' ? 'periodic_sweep' : 'tool' }, () => execute(trigger, initial, metadata, changed))
+        caller: trigger === 'startup' ? 'startup_sweep' : trigger === 'timer' ? 'periodic_sweep' : 'tool' }, () => execute(trigger, initial, metadata, changed, retry))
         .finally(() => { clearTimeout(timeout); running = null; controller = null; runMetadata = null; });
     });
     return result();

@@ -1,4 +1,4 @@
-import { currentOwner, ownerMatches, ownerContext, ownerIds, entryAlive, logicalOwnerOf } from "./session-owner.js";
+import { currentOwner, ownerMatches, sameProcess, ownerContext, ownerIds, entryAlive, logicalOwnerOf } from "./session-owner.js";
 import { annotateTools, READ_ONLY_TOOLS } from "./tool-annotations.js";
 import { writeCapture } from "./capture-dir.js";
 import { isMainModule } from "./main-module.js";
@@ -514,14 +514,14 @@ async function createAgentTab({ profileName, url, label, keepOpen, excludeWindow
   }
 }
 
-loggedServer.tool("dia_window_create", "Open a separate Dia agent window behind the user's windows and create a tab for the given profile in it. Use this for agent browsing so the user's own Dia window, tabs and selected profile are never touched. Returns windowId, tabId and targetId; pass tabId to the page tools and close the window with dia_window_close when finished. The window stays behind other apps; call dia_tab_focus only when a step truly needs the user (OAuth approval, 2FA, payment confirmation).", { profileName: z.string().min(1).describe("Dia profile name exactly as dia_profiles lists it, e.g. Work"), url: z.string().url().default("about:blank"), label: z.string().max(80).optional().describe("Short note about the task, shown in dia_windows"), keepOpen: z.boolean().default(false).describe("Keep the window after this session ends (for a hand-off to the user); otherwise orphaned agent windows are closed automatically") }, async ({ profileName, url, label, keepOpen }) => safely(async () => {
+loggedServer.tool("dia_window_create", "Open a separate Dia agent window behind the user's windows and create a tab for the given profile in it. Use this for agent browsing so the user's own Dia window, tabs and selected profile are never touched. Returns windowId, tabId and targetId; pass tabId to the page tools and close the window with dia_window_close when finished. The window stays behind other apps; call dia_tab_focus only when a step truly needs the user (OAuth approval, 2FA, payment confirmation).", { profileName: z.string().min(1).describe("Dia profile name exactly as dia_profiles lists it, e.g. Work"), url: z.string().url().default("about:blank"), label: z.string().max(80).optional().describe("Short note about the task, shown in dia_windows"), keepOpen: z.boolean().default(false).describe("Keep the window after this session ends (for a hand-off to the user); otherwise it is closed when the session ends, or, for a conversation that keeps its windows across turns, once nobody has used it for a while") }, async ({ profileName, url, label, keepOpen }) => safely(async () => {
   const { result: created, focusRestored, frontAppBefore } = await keepFocus(async onNativeCreated => {
     return createAgentTab({ profileName, url, label, keepOpen, onNativeCreated });
   });
   return { windowId: created.window.windowId, ...created.tab, agentWindow: true, swept: created.window.swept, frontAppBefore, focusRestored };
 }, "dia_window_create"));
 
-loggedServer.tool("dia_windows", "List Dia windows with their owner: user (the user's own windows; do not open tabs there), this_session (agent windows this session opened), other_agent (another live agent session) or orphaned_agent (session ended); unknown means unresolved pending ownership and is excluded from main-window routing. By default one compact row per window (id, owner, profile, tab count, active tab title, focused); filter with profile and owner (agent = any agent window). detail \"full\" returns every field plus pendingAgentWindows (unmatched records) and agentWindowCreations, paged with a next cursor. Read-only: it never launches or restarts Dia; when Dia is not in debug mode the list comes from scripting alone, with cdp.reachable false.", { detail: detailParam, cursor: cursorParam, profile: profileFilterParam, owner: z.enum(OWNER_FILTERS).optional().describe("Only windows with this owner; agent matches this_session, other_agent and orphaned_agent") }, async (args = {}) => safely(async () => {
+loggedServer.tool("dia_windows", "List Dia windows with their owner: user (the user's own windows; do not open tabs there), this_session (agent windows this session, or an earlier turn of this conversation, opened), other_agent (another live agent session, or another conversation's window kept for its next turn) or orphaned_agent (session ended and the window is no longer kept); unknown means unresolved pending ownership and is excluded from main-window routing. By default one compact row per window (id, owner, profile, tab count, active tab title, focused); filter with profile and owner (agent = any agent window). detail \"full\" returns every field plus pendingAgentWindows (unmatched records) and agentWindowCreations, paged with a next cursor. Read-only: it never launches or restarts Dia; when Dia is not in debug mode the list comes from scripting alone, with cdp.reachable false.", { detail: detailParam, cursor: cursorParam, profile: profileFilterParam, owner: z.enum(OWNER_FILTERS).optional().describe("Only windows with this owner; agent matches this_session, other_agent and orphaned_agent") }, async (args = {}) => safely(async () => {
   const state = await readInventory({ allowStale: true });
   const { inventory } = state;
   let registry, targets, cdp;
@@ -588,7 +588,7 @@ async function closeWithoutInventory(entry, { force, acknowledgeNavigation, erro
       assertWindowNotClosing(windowId, readRegistry(), { allowOrphan: true, allowRequested: true });
     };
     assertOwner();
-    if (owner === 'other_agent' && !force) throw new Error(`Window ${windowId} belongs to another live agent session (pid ${entry.pid}); pass force:true only if that session is finished with it.`);
+    if (owner === 'other_agent' && !force) throw new Error(`Window ${windowId} belongs to another agent session (still running, or kept for that conversation's next turn; opened by pid ${entry.pid}); pass force:true only if that session is finished with it.`);
     setLogProfile(entry.profileName);
     const props = { route: 'cdp', inventory, closedTargets: 0, skippedTargets: [], ...errorProps(error) };
     return observed('windows', 'window.close', async () => {
@@ -652,7 +652,9 @@ async function peerClosedWindow(entry) {
 async function closeAgentWindow({ windowId, force = false, acknowledgeNavigation, emptyAfter }) {
   const pending = readRegistry().find(row => row.pending && pendingRecordId(row) === windowId);
   if (pending) {
-    if (!ownerMatches(pending, owner)) throw new Error('Pending window recovery belongs to another session');
+    // The creating process recovers its own pending record; a later turn of its
+    // conversation may take over one whose creator has died.
+    if (!sameProcess(pending, owner) && !(ownerMatches(pending, owner) && !entryAlive(pending, { alive: pidAlive, dir: sweepOptions.dir || windowsDefaults.WINDOW_STATE_DIR }))) throw new Error('Pending window recovery belongs to another session');
     if (pending.closing) {
       const inventory = (await withinCall(readInventory({ retry: true }))).inventory;
       if (!pending.windowId || inventory.some(row => row.id === pending.windowId)) throw new Error('Pending window cleanup is still running; no second close or create was sent');
@@ -706,7 +708,7 @@ async function closeAgentWindow({ windowId, force = false, acknowledgeNavigation
   let entry = readRegistry().find(row => !row.pending && row.windowId === windowId);
   if (entry) {
     assertWindowNotClosing(windowId, readRegistry(), { allowOrphan: true, allowRequested: true });
-    if (registryOwner(entry) === 'other_agent' && !force) throw new Error(`Window ${windowId} belongs to another live agent session (pid ${entry.pid}); pass force:true only if that session is finished with it.`);
+    if (registryOwner(entry) === 'other_agent' && !force) throw new Error(`Window ${windowId} belongs to another agent session (still running, or kept for that conversation's next turn; opened by pid ${entry.pid}); pass force:true only if that session is finished with it.`);
   }
   let inventory;
   try { inventory = (await windowPhase('inventoryWait', () => readInventory(entry ? { retry: false, allowStale: false } : { retry: true }))).inventory; }
@@ -1037,9 +1039,17 @@ loggedServer.tool("dia_upload", "Set files on an exact input[type=file] in a sel
 // swept after a bridge's first tool call, periodically, and before creating another window.
 // A window with a logical owner (DIA_OWNER_ID or PILL_THREAD_ID) outlives this turn's
 // bridge: its owner's next turn reuses it, and the orphan grace bounds how long it waits.
-// Only an explicit close request still closes it here.
+// Only an explicit close request still closes it here. In-flight records (a pending
+// creation or a closing marker) are this process's own to settle, named or not.
 const closesOnExit = entry => !logicalOwnerOf(entry.logicalOwner) || Boolean(entry.closeRequested);
-const ownOnExit = entry => ownerMatches(entry, owner) && !entry.keepOpen && closesOnExit(entry);
+const ownOnExit = entry => !entry.keepOpen && (entry.pending || entry.closing ? sameProcess(entry, owner) : ownerMatches(entry, owner) && closesOnExit(entry));
+// Every window of this owner can hold a tab the user navigated, including named
+// windows that stay open: those are marked keepOpen so no later sweep closes them.
+const keepCandidate = entry => !entry.pending && ownerMatches(entry, owner) && !entry.keepOpen && !entry.closeRequested && entry.windowId;
+const boundKeepCandidates = () => {
+  const ids = new Set([...tabBindings.values()].map(binding => binding.windowId).filter(Boolean));
+  return ids.size > 0 && readRegistry().some(entry => keepCandidate(entry) && ids.has(entry.windowId));
+};
 let cleanedUp = false;
 async function keepOutsideNavigationWindows(inventory) {
   const controller = new AbortController();
@@ -1047,7 +1057,7 @@ async function keepOutsideNavigationWindows(inventory) {
   const timer = setTimeout(() => controller.abort(new Error("Shutdown navigation check timed out")), 2_000);
   try {
     await logContext.run({ write: logger }, () => inventoryCall.run({ signal: controller.signal }, async () => {
-      const own = readRegistry().filter(entry => ownOnExit(entry) && !entry.closeRequested && entry.windowId);
+      const own = readRegistry().filter(keepCandidate);
       const boundWindows = own.map(entry => {
         const window = inventory.find(window => window.id === entry.windowId);
         const tabIds = new Set(window?.profiles.flatMap(profile => profile.tabs.map(tab => tab.id)) || []);
@@ -1091,7 +1101,12 @@ async function closeOwnWindows() {
     await stopSweeps();
     if (sharedResources) releaseDownloadSubscriptions(owner); else closeDownloadSubscriptions();
     const own = readRegistry().filter(ownOnExit);
-    if (!own.length) return;
+    if (!own.length) {
+      // Named windows stay open; check their bound tabs from the bindings alone
+      // (no AppleScript read) so a page the user navigated is kept for good.
+      if (boundKeepCandidates()) await keepOutsideNavigationWindows([]);
+      return;
+    }
     // Shutdown must reconcile pending duplicates before closing ordinary records,
     // just like the cross-session sweep. A navigated seed may be in either form.
     try {
@@ -1107,11 +1122,12 @@ async function closeOwnWindows() {
   } finally { clearOwnerNavigationIntents(owner); }
 }
 function deferOwnWindows() {
-  for (const entry of readRegistry().filter(entry => !entry.pending && ownOnExit(entry) && !entry.closing)) {
+  for (const entry of readRegistry().filter(entry => !entry.pending && ownerMatches(entry, owner) && !entry.keepOpen && !entry.closing)) {
     try {
       if (!entry.closeRequested && [...tabBindings.values()].some(binding => binding.windowId === entry.windowId && binding.pendingNavigation?.change.kind === 'outside')) {
         registerWindow(entry.windowId, { ...entry, keepOpen: true }); continue;
       }
+      if (!ownOnExit(entry)) continue;
       if (requestWindowClose(entry)) emit('windows', 'window.close', { ok: true, ids: { windowId: entry.windowId },
         props: { route: 'deferred', inventory: 'failed', closedTargets: 0, reason: 'shutdown' } });
     } catch { /* The existing exit deadline must stay bounded even if state is unavailable. */ }

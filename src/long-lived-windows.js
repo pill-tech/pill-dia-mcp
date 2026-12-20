@@ -1,5 +1,5 @@
 import { classifyWindows, pidAlive, WINDOW_STATE_DIR } from './windows.js';
-import { ownerMatches, entryAlive } from './session-owner.js';
+import { ownerMatches, ownerForPid, entryAlive } from './session-owner.js';
 import { measureWindowCpu } from './process-attribution.js';
 import { safeHost } from './toollog.js';
 import { EVIDENCE_FILE } from './renderer-evidence.js';
@@ -29,7 +29,7 @@ export async function reportLongLivedWindows({ inventory, registry, signal, asse
   }
   const candidates = agents.flatMap(window => {
     const entry = entries.get(window.id);
-    if (!entry || window.ownerPid !== entry.pid || ownerMatches(entry, { pid })) return [];
+    if (!entry || window.ownerPid !== entry.pid || ownerMatches(entry, ownerForPid(pid))) return [];
     const age = duration(entry.createdAt, at), idle = duration(entry.lastUsedAt ?? entry.createdAt, at), ownerAlive = entryAlive(entry, { alive, dir });
     if (age === null || age <= ageMs || (ownerAlive && (idle === null || idle <= idleMs))) return [];
     return [{ window, entry, age, idle, ownerAlive }];

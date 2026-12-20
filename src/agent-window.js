@@ -1,4 +1,4 @@
-import { currentOwner, ownerMatches } from "./session-owner.js";
+import { currentOwner, ownerMatches, sameProcess } from "./session-owner.js";
 import { observed, emit, errorTag, windowPhase, startWindowPhase, countWindowPoll, countWindowInventoryRead, markWindowSweepChanged } from "./toollog.js";
 import { CdpCommandNotSentError } from "./cdp.js";
 import { trackCreation } from "./creation.js";
@@ -59,7 +59,9 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
         return { windowId: adopted.windowId, seedTargetId: adopted.seedTargetId, swept: [], creation, adopted: true,
           closeSeed: () => closeRecoveredSeed(adopted, { targets: getBrowserTargets, closeTarget }) };
       }
-      for (const entry of registry.filter(entry => entry.pending && entry.state !== 'abandoned' && ownerMatches(entry) && entry.profileName === profileName)) {
+      // A pending creation is its creating process's to recover; one left by an
+      // earlier turn that died is settled by sweeps, never blocking this create.
+      for (const entry of registry.filter(entry => entry.pending && entry.state !== 'abandoned' && sameProcess(entry) && entry.profileName === profileName)) {
         recoveredPending = true;
         let recovery;
         const endPendingRecovery = startWindowPhase('windowPrepare');
@@ -83,7 +85,7 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
       throwIfCancelled();
       registry = readRegistry();
       assertProfileNotClosing(profileName, registry);
-      const pendingEntry = registry.find(entry => entry.pending && entry.state !== 'abandoned' && ownerMatches(entry) && entry.profileName === profileName);
+      const pendingEntry = registry.find(entry => entry.pending && entry.state !== 'abandoned' && sameProcess(entry) && entry.profileName === profileName);
       if (pendingEntry) throw new Error(`Unresolved agent window for this session/profile; ${pendingRecoveryHint(pendingEntry)}; do not repeat window creation blindly`);
       // Only a completed, unchanged sweep proves that the pre-create baseline
       // still applies. Registry changes during recovery also invalidate it.
