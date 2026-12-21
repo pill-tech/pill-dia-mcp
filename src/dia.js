@@ -836,7 +836,9 @@ if (!found) {
   } catch (error) {
     // After a miss the windows changed under the walk, so its snapshot of
     // Dia.windows() and their tabs can run past the end: that is the same race.
-    if (!anchoredMiss) throw error;
+    // Only those index errors are; Dia quitting (-600) or an AppleEvent timeout
+    // (-1712) mid-walk keeps its own error.
+    if (!anchoredMiss || !error || [-1719, -1728].indexOf(error.errorNumber) === -1) throw error;
   }
 }
 // The retry message deliberately avoids toollog's tab_not_found pattern.

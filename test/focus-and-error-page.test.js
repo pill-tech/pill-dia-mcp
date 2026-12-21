@@ -229,10 +229,15 @@ test("focusDiaProfile activates Dia and returns verified focus for the window", 
 // the user clicking a window. at may also be "windowId" (id: the window whose id
 // read triggers it) or "focus" (after a tab or profile focus()); close: true
 // closes that window instead of raising it. globalBulk false removes Dia's bulk
-// tab-id read, so the lookup takes its walk.
-function multiWindowFixture({ focusRaises = true, indexWritable = false, minimized = false, unminimizeRaises = false, raiseOnMinimizedRead = null, bulkPerWindow = false,
+// tab-id read, so the lookup takes its walk. A window or tab that no longer
+// resolves throws JXA's "Invalid index." (errNumber -1719); missingError replaces
+// that error, standing in for Dia failing some other way at the same point.
+// tabIdReads records every tab id() read as [window id, tab id] apart from calls,
+// with [null, null] for a read whose tab no longer resolved.
+const invalidIndex = () => Object.assign(new Error("Invalid index."), { errorNumber: -1719 });
+function multiWindowFixture({ missingError = invalidIndex, focusRaises = true, indexWritable = false, minimized = false, unminimizeRaises = false, raiseOnMinimizedRead = null, bulkPerWindow = false,
   raiseOn = raiseOnMinimizedRead ? { at: "minimized", window: raiseOnMinimizedRead } : null, globalBulk = true, agentInFront = false, userProfile = "Personal" } = {}) {
-  const calls = [];
+  const calls = [], tabIdReads = [];
   const USER = { id: "user-win", profile: userProfile, tabs: ["u1", "u2"], active: "u1", minimized: false };
   const AGENT = { id: "agent-win", profile: "pill.dev", tabs: ["a1", "a2"], active: "a1", minimized };
   let order = agentInFront ? [AGENT, USER] : [USER, AGENT];
@@ -248,15 +253,15 @@ function multiWindowFixture({ focusRaises = true, indexWritable = false, minimiz
     get: (target, key) => typeof key === "string" && /^\d+$/.test(key) ? at(Number(key)) : Reflect.get(target, key)
   });
   const tabSpec = (resolve, ti) => {
-    const tab = () => { const win = resolve(), id = win.tabs[ti]; if (!id) throw new Error("Invalid index."); return { win, id }; };
-    return { id: () => { const { id } = tab(); hook("tabId", id); return id; },
+    const tab = () => { const win = resolve(), id = win.tabs[ti]; if (!id) throw missingError(); return { win, id }; };
+    return { id: () => { const read = [null, null]; tabIdReads.push(read); const { win, id } = tab(); read[0] = win.id; read[1] = id; hook("tabId", id); return id; },
       title: () => `title ${tab().id}`, url: () => "about:blank",
       close: () => { const { win, id } = tab(); calls.push(["tabClose", win.id, id]); win.tabs = win.tabs.filter(other => other !== id); },
       execute: () => { const { win, id } = tab(); calls.push(["tabExecute", win.id, id]); return 42; },
       focus: () => { const { win, id } = tab(); calls.push(["tabFocus", win.id, id]); win.active = id; if (focusRaises) raise(win, "focus"); hook("focus"); } };
   };
   const windowSpec = resolveWindow => {
-    const resolve = () => { const win = resolveWindow(); if (!win) throw new Error("Invalid index."); return win; };
+    const resolve = () => { const win = resolveWindow(); if (!win) throw missingError(); return win; };
     const profile = { name: () => { const name = resolve().profile; hook("profileName"); return name; },
       focus: () => { const win = resolve(); calls.push(["profileFocus", win.id, win.profile]); if (focusRaises) raise(win, "focus"); hook("focus"); },
       tabs: indexed(() => resolve().tabs.map((_, ti) => tabSpec(resolve, ti)), ti => tabSpec(resolve, ti)) };
@@ -290,7 +295,7 @@ function multiWindowFixture({ focusRaises = true, indexWritable = false, minimiz
   const app = { isNil: () => false, processIdentifier: 4242, activateWithOptions: () => { calls.push(["appKit"]); return true; } };
   const context = { Application: () => Dia, console: { log: () => {} }, ObjC: { import: () => {} },
     $: { NSApplicationActivateIgnoringOtherApps: 2, NSRunningApplication: { runningApplicationsWithBundleIdentifier: () => ({ count: 1, objectAtIndex: () => app }) } } };
-  return { calls, USER, AGENT, order: () => order.map(win => win.id), run: async source => JSON.parse(runInNewContext(source, context)), context };
+  return { calls, tabIdReads, USER, AGENT, order: () => order.map(win => win.id), run: async source => JSON.parse(runInNewContext(source, context)), context };
 }
 
 for (const variant of [
@@ -428,6 +433,59 @@ test("a window closing between the walk's id read and its anchor never falls bac
     await assert.rejects(action.invoke(j, "a2"), /^Error: Unknown Dia tab: a2$/);
     assert.ok(!j.calls.some(call => call[0] === action.call), `${action.name} acted on nothing`);
     assert.ok(!j.calls.some(call => call[1] === "user-win"), "nothing touches the user's window");
+  }
+});
+
+const tabLookups = [...tabActions, { name: "focusDiaTab", call: "tabFocus", invoke: (j, id) => focusDiaTab(id, { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() }) }];
+const closesAgentOnIdRead = { at: "windowId", id: "agent-win", window: "agent-win", close: true };
+
+test("a window closing after the walk's id match moves the walk to the next window without reading the closed window's other tabs", async () => {
+  for (const action of tabLookups) {
+    // [agent, user]: the match is the agent window's first tab. Once it closes, the
+    // walk's captured tabs[1] resolves positional window 0, now the user's window,
+    // so reading it would probe the user's u2.
+    const front = multiWindowFixture({ focusRaises: false, globalBulk: false, agentInFront: true, raiseOn: { ...closesAgentOnIdRead } });
+    await assert.rejects(action.invoke(front, "a1"), /^Error: Dia windows changed during lookup for tab a1; retry$/, action.name);
+    assert.deepEqual(front.tabIdReads, [["agent-win", "a1"]], `${action.name} [agent, user]: no tab id is read in the user's window`);
+    assert.ok(!front.calls.some(call => call[0] === action.call), `${action.name} [agent, user]: acted on nothing`);
+    // [user, agent] (S3): the vanished window's second tab is never read at all.
+    const back = multiWindowFixture({ focusRaises: false, globalBulk: false, raiseOn: { ...closesAgentOnIdRead } });
+    await assert.rejects(action.invoke(back, "a1"), /^Error: Dia windows changed during lookup for tab a1; retry$/, action.name);
+    assert.deepEqual(back.tabIdReads, [["user-win", "u1"], ["user-win", "u2"], ["agent-win", "a1"]], `${action.name} [user, agent]: the closed window's a2 is never read`);
+    assert.ok(!back.calls.some(call => call[0] === action.call), `${action.name} [user, agent]: acted on nothing`);
+  }
+});
+
+test("after a window closes mid-walk only Dia's index errors read as the retry race; other errors keep their own", async () => {
+  // [agent, user]: the agent window closes on its id read, so the walk's snapshot
+  // then runs past the end and resolving its second window fails with this error.
+  const failures = [
+    { errorNumber: -1719, message: "Invalid index.", race: true },
+    { errorNumber: -1728, message: "Can't get object.", race: true },
+    { errorNumber: -600, message: "Application isn't running.", race: false },
+    { errorNumber: -1712, message: "AppleEvent timed out.", race: false }
+  ];
+  for (const failure of failures) for (const action of tabLookups) {
+    const label = `${action.name} ${failure.errorNumber}`;
+    const j = multiWindowFixture({ focusRaises: false, globalBulk: false, agentInFront: true, raiseOn: { ...closesAgentOnIdRead },
+      missingError: () => Object.assign(new Error(failure.message), { errorNumber: failure.errorNumber }) });
+    if (failure.race) await assert.rejects(action.invoke(j, "a1"), /^Error: Dia windows changed during lookup for tab a1; retry$/, label);
+    else await assert.rejects(action.invoke(j, "a1"), error => error.message === failure.message && error.errorNumber === failure.errorNumber, label);
+    assert.deepEqual(j.calls.filter(call => call[0] === "close"), [["close", "agent-win"]], `${label}: the window closed mid-walk`);
+    assert.ok(!j.calls.some(call => call[0] === action.call), `${label}: acted on nothing`);
+    assert.deepEqual(j.USER.tabs, ["u1", "u2"], label);
+  }
+});
+
+test("an index error mid-walk before any anchored miss is rethrown unchanged", async () => {
+  for (const action of tabLookups) {
+    // The agent window closes while the walk reads the user's u1, before any match,
+    // so resolving the walk's second window fails with nothing anchored yet.
+    const j = multiWindowFixture({ focusRaises: false, globalBulk: false, raiseOn: { at: "tabId", tab: "u1", window: "agent-win", close: true } });
+    await assert.rejects(action.invoke(j, "a1"), error => error.message === "Invalid index." && error.errorNumber === -1719, action.name);
+    assert.deepEqual(j.calls.filter(call => call[0] === "close"), [["close", "agent-win"]], `${action.name}: the window closed mid-walk`);
+    assert.deepEqual(j.tabIdReads, [["user-win", "u1"], ["user-win", "u2"]], action.name);
+    assert.ok(!j.calls.some(call => call[0] === action.call), `${action.name}: acted on nothing`);
   }
 });
 

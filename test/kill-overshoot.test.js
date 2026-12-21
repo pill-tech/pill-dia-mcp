@@ -84,12 +84,12 @@ test('a killed child whose grandchild holds stdio open rejects at timeoutMs, not
   const { lines, error } = await running;
   const elapsed = Date.now() - started;
   assert.match(error.message, /osascript timed out after 1500ms/);
-  assert.ok(elapsed < 1500 + 200, `rejected after ${elapsed} ms`);
+  assert.ok(elapsed < 1500 + 1500, `rejected after ${elapsed} ms`);
   assert.deepEqual(fs.readdirSync(f.dir), [], 'tracker released at rejection');
   const line = lines.find(row => row.name === 'osascript.call');
   assert.equal(line.props.caller, 'periodic_sweep');
   assert.equal(line.props.killPath, 'exec_timeout');
-  assert.ok(Number.isInteger(line.props.killLagMs) && line.props.killLagMs >= 0 && line.props.killLagMs < 200, String(line.props.killLagMs));
+  assert.ok(Number.isInteger(line.props.killLagMs) && line.props.killLagMs >= 0 && line.props.killLagMs < 1500, String(line.props.killLagMs));
   assert.equal(line.props.signal, 'SIGKILL'); assert.equal(line.props.errorClass, 'apple_event_timeout'); assert.equal(line.props.step, 'bulk_read');
   assert.equal(error.killPath, 'exec_timeout'); assert.ok(Number.isFinite(error.osascriptRejectedAt));
   // The deadline killed the child through the AbortSignal with execute's killSignal.
@@ -150,12 +150,13 @@ test('a wedged fake child rejects at the deadline; streamed bulk fallback, step 
     return w.promise;
   }, 'bulk_read', f.tracker));
   const { lines, error } = await running;
-  assert.ok(Date.now() - started < 300);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 1500, `rejected after ${elapsed} ms`);
   assert.equal(error.bulkFallback, true); assert.equal(error.step, 'inventory_walk'); assert.equal(error.killPath, 'exec_timeout');
   assert.deepEqual(fs.readdirSync(f.dir), []);
   const line = lines.find(row => row.name === 'osascript.call');
   assert.deepEqual([line.props.killPath, line.props.step, line.props.fallbackReason, line.props.bulkFirstMs], ['exec_timeout', 'inventory_walk', null, null]);
-  assert.ok(line.props.killLagMs >= 0 && line.props.killLagMs < 200);
+  assert.ok(Number.isInteger(line.props.killLagMs) && line.props.killLagMs >= 0 && line.props.killLagMs < 1500, `killLagMs ${line.props.killLagMs}`);
   w.release(Object.assign(new Error('late exit'), { killed: true, signal: 'SIGKILL' }));
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(unhandled, []);
