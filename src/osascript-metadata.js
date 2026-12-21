@@ -32,6 +32,13 @@ export function killMetadata(value) {
     killLagMs: int32(value?.killLagMs) ? value.killLagMs : null };
 }
 export const safePostKillMs = value => int32(value) && value >= 0 ? value : null;
+// Whole ms past the deadline, from monotonic (performance.now) readings. Node can
+// fire a timer up to ~1 ms before a fractional deadline, so the raw difference may
+// dip just below zero; such a call was not late, so it clamps to 0.
+export function deadlineLagMs(dispatchedAt, rejectedAt, timeoutMs) {
+  if (![dispatchedAt, rejectedAt, timeoutMs].every(Number.isFinite)) return null;
+  return Math.max(0, Math.round(rejectedAt - (dispatchedAt + timeoutMs)));
+}
 
 export function scriptFailureMetadata(error, step, timedOut = false) {
   // osascript ends its diagnostic with a parenthesized error number. Never retain

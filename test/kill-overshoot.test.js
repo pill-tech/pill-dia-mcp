@@ -7,7 +7,7 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { runOsascript, execFileAsync } from '../src/dia.js';
 import { createScriptTracker } from '../src/osascript-inflight.js';
-import { killMetadata, safePostKillMs, wrappedScriptMetadata } from '../src/osascript-metadata.js';
+import { deadlineLagMs, killMetadata, safePostKillMs, wrappedScriptMetadata } from '../src/osascript-metadata.js';
 import { createInventoryReader, inventoryCall } from '../src/inventory.js';
 import { logContext, safeLine } from '../src/toollog.js';
 import { logReport } from '../src/log-report.js';
@@ -218,6 +218,20 @@ test('a timed-out bulk read gives a read-only caller last-good at once with post
   failure = undefined;
   const fresh = await capture(() => read());
   assert.equal(fresh.lines.find(row => row.name === 'inventory.read').props.postKillMs, null);
+});
+
+test('deadline lag clamps a timer that fires just before its fractional deadline to 0 and rounds to whole ms', () => {
+  // Node fires setTimeout on a ms-truncated loop clock, so the rejection can land up to ~1 ms early.
+  assert.equal(deadlineLagMs(1000.7, 1100.0, 100), 0);
+  assert.equal(deadlineLagMs(1000, 1099, 100), 0, 'a whole ms early is still not late');
+  assert.equal(deadlineLagMs(1000, 1100, 100), 0);
+  assert.equal(deadlineLagMs(1000.2, 1100.6, 100), 0);
+  assert.equal(deadlineLagMs(1000, 1100.5, 100), 1);
+  assert.equal(deadlineLagMs(1000, 1103.6, 100), 4);
+  assert.equal(deadlineLagMs(1000, 1000, 15_000), 0, 'never negative, even far below the deadline');
+  for (const missing of [[undefined, 1100, 100], [1000, NaN, 100], [1000, 1100, Infinity]]) assert.equal(deadlineLagMs(...missing), null);
+  // The clamped value always survives the int32 allowlist.
+  assert.deepEqual(killMetadata({ killPath: 'exec_timeout', killLagMs: deadlineLagMs(1000.9, 1100.1, 100) }), { killPath: 'exec_timeout', killLagMs: 0 });
 });
 
 test('kill metadata allowlist parses the enum and ints, drops junk, and leaves old lines without the keys', () => {

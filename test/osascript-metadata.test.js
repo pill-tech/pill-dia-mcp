@@ -425,8 +425,8 @@ test('a caller abort whose reason carries a signal never gains exitSignal', asyn
   // A sweep aborts with the error that stopped it, which may carry a crash signal.
   const reason = Object.assign(new Error('sweep stopped'), { code: null, signal: 'SIGBUS' });
   const controller = new AbortController();
-  // Like execFile, settle only after the killed child closes, so the cancelled race wins
-  // and runOsascript sees the caller's own reason as the error.
+  // Like execFile when the child has already exited (the kill is a no-op), settle only on close,
+  // so the cancelled race wins and runOsascript sees the caller's own reason as the error.
   const execute = (_file, _args, { signal }) => new Promise((_, reject) => signal.addEventListener('abort', () => setTimeout(() => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), 10), { once: true }));
   const pending = inventoryCall.run({ signal: controller.signal }, () => runOsascript(['-e', sentinel], 1024, 1000, 'close Dia window', execute, 'close'));
   setTimeout(() => controller.abort(reason), 20);
