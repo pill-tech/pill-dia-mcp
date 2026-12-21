@@ -4,7 +4,7 @@ import { PassThrough } from 'node:stream';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { closeDiaWindow, getDiaInventory, runOsascript } from '../src/dia.js';
+import { closeDiaWindow, getDiaInventory, runOsascript, scriptFailureDetail } from '../src/dia.js';
 import { createInventoryReader } from '../src/inventory.js';
 import { createToolLogger, instrumentTools, logContext, safeLine } from '../src/toollog.js';
 import { scriptFailureMetadata } from '../src/osascript-metadata.js';
@@ -263,11 +263,11 @@ test('timed-out osascript failure keeps its own error without a stderr copy', as
   assert.equal(stderr.listenerCount('data'), 0);
 });
 
-function standInOsascript(t, stderr) {
+function standInOsascript(t, stderr, exit = 'exit 1') {
   const dir = mkdtempSync(join(tmpdir(), 'dia-osascript-stub-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   writeFileSync(join(dir, 'stderr.txt'), stderr);
-  writeFileSync(join(dir, 'osascript'), `#!/bin/sh\ncat "${join(dir, 'stderr.txt')}" >&2\nexit 1\n`);
+  writeFileSync(join(dir, 'osascript'), `#!/bin/sh\ncat "${join(dir, 'stderr.txt')}" >&2\n${exit}\n`);
   chmodSync(join(dir, 'osascript'), 0o755);
   const path = process.env.PATH, running = process.env.DIA_ASSUME_RUNNING;
   process.env.PATH = `${dir}:${path}`; process.env.DIA_ASSUME_RUNNING = '1';
@@ -291,13 +291,52 @@ test('wrapped JXA failure keeps bulk-to-walk evidence while stripping markers', 
   });
 });
 
-test('wrapped failure with only protocol lines falls back to the native error message', async t => {
+// execFile's own message is "Command failed: osascript -l JavaScript -e <the whole script>".
+const echoesScript = /Command failed|-l JavaScript|JSON\.stringify|tell application|DIA_SCRIPT_STEP|DIA_BULK_METADATA/;
+
+test('wrapped JXA failure with only protocol lines reports the exit code, never the script source', async t => {
   standInOsascript(t, 'DIA_SCRIPT_STEP:bulk_read\nDIA_BULK_METADATA:{"fallbackReason":"identity_changed","bulkRetrySkipped":true}\n');
   await assert.rejects(getDiaInventory(), error => {
-    // execFile's own message (command line and all) is the pre-existing fallback.
-    assert.match(error.message, /^Unable to read profile inventory through Dia scripting: Command failed: osascript/);
+    assert.equal(error.message, 'Unable to read profile inventory through Dia scripting: osascript exited with code 1 without an error message');
+    assert.doesNotMatch(error.message, echoesScript);
+    assert.equal(error.exitCode, 1); assert.equal(error.signal, null); assert.equal(error.step, 'bulk_read');
     assert.equal(error.fallbackReason, 'identity_changed'); assert.equal(error.bulkRetrySkipped, true); return true;
   });
+});
+
+test('wrapped JXA failure ended by an outside SIGTERM reports the signal, never the script source', async t => {
+  standInOsascript(t, 'DIA_SCRIPT_STEP:bulk_read\n', 'kill -TERM $$');
+  await assert.rejects(getDiaInventory(), error => {
+    assert.equal(error.message, 'Unable to read profile inventory through Dia scripting: osascript was terminated by SIGTERM without an error message');
+    assert.doesNotMatch(error.message, echoesScript);
+    assert.equal(error.signal, 'SIGTERM'); assert.equal(error.exitCode, null); assert.equal(error.step, 'bulk_read'); return true;
+  });
+});
+
+test('wrapped AppleScript failure with only a step marker reports the exit code, never the script source', async t => {
+  standInOsascript(t, 'DIA_SCRIPT_STEP:find_window\n', 'exit 3');
+  await assert.rejects(closeDiaWindow('100'), error => {
+    assert.equal(error.message, 'Unable to close Dia window 100 through Dia scripting: osascript exited with code 3 without an error message');
+    assert.doesNotMatch(error.message, echoesScript);
+    assert.equal(error.exitCode, 3); assert.equal(error.step, 'find_window'); return true;
+  });
+});
+
+test('scriptFailureDetail keeps a native detail and non-exit messages, and never echoes a Command failed line', () => {
+  const exit = (props, message = 'Command failed: osascript -l JavaScript -e (() => { secret source })()\n') => Object.assign(new Error(message), { stderr: '' }, props);
+  assert.equal(scriptFailureDetail(exit({ code: 1 }), 'execution error: boom (-2700)'), 'execution error: boom (-2700)');
+  assert.equal(scriptFailureDetail(exit({ code: 1, signal: null })), 'osascript exited with code 1 without an error message');
+  assert.equal(scriptFailureDetail(exit({ code: null, signal: 'SIGSEGV' })), 'osascript was terminated by SIGSEGV without an error message');
+  // A spawn-path exit has its own short message, which is summarized the same way.
+  assert.equal(scriptFailureDetail(exit({ code: 2, signal: null }, 'Native command failed')), 'osascript exited with code 2 without an error message');
+  // An execFile exit message with no code or signal still never reaches the caller.
+  assert.equal(scriptFailureDetail(Object.assign(new Error('Command failed: osascript -e tell application id "x"'), {})), 'osascript failed without an error message');
+  assert.equal(scriptFailureDetail(exit({ code: 1, signal: 'not a signal; rm -rf' })), 'osascript exited with code 1 without an error message');
+  // Errors that are not a process exit keep their own message.
+  assert.equal(scriptFailureDetail(Object.assign(new Error('stdout maxBuffer length exceeded'), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', stderr: '' })), 'stdout maxBuffer length exceeded');
+  assert.equal(scriptFailureDetail(new Error('osascript timed out after 25000ms')), 'osascript timed out after 25000ms');
+  assert.equal(scriptFailureDetail(new Error('Dia read profile inventory returned invalid JSON: Unexpected token')), 'Dia read profile inventory returned invalid JSON: Unexpected token');
+  assert.equal(scriptFailureDetail('plain'), 'plain');
 });
 
 test('wrapped AppleScript failure message carries no step marker', async t => {

@@ -436,6 +436,19 @@ function parseJxaJson(stdout, operation) {
   }
 }
 
+// A non-zero exit's execFile message is "Command failed: osascript ... -e <the whole
+// script>" plus raw stderr. When the cleaned stderr says nothing (a crash or an outside
+// signal), report the exit itself instead of echoing the script source.
+export function scriptFailureDetail(error, detail) {
+  if (detail) return detail;
+  const message = error?.message || String(error);
+  const exited = typeof error?.stderr === 'string' && (Number.isInteger(error?.code) || typeof error?.signal === 'string');
+  if (!exited && !message.startsWith('Command failed:')) return message;
+  if (typeof error?.signal === 'string' && /^SIG[A-Z0-9]+$/.test(error.signal)) return `osascript was terminated by ${error.signal} without an error message`;
+  if (Number.isInteger(error?.code)) return `osascript exited with code ${error.code} without an error message`;
+  return 'osascript failed without an error message';
+}
+
 async function runJxa(source, operation, step = "other") {
   await assertDiaRunningForReads();
   try {
@@ -445,7 +458,7 @@ async function runJxa(source, operation, step = "other") {
     const parsed = parseJxaJson(stdout, operation);
     return step === 'bulk_read' ? Object.assign(parsed, inventoryFallbackMetadata(metadata)) : parsed;
   } catch (error) {
-    const detail = consumeProfileMetadata(error?.stderr)?.replaceAll(BULK_FALLBACK_MARKER, "").trim() || error?.message || String(error);
+    const detail = scriptFailureDetail(error, consumeProfileMetadata(error?.stderr)?.replaceAll(BULK_FALLBACK_MARKER, "").trim());
     const message = error.nativeCode === -1743 || error.errorNumber === -1743 ? automationDeniedMessage(operation) : `Unable to ${operation} through Dia scripting: ${detail}`;
     throw Object.assign(new Error(message), { ...wrappedScriptMetadata(error, step), bulkFallback: Boolean(error.bulkFallback || error?.stderr?.includes(BULK_FALLBACK_MARKER)) });
   }
@@ -458,7 +471,7 @@ async function runAppleScript(source, operation, step = "other") {
     if (stderr.trim()) throw new Error(stderr.trim());
     return stdout.trim();
   } catch (error) {
-    const detail = error?.stderr?.trim() || error?.message || String(error);
+    const detail = scriptFailureDetail(error, error?.stderr?.trim());
     throw Object.assign(new Error(error.errorNumber === -1743 ? automationDeniedMessage(operation) : `Unable to ${operation} through Dia scripting: ${detail}`), { ...wrappedScriptMetadata(error, step) });
   }
 }
