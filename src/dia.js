@@ -117,7 +117,7 @@ export async function runOsascript(args, maxBuffer, timeoutMs = OSASCRIPT_TIMEOU
       return false;
     }).join('\n');
   };
-  let timer, warmTimer, dispatch, dispatchedAt, detachMetadata = () => {};
+  let timer, warmTimer, dispatch, dispatchedMono, detachMetadata = () => {};
   let cancel;
   const cancelled = new Promise((_, reject) => {
     cancel = () => { controller.abort(signal.reason); reject(signal.reason); };
@@ -129,7 +129,7 @@ export async function runOsascript(args, maxBuffer, timeoutMs = OSASCRIPT_TIMEOU
     dispatch = tracker.start();
     const caller = inventoryCall.getStore()?.caller || (logContext.getStore()?.tool ? 'tool' : 'other');
     dispatch.props.caller = SCRIPT_CALLERS.has(caller) ? caller : 'other';
-    dispatchedAt = performance.now();
+    dispatchedMono = performance.now();
     timer = setTimeout(() => {
       // Reject first: nothing after this line can delay the caller.
       deadlineReject(Object.assign(new Error(osascriptTimeoutMessage(timeoutMs)), { deadline: true }));
@@ -167,7 +167,7 @@ export async function runOsascript(args, maxBuffer, timeoutMs = OSASCRIPT_TIMEOU
     emit("osascript", "osascript.call", { kind: "perf", ok: true, durationMs: Date.now() - started, props: { ...dispatch.props, ...bulk, exitCode: 0, step, ...killMetadata() } });
     return { ...result, ...bulk, stderr };
   } catch (error) {
-    const rejectedAt = Date.now(), rejectedMono = performance.now();
+    const rejectedWall = Date.now(), rejectedMono = performance.now();
     // Parse step and bulk metadata, then keep their protocol lines out of the
     // stderr that callers wrap into user-facing messages.
     const cleanedStderr = consumeMetadata(error?.stderr);
@@ -175,7 +175,7 @@ export async function runOsascript(args, maxBuffer, timeoutMs = OSASCRIPT_TIMEOU
     // A maxBuffer kill also sets killed; it is an output failure, not a timeout.
     const timedOut = !signal?.aborted && error?.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' && (error?.deadline === true || error?.killed || error?.signal === "SIGKILL" || error?.name === "AbortError" || /osascript timed out/.test(error?.message || ""));
     const killPath = signal?.aborted ? 'abort' : timedOut ? 'exec_timeout' : null;
-    const kill = killMetadata({ killPath, killLagMs: timedOut ? deadlineLagMs(dispatchedAt, rejectedMono, timeoutMs) : null });
+    const kill = killMetadata({ killPath, killLagMs: timedOut ? deadlineLagMs(dispatchedMono, rejectedMono, timeoutMs) : null });
     const metadata = { ...scriptFailureMetadata(source, step, timedOut), ...bulk, ...(timedOut || signal?.aborted ? inventoryCounts() : {}), ...kill };
     // Our deadline does not wait for the killed child, so the signal is the one it was sent.
     if (error?.deadline === true) metadata.signal = 'SIGKILL';
@@ -187,7 +187,7 @@ export async function runOsascript(args, maxBuffer, timeoutMs = OSASCRIPT_TIMEOU
       ? Object.assign(new Error(osascriptTimeoutMessage(timeoutMs)), { bulkFallback: sawBulkFallback || Boolean(error?.stderr?.includes(BULK_FALLBACK_MARKER)) })
       : error;
     // Lets inventory.read measure the time from this rejection to its own result.
-    if (kill.killPath === 'exec_timeout' && failure && typeof failure === 'object') failure.osascriptRejectedAt = rejectedAt;
+    if (kill.killPath === 'exec_timeout' && failure && typeof failure === 'object') failure.osascriptRejectedAt = rejectedWall;
     if (!signal?.aborted && !timedOut && typeof cleanedStderr === 'string' && failure && typeof failure === 'object') failure.stderr = cleanedStderr;
     // Not enumerable, so it never spreads into logged or wrapped metadata.
     // A caller abort can reject with its own reason object (the cancelled race),

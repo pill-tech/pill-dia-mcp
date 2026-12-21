@@ -162,6 +162,27 @@ test('a wedged fake child rejects at the deadline; streamed bulk fallback, step 
   assert.deepEqual(unhandled, []);
 });
 
+// Pins the clock wiring: dispatch and rejection must both read performance.now().
+// A one-sided regression to Date.now() would clamp to 0 (or overflow) and miss 5.
+test('killLagMs is measured between monotonic dispatch and rejection readings', async t => {
+  const f = trackerFixture(t), w = wedged();
+  let mono = 1000;
+  t.mock.method(performance, 'now', () => mono);
+  const running = capture(() => runOsascript([], 1024, 100, 'read profile inventory', () => {
+    // Dispatch has read the clock; the wedged child runs 105 ms on it before the real 100 ms deadline fires.
+    mono = 1105;
+    return w.promise;
+  }, 'bulk_read', f.tracker));
+  const { lines, error } = await running;
+  const line = lines.find(row => row.name === 'osascript.call');
+  assert.equal(line.props.killPath, 'exec_timeout');
+  assert.equal(line.props.killLagMs, 5);
+  assert.equal(error.killLagMs, 5);
+  // osascriptRejectedAt stays on the wall clock that inventory.read's now() compares it with.
+  assert.ok(error.osascriptRejectedAt > 1e12, String(error.osascriptRejectedAt));
+  w.release(new Error('child gone'));
+});
+
 test('caller abort before the deadline logs abort without a lag', async t => {
   const f = trackerFixture(t), w = wedged(), controller = new AbortController();
   const running = capture(() => inventoryCall.run({ signal: controller.signal, caller: 'tool' }, () =>
