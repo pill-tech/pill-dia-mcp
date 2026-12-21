@@ -1181,11 +1181,13 @@ for (const failure of ['native profile tab create fails', 'profile tab target ne
 
 // #94 R2: the focus guard's settle starts when the native profile tab create
 // returns; the same 250 ms settle, after-read and single restore follow.
-function focusBridge(t, { failure, hook = true } = {}) {
+function focusBridge(t, { failure, hook = true, focusTab } = {}) {
   const f = fixture(t, { nativeUrl: 'seed' });
   const handlers = new Map(), order = [];
-  let restoredSignal;
+  let restoredSignal, afterReadSignal, releaseFocus;
   f.restoredOnce = new Promise(resolve => restoredSignal = resolve);
+  const afterRead = new Promise(resolve => afterReadSignal = resolve);
+  const focusGate = new Promise(resolve => releaseFocus = resolve);
   f.reads = 0; f.restored = 0;
   createBridge({ logger: () => {}, toolTimeoutMs: 10_000,
     server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) },
@@ -1193,9 +1195,16 @@ function focusBridge(t, { failure, hook = true } = {}) {
     windows: f.registry, readInventory: f.readInventory,
     dia: { frontmostApp: async () => {
       f.reads++; order.push(`read${f.reads}`);
+      if (f.reads === 2) afterReadSignal();
       return f.reads === 1 ? { name: failure === 'dia was frontmost' ? 'Dia' : 'Editor', bundleId: failure === 'dia was frontmost' ? 'company.thebrowser.dia' : 'com.example.editor', pid: 1 }
         : { name: 'Dia', bundleId: 'company.thebrowser.dia', pid: 2 };
     }, activateApp: async pid => { assert.equal(pid, 1); f.restored++; order.push('restore'); restoredSignal(); },
+    focusDiaTab: async tabId => {
+      order.push('focusStart');
+      if (focusTab === 'in flight') await focusGate;
+      order.push('focusDone');
+      return { tabId, profile: 'Alpha', windowId: 'owner', focused: true };
+    },
     closeDiaWindow: async id => { order.push(`closeWindow:${id}`); return f.deps.closeDiaWindow(id); } },
     cdp: { getBrowserTargets: f.targets, getWindowForTarget: f.deps.getWindowForTarget, createWindowTarget: f.deps.createWindowTarget,
       closeTarget: async id => { order.push(`closeTarget:${id}`); return f.deps.closeTarget(id); } },
@@ -1210,6 +1219,22 @@ function focusBridge(t, { failure, hook = true } = {}) {
         targets: async () => failure === 'profile target never unique' ? [] : [{ targetId: 'new-target', url: seed, type: 'page' }],
         navigate: async () => {
           order.push('navigate');
+          if (focusTab === 'during create') {
+            // A dia_tab_focus that returns between the native create and the after-read.
+            await f.focus();
+            await afterRead;
+            await new Promise(resolve => setImmediate(resolve));
+            order.push('navigated');
+            return {};
+          }
+          if (focusTab === 'in flight') {
+            f.focusing = f.focus();
+            await afterRead;
+            await new Promise(resolve => setImmediate(resolve));
+            releaseFocus();
+            order.push('navigated');
+            return {};
+          }
           // With the settle started at the native create, the restore lands while
           // navigation is still running; without it this waits out the cap.
           await Promise.race([f.restoredOnce, new Promise(resolve => setTimeout(resolve, hook ? 2000 : 0))]);
@@ -1223,6 +1248,7 @@ function focusBridge(t, { failure, hook = true } = {}) {
   });
   f.order = order;
   f.call = () => handlers.get('dia_window_create')({ profileName: 'Alpha', url: 'https://example.test/' });
+  f.focus = () => handlers.get('dia_tab_focus')({ tabId: 'owner-tab' });
   return f;
 }
 
@@ -1235,6 +1261,29 @@ test('focus guard settle starts at the native create and restores once while nav
   assert.equal(f.reads, 2);
   assert.ok(f.order.indexOf('restore') < f.order.indexOf('navigated'), f.order.join(' > '));
   assert.ok(f.order.indexOf('nativeCreate') < f.order.indexOf('read2'), f.order.join(' > '));
+});
+
+// Review 1 #7: a dia_tab_focus that overlaps a create's guard put Dia in front on
+// purpose, so the guard's after-check must not hand focus back to the old app.
+for (const focusTab of ['during create', 'in flight']) test(`focus guard leaves an intentional dia_tab_focus in front: ${focusTab}`, async t => {
+  const f = focusBridge(t, { focusTab });
+  const result = await f.call();
+  assert.ok(!result.isError, JSON.stringify(result));
+  assert.equal(JSON.parse(result.content[0].text).focusRestored, false);
+  assert.equal(f.restored, 0, f.order.join(' > '));
+  assert.equal(f.reads, 2, 'the after-read still runs');
+  if (f.focusing) assert.ok(!(await f.focusing).isError);
+  assert.ok(f.order.indexOf('focusStart') < f.order.indexOf('read2'), f.order.join(' > '));
+});
+
+test('a dia_tab_focus that returned before the create started does not stop the guard restoring a steal', async t => {
+  const f = focusBridge(t);
+  assert.ok(!(await f.focus()).isError);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  const result = await f.call();
+  assert.ok(!result.isError, JSON.stringify(result));
+  assert.equal(JSON.parse(result.content[0].text).focusRestored, true);
+  assert.equal(f.restored, 1);
 });
 
 test('a caller that never reports the native create still gets the guard after it returns', async t => {

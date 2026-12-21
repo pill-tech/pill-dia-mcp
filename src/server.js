@@ -38,9 +38,10 @@ import * as tabsDefaults from "./tabs.js";
 import { redactValue, safeErrorMessage } from "./redact.js";
 import { loadContextMemory, rememberProfileContexts } from "./context-memory.js";
 import { DETAILS, OWNER_FILTERS, pageBytes, shapeProfiles, shapeWindows } from "./listing.js";
+import { createFocusIntent } from "./focus-intent.js";
 
 export function createBridge({ owner = currentOwner(), runTool = fn => fn(), sharedResources = false, lazySweeps = false, logger = defaultLog, onToolCall = () => {}, gpuBurst, cdp = {}, dia = {}, windows = {}, tabs = {}, memoryStore, readInventory: readInventorySource = defaultReadInventory, creationLog = defaultCreationLog, sweepOptions = {}, resourceOptions = {}, lifecycleOptions = {}, listPageBytes, toolTimeoutMs = Number(process.env.DIA_TOOL_TIMEOUT_MS) || 90_000,
-  server = new McpServer({ name: "pill-dia-mcp", version: VERSION }) } = {}) {
+  focusIntent = createFocusIntent(), server = new McpServer({ name: "pill-dia-mcp", version: VERSION }) } = {}) {
   // Tests build many bridges with stubbed CDP; a real ps/footprint reader there would
   // only add noise, so they opt in by passing gpuBurst.
   const burst = gpuBurst !== undefined ? gpuBurst : process.env.NODE_TEST_CONTEXT ? null
@@ -396,7 +397,7 @@ loggedServer.tool("dia_profile_focus", "Switch the user's main Dia window to a p
   const id = windowId || mainWindowId(inventory, registry, { targets });
   if (!id) throw new Error("No identifiable user main window");
   await touchWindow(id, inventory);
-  return focusDiaProfile(profileName, id);
+  return focusIntent.run(() => focusDiaProfile(profileName, id));
 }, "dia_profile_focus"));
 
 loggedServer.tool("dia_tab_focus", "Focus a Dia tab (in any window, including agent windows) and bring Dia and its window to the front. Foregrounding: use only when a step needs real focus or the user (OAuth approval, 2FA, payment confirmation). To read a page's URL or text, use dia_page_state instead. focused is checked against the frontmost macOS app: it is true only when Dia is in front, the tab's window is its front window and the tab is selected. If focused is not true (see warning and frontmostApp), do not send desktop keystrokes or clicks. Dia may now open links from other apps in this window; check dia_page_state before acting after a human step.", { tabId: z.string().min(1) }, async ({ tabId }) => safely(async () => {
@@ -405,7 +406,7 @@ loggedServer.tool("dia_tab_focus", "Focus a Dia tab (in any window, including ag
   await touchNative(tabId, inventory);
   const profiles = new Set(inventory.flatMap(window => window.profiles).filter(profile => profile.tabs.some(tab => tab.id === tabId)).map(profile => profile.name));
   if (profiles.size === 1) setLogProfile([...profiles][0]);
-  return observed("tabs", "tab.focus", () => focusDiaTab(tabId), { ids: { tabId } }); }, "dia_tab_focus"));
+  return observed("tabs", "tab.focus", () => focusIntent.run(() => focusDiaTab(tabId)), { ids: { tabId } }); }, "dia_tab_focus"));
 
 loggedServer.tool("dia_tab_execute", "Execute JavaScript through Dia's supported AppleScript tab API. Prefer dia_evaluate for background CDP execution when the tab maps cleanly.", { tabId: z.string().min(1), javascript: z.string(), acknowledgeNavigation: acknowledgementParam }, async ({ tabId, javascript, acknowledgeNavigation }) => safely(async () => {
   const prepared = await prepareNativeTab(tabId);
@@ -430,6 +431,7 @@ async function readFrontmost(read) {
 
 async function keepFocus(fn) {
   let before = null;
+  const startedAt = focusIntent.now();
   const endBefore = startWindowPhase('focusGuardBefore');
   try { before = await readFrontmost('before'); }
   finally { endBefore(); }
@@ -446,7 +448,9 @@ async function keepFocus(fn) {
       await withinCall(sleep(250));
       const after = await readFrontmost('after');
       try {
-        if (isDiaApp(after)) { throwIfCancelled(); await withinCall(activateApp(before.pid)); return true; }
+        // A dia_tab_focus or dia_profile_focus that overlapped this create put Dia
+        // in front on purpose; restoring the old app would undo it.
+        if (isDiaApp(after) && !focusIntent.covers(startedAt)) { throwIfCancelled(); await withinCall(activateApp(before.pid)); return true; }
       } catch (_) { throwIfCancelled(); }
       return false;
     })();

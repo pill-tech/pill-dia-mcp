@@ -569,12 +569,14 @@ function quoteAppleScriptString(value) {
 // activate Dia itself. Every call is guarded: Dia's dictionary may lack one, and
 // the lookup tests run this source in a sandbox without ObjC.
 //
-// Window, profile and tab specifiers from the lookup are positional
-// (Dia.windows[i]...). focus() brings its window forward, which reorders Dia's
-// windows, so after it a positional specifier names whichever window now sits at
-// that index: the user's. The caller therefore records the window id and profile
-// name before focus() (jxaCaptureFocusTarget), and everything after it resolves
-// the window again by that id.
+// A positional specifier (Dia.windows[i]...) names whichever window sits at
+// index i when it is used. focus() brings its window forward, an un-minimize can
+// reorder windows asynchronously and the user can click another window at any
+// time, so a positional specifier can drift onto the user's window. The tab
+// lookup therefore anchors its window by id (diaWindowById) before resolving the
+// profile and tab under it, and the focus scripts record the window id and
+// profile name before focus() (jxaCaptureFocusTarget) and resolve the window
+// again by that id after it.
 const JXA_WINDOW_BY_ID = `
 function diaWindowById(id, fallback) {
   if (id !== null) {
@@ -584,11 +586,39 @@ function diaWindowById(id, fallback) {
   return fallback;
 }`;
 
+// Resolves tab wanted under one (id-anchored) window: only at the given profile
+// and tab offsets when there are any (the caller's own walk covers a miss), else
+// by the window's own bulk [profile][tab] id read, else by walking it. Every
+// match is checked by id, since offsets can move.
+const JXA_TAB_IN_WINDOW = `
+function diaTabIn(win, wanted, pi, ti) {
+  const at = (pi, ti) => {
+    try { const p = win.profiles[pi], t = p.tabs[ti]; if (String(t.id()) === wanted) return { window: win, profile: p, tab: t }; } catch (_) {}
+    return null;
+  };
+  if (pi !== undefined) return at(pi, ti);
+  try {
+    const ids = win.profiles.tabs.id();
+    if (Array.isArray(ids)) for (let pi = 0; pi < ids.length; pi++) {
+      if (!Array.isArray(ids[pi])) continue;
+      for (let ti = 0; ti < ids[pi].length; ti++) if (String(ids[pi][ti]) === wanted) { const match = at(pi, ti); if (match) return match; }
+    }
+  } catch (_) {}
+  try {
+    const profiles = win.profiles();
+    for (let pi = 0; pi < profiles.length; pi++) {
+      const tabs = profiles[pi].tabs();
+      for (let ti = 0; ti < tabs.length; ti++) if (String(tabs[ti].id()) === wanted) return at(pi, ti) || { window: win, profile: profiles[pi], tab: tabs[ti] };
+    }
+  } catch (_) {}
+  return null;
+}`;
+
 // Records the target window's id and profile name, then un-minimizes the window.
 // Un-minimizing can itself reorder Dia's windows; reports whether it did anything
 // so the caller can resolve its specifiers again before focus().
 function jxaCaptureFocusTarget(windowExpr, profileExpr) {
-  return `${JXA_WINDOW_BY_ID}
+  return `
 let targetWindowId = null;
 try { targetWindowId = String(${windowExpr}.id()); } catch (_) {}
 const profileName = String(${profileExpr}.name());
@@ -634,13 +664,16 @@ export async function verifyDiaFocus(native, { kind = "tab", frontmost = frontmo
     try { return await withinCall(frontmost()); } catch (_) { throwIfCancelled(); return null; }
   };
   const diaPid = Number.isSafeInteger(native?.diaPid) && native.diaPid > 0 ? native.diaPid : null;
-  const deadline = now() + timeoutMs;
+  const start = now(), deadline = start + timeoutMs;
   let front = await read(), retried = false, polls = 0;
   while (frontmost && !isDiaApp(front)) {
     if (now() >= deadline) break;
     // macOS activates apps asynchronously, so Dia usually comes forward within a
     // poll or two. Only then pay for one more activation (an osascript start).
-    if (!retried && polls >= FOCUS_RETRY_AFTER_POLLS && diaPid !== null && activate) {
+    // Under load a single frontmost read can outlast those polls (the JXA
+    // fallback takes ~275 ms), so the same wait measured in time also counts.
+    const waited = polls >= FOCUS_RETRY_AFTER_POLLS || now() - start >= FOCUS_RETRY_AFTER_POLLS * intervalMs;
+    if (!retried && waited && diaPid !== null && activate) {
       retried = true;
       try { await withinCall(activate(diaPid)); } catch (_) { throwIfCancelled(); }
     }
@@ -681,6 +714,7 @@ export async function focusDiaProfile(profileName, windowId, { run = runJxa, fro
   const source = `
 const Dia = Application(${quoteAppleScriptString(DIA_BUNDLE_ID)});
 ${JXA_STEP}
+${JXA_WINDOW_BY_ID}
 scriptStep("find_window");
 const wantedWindow = ${quoteAppleScriptString(windowId || "")};
 const w = wantedWindow ? Dia.windows().find(x => String(x.id()) === wantedWindow) : Dia.windows()[0];
@@ -731,20 +765,26 @@ try {
 } catch (_) {}
 scriptStep("find_tab");
 if (bulkRead && !position) throw new Error("Unknown Dia tab: " + wanted);
+// Anchor the window by id before resolving the profile and tab under it, so a
+// window reorder after this lookup cannot move found onto another window. A tab
+// or window may also move between the bulk read and resolving its offsets.
+const anchored = w => { let id = null; try { id = String(w.id()); } catch (_) {} return diaWindowById(id, w); };
 if (position) {
   try {
     const [wi, pi, ti] = position;
-    const w = Dia.windows[wi], p = w.profiles[pi], t = p.tabs[ti];
-    // A tab or window may move between the bulk read and resolving its offsets.
-    if (String(t.id()) === wanted) found = { window: w, profile: p, tab: t };
+    found = diaTabIn(anchored(Dia.windows[wi]), wanted, pi, ti);
   } catch (_) {}
 }
 if (!found) {
   walk: for (const w of Dia.windows()) {
-    for (const p of w.profiles()) {
-      for (const t of p.tabs()) {
-        if (String(t.id()) === wanted) {
-          found = { window: w, profile: p, tab: t };
+    const profiles = w.profiles();
+    for (let pi = 0; pi < profiles.length; pi++) {
+      const tabs = profiles[pi].tabs();
+      for (let ti = 0; ti < tabs.length; ti++) {
+        if (String(tabs[ti].id()) === wanted) {
+          // Without a usable window id the walk's own specifiers are the best there is.
+          const anchor = anchored(w);
+          found = (anchor !== w && diaTabIn(anchor, wanted, pi, ti)) || { window: w, profile: profiles[pi], tab: tabs[ti] };
           break walk;
         }
       }
@@ -752,6 +792,9 @@ if (!found) {
   }
 }
 if (!found) throw new Error("Unknown Dia tab: " + wanted);
+// Hoisted helpers, declared after the lookup so its bulk path reads top to bottom.
+${JXA_WINDOW_BY_ID}
+${JXA_TAB_IN_WINDOW}
 `;
 }
 
@@ -761,10 +804,7 @@ const Dia = Application(${quoteAppleScriptString(DIA_BUNDLE_ID)});
 ${diaTabLookupJxa(quoteAppleScriptString(tabId))}
 ${jxaCaptureFocusTarget("found.window", "found.profile")}
 if (unminimized) {
-  try {
-    const again = diaWindowById(targetWindowId, null);
-    if (again) walk: for (const p of again.profiles()) for (const t of p.tabs()) if (String(t.id()) === wanted) { found = { window: again, profile: p, tab: t }; break walk; }
-  } catch (_) {}
+  try { const again = diaWindowById(targetWindowId, null); const match = again && diaTabIn(again, wanted); if (match) found = match; } catch (_) {}
 }
 scriptStep("activate");
 found.tab.focus();

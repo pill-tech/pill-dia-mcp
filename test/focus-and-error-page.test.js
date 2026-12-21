@@ -86,6 +86,27 @@ test("verifyDiaFocus: two missed polls trigger the single retry, before the dead
   assert.equal(short.mock.callCount(), 0);
 });
 
+test("verifyDiaFocus: slow frontmost reads still get the activation retry once the same wait has passed in time", async () => {
+  // Each read takes 275 ms (the JXA fallback under load): only one poll fits in
+  // the 500 ms deadline, so a poll count alone would never retry.
+  const c = clock(), order = [];
+  let activated = false;
+  const frontmost = async () => { order.push("read"); c.sleep(275); c.sleeps.pop(); return activated ? DIA : CHROME; };
+  const activate = mock.fn(async pid => { order.push("activate"); assert.equal(pid, 4242); activated = true; });
+  const result = await verifyDiaFocus({ windowIndex: 1, diaPid: 4242 }, { frontmost, activate, ...c });
+  assert.equal(result.focused, true);
+  assert.deepEqual(order, ["read", "activate", "read"]);
+  assert.deepEqual(c.sleeps, [50]);
+  // Still a single retry when Dia never comes forward.
+  const c2 = clock(), never = mock.fn(async () => {});
+  const missed = await verifyDiaFocus({ windowIndex: 1, diaPid: 4242 }, { frontmost: async () => { c2.sleep(275); c2.sleeps.pop(); return CHROME; }, activate: never, ...c2 });
+  assert.equal(missed.focused, false); assert.equal(never.mock.callCount(), 1);
+  // A first read that already passes the deadline leaves no time for a retry.
+  const c3 = clock(), late = mock.fn(async () => {});
+  await verifyDiaFocus({ windowIndex: 1, diaPid: 4242 }, { frontmost: async () => { c3.sleep(600); c3.sleeps.pop(); return CHROME; }, activate: late, ...c3 });
+  assert.equal(late.mock.callCount(), 0);
+});
+
 test("verifyDiaFocus: cancelling the tool interrupts an in-flight frontmost read or activation", async () => {
   const hang = () => new Promise(() => {});
   for (const stage of ["frontmost", "activate"]) {
@@ -202,7 +223,7 @@ test("focusDiaProfile activates Dia and returns verified focus for the window", 
 // tab specifiers under it) names whichever window is at index i at that moment,
 // so a window raised by focus() moves out from under it. Dia.windows.byId names
 // one window wherever it sits. Dia's dictionary makes index read-only.
-function multiWindowFixture({ focusRaises = true, indexWritable = false, minimized = false, unminimizeRaises = false } = {}) {
+function multiWindowFixture({ focusRaises = true, indexWritable = false, minimized = false, unminimizeRaises = false, raiseOnMinimizedRead = null, bulkPerWindow = false } = {}) {
   const calls = [];
   const USER = { id: "user-win", profile: "Personal", tabs: ["u1", "u2"], active: "u1", minimized: false };
   const AGENT = { id: "agent-win", profile: "pill.dev", tabs: ["a1", "a2"], active: "a1", minimized };
@@ -221,13 +242,20 @@ function multiWindowFixture({ focusRaises = true, indexWritable = false, minimiz
       focus: () => { const win = resolve(); calls.push(["profileFocus", win.id, win.profile]); if (focusRaises) raise(win, "focus"); },
       tabs: indexed(() => resolve().tabs.map((_, ti) => tabSpec(resolve, ti)), ti => tabSpec(resolve, ti)) };
     const spec = { id: () => resolve().id, activeTab: () => ({ id: () => resolve().active }),
-      profiles: indexed(() => [profile], pi => pi === 0 ? profile : undefined) };
+      profiles: indexed(() => [profile], pi => pi === 0 ? profile : undefined,
+        bulkPerWindow ? { tabs: { id: () => { calls.push(["windowBulkRead", resolve().id]); return [resolve().tabs.slice()]; } } } : {}) };
     Object.defineProperty(spec, "index", { get: () => () => order.indexOf(resolve()) + 1, set: value => {
       calls.push(["setIndex", resolve().id, value]);
       if (!indexWritable) throw new Error("Can't set index of window. Access not allowed.");
       if (value === 1) raise(resolve(), "index");
     } });
-    Object.defineProperty(spec, "minimized", { get: () => () => resolve().minimized, set: value => {
+    // raiseOnMinimizedRead stands in for a reorder that lands between the lookup
+    // and focus(): an async Genie un-minimize or the user clicking a window.
+    Object.defineProperty(spec, "minimized", { get: () => () => {
+      const win = resolve();
+      if (raiseOnMinimizedRead) { const target = order.find(w => w.id === raiseOnMinimizedRead); raiseOnMinimizedRead = null; raise(target, "concurrent"); }
+      return win.minimized;
+    }, set: value => {
       const win = resolve(); calls.push(["minimized", win.id, value]); win.minimized = value; if (!value && unminimizeRaises) raise(win, "unminimize");
     } });
     return spec;
@@ -296,6 +324,26 @@ test("focus un-minimizes the target window and finds its tab or profile again if
     assert.equal(profile.focused, true); assert.equal(profile.windowId, "agent-win");
     assert.deepEqual(j.order(), ["agent-win", "user-win"]);
   }
+});
+
+test("a window reorder between the tab lookup and focus() cannot move the focus onto the user's window", async () => {
+  // The agent window sits behind the user's at index 2 when the lookup resolves
+  // it; something raises it before focus(), so index 2 then names the user's window.
+  const j = multiWindowFixture({ focusRaises: true, raiseOnMinimizedRead: "agent-win" });
+  const result = await focusDiaTab("a2", { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() });
+  assert.deepEqual(j.calls.find(call => call[0] === "tabFocus"), ["tabFocus", "agent-win", "a2"]);
+  assert.equal(j.USER.active, "u1", "the user's window keeps its tab");
+  assert.equal(j.AGENT.active, "a2");
+  assert.equal(result.windowId, "agent-win"); assert.equal(result.profile, "pill.dev"); assert.equal(result.focused, true);
+  assert.ok(!j.calls.some(call => call[0] === "tabFocus" && call[1] === "user-win"), "nothing focuses a tab in the user's window");
+});
+
+test("the un-minimize re-find resolves the tab through the anchored window's own bulk id read", async () => {
+  const j = multiWindowFixture({ minimized: true, unminimizeRaises: true, bulkPerWindow: true });
+  const result = await focusDiaTab("a2", { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() });
+  assert.ok(j.calls.some(call => call[0] === "windowBulkRead" && call[1] === "agent-win"));
+  assert.deepEqual(j.calls.find(call => call[0] === "tabFocus"), ["tabFocus", "agent-win", "a2"]);
+  assert.equal(result.focused, true); assert.equal(result.windowId, "agent-win"); assert.equal(j.USER.active, "u1");
 });
 
 test("focus with an injected runner and no frontmost reader never reaches native macOS", async () => {
