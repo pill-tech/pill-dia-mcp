@@ -190,7 +190,9 @@ export async function runOsascript(args, maxBuffer, timeoutMs = OSASCRIPT_TIMEOU
     if (kill.killPath === 'exec_timeout' && failure && typeof failure === 'object') failure.osascriptRejectedAt = rejectedAt;
     if (!signal?.aborted && !timedOut && typeof cleanedStderr === 'string' && failure && typeof failure === 'object') failure.stderr = cleanedStderr;
     // Not enumerable, so it never spreads into logged or wrapped metadata.
-    if (failure === error && exitSignal) Object.defineProperty(failure, 'exitSignal', { value: exitSignal, configurable: true, writable: true });
+    // A caller abort can reject with its own reason object (the cancelled race),
+    // so failure === error alone does not exclude one that merely carries a .signal.
+    if (!signal?.aborted && failure === error && exitSignal) Object.defineProperty(failure, 'exitSignal', { value: exitSignal, configurable: true, writable: true });
     // An abort reason may be a primitive or null; only an object can carry metadata.
     const annotate = failure && typeof failure === 'object' ? () => Object.assign(failure, metadata) : () => {};
     annotate();

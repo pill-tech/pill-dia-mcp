@@ -353,7 +353,8 @@ test('wrapped AppleScript failure message carries no step marker', async t => {
 // must still name any other signal the child really died from.
 for (const name of ['SIGBUS', 'SIGILL', 'SIGTRAP', 'SIGHUP', 'SIGQUIT', 'SIGPIPE']) {
   test(`wrapped JXA failure ended by ${name} names it while the logged signal stays whitelisted`, async t => {
-    standInOsascript(t, 'DIA_SCRIPT_STEP:bulk_read\n', `kill -${name.slice(3)} $$`);
+    // ulimit -c 0: a host with a core limit and a file core_pattern must not drop core files here.
+    standInOsascript(t, 'DIA_SCRIPT_STEP:bulk_read\n', `ulimit -c 0; kill -${name.slice(3)} $$`);
     await assert.rejects(getDiaInventory(), error => {
       assert.equal(error.message, `Unable to read profile inventory through Dia scripting: osascript was terminated by ${name} without an error message`);
       assert.doesNotMatch(error.message, echoesScript);
@@ -363,7 +364,7 @@ for (const name of ['SIGBUS', 'SIGILL', 'SIGTRAP', 'SIGHUP', 'SIGQUIT', 'SIGPIPE
 }
 
 test('wrapped AppleScript failure ended by SIGBUS names it, never the script source', async t => {
-  standInOsascript(t, 'DIA_SCRIPT_STEP:find_window\n', 'kill -BUS $$');
+  standInOsascript(t, 'DIA_SCRIPT_STEP:find_window\n', 'ulimit -c 0; kill -BUS $$');
   await assert.rejects(closeDiaWindow('100'), error => {
     assert.equal(error.message, 'Unable to close Dia window 100 through Dia scripting: osascript was terminated by SIGBUS without an error message');
     assert.doesNotMatch(error.message, echoesScript);
@@ -408,7 +409,8 @@ test('wrappedScriptMetadata accepts a primitive or null abort reason', () => {
 });
 
 test('a primitive abort reason mid-call surfaces as a wrapped failure, not a TypeError', async t => {
-  standInOsascript(t, 'DIA_SCRIPT_STEP:bulk_read\n', 'sleep 5');
+  // exec: under dash the abort SIGKILL reaches only the shell, so a child sleep would hold the pipes open.
+  standInOsascript(t, 'DIA_SCRIPT_STEP:bulk_read\n', 'exec sleep 5');
   const controller = new AbortController();
   const pending = inventoryCall.run({ signal: controller.signal }, () => getDiaInventory());
   setTimeout(() => controller.abort('stopped by client'), 100);
@@ -416,5 +418,21 @@ test('a primitive abort reason mid-call surfaces as a wrapped failure, not a Typ
     assert.ok(!(error instanceof TypeError), error?.stack);
     assert.equal(error.message, 'Unable to read profile inventory through Dia scripting: stopped by client');
     assert.equal(error.step, 'bulk_read'); return true;
+  });
+});
+
+test('a caller abort whose reason carries a signal never gains exitSignal', async () => {
+  // A sweep aborts with the error that stopped it, which may carry a crash signal.
+  const reason = Object.assign(new Error('sweep stopped'), { code: null, signal: 'SIGBUS' });
+  const controller = new AbortController();
+  // Like execFile, settle only after the killed child closes, so the cancelled race wins
+  // and runOsascript sees the caller's own reason as the error.
+  const execute = (_file, _args, { signal }) => new Promise((_, reject) => signal.addEventListener('abort', () => setTimeout(() => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), 10), { once: true }));
+  const pending = inventoryCall.run({ signal: controller.signal }, () => runOsascript(['-e', sentinel], 1024, 1000, 'close Dia window', execute, 'close'));
+  setTimeout(() => controller.abort(reason), 20);
+  await assert.rejects(pending, error => {
+    assert.equal(error, reason);
+    assert.equal(error.exitSignal, undefined); assert.equal('exitSignal' in error, false);
+    assert.equal(error.killPath, 'abort'); return true;
   });
 });
