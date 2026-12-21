@@ -667,8 +667,9 @@ if (finalWindow) {
   try { const index = Number(finalWindow.index()); if (Number.isInteger(index)) windowIndex = index; } catch (_) {}
   ${tabCheck}
 } else if (targetWindowId !== null) {
-  // The target window closed mid-focus: it is not Dia's front window.
+  // The target window closed mid-focus: it is not Dia's front window, and its tab is not active.
   windowIndex = 0;
+  tabActive = false;
 }`;
 }
 
@@ -809,25 +810,33 @@ if (position) {
   } catch (_) {}
 }
 if (!found) {
-  walk: for (const w of Dia.windows()) {
-    const profiles = w.profiles();
-    for (let pi = 0; pi < profiles.length; pi++) {
-      const tabs = profiles[pi].tabs();
-      for (let ti = 0; ti < tabs.length; ti++) {
-        if (String(tabs[ti].id()) === wanted) {
-          let id = null;
-          try { id = String(w.id()); } catch (_) {}
-          // Without a usable window id the walk's own specifiers are the best there is.
-          if (id === null) { found = { window: w, profile: profiles[pi], tab: tabs[ti] }; break walk; }
-          // With one, never fall back to the walk's specifiers once the anchored window
-          // misses or is gone: they may already name another window. Keep walking instead.
-          const anchor = diaWindowById(id, null);
-          found = anchor ? diaTabIn(anchor, wanted, pi, ti) || diaTabIn(anchor, wanted) : null;
-          if (found) break walk;
-          anchoredMiss = true;
+  try {
+    walk: for (const w of Dia.windows()) {
+      const profiles = w.profiles();
+      for (let pi = 0; pi < profiles.length; pi++) {
+        const tabs = profiles[pi].tabs();
+        for (let ti = 0; ti < tabs.length; ti++) {
+          if (String(tabs[ti].id()) === wanted) {
+            let id = null;
+            try { id = String(w.id()); } catch (_) {}
+            // Without a usable window id the walk's own specifiers are the best there is.
+            if (id === null) { found = { window: w, profile: profiles[pi], tab: tabs[ti] }; break walk; }
+            // With one, never fall back to the walk's specifiers once the anchored window
+            // misses or is gone: they may already name another window. Keep walking instead.
+            const anchor = diaWindowById(id, null);
+            // The window closed: its captured tabs are stale, so move on to the next window.
+            if (!anchor) { anchoredMiss = true; continue walk; }
+            found = diaTabIn(anchor, wanted, pi, ti) || diaTabIn(anchor, wanted);
+            if (found) break walk;
+            anchoredMiss = true;
+          }
         }
       }
     }
+  } catch (error) {
+    // After a miss the windows changed under the walk, so its snapshot of
+    // Dia.windows() and their tabs can run past the end: that is the same race.
+    if (!anchoredMiss) throw error;
   }
 }
 // The retry message deliberately avoids toollog's tab_not_found pattern.

@@ -398,16 +398,28 @@ test("a reorder between the walk's id match and its anchor fails cleanly instead
 
 test("a window closing between the walk's id read and its anchor never falls back to the walk's positional specifiers", async () => {
   const lookups = [...tabActions, { name: "focusDiaTab", call: "tabFocus", invoke: (j, id) => focusDiaTab(id, { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() }) }];
-  for (const action of lookups) {
-    // The walk matches a2 and reads its window's id ("agent-win"); the window closes
-    // before diaWindowById resolves it. The tab is gone with it, but the windows
-    // changed under the lookup, so it fails with the retry message.
-    const j = multiWindowFixture({ focusRaises: false, globalBulk: false, raiseOn: { at: "windowId", id: "agent-win", window: "agent-win", close: true } });
-    await assert.rejects(action.invoke(j, "a2"), /^Error: Dia windows changed during lookup for tab a2; retry$/);
-    assert.deepEqual(j.calls.filter(call => call[0] === "close"), [["close", "agent-win"]], "the window closed mid-walk");
-    assert.ok(!j.calls.some(call => call[0] === action.call), `${action.name} acted on nothing`);
-    assert.ok(!j.calls.some(call => call[1] === "user-win"), "nothing touches the user's window");
-    assert.deepEqual(j.USER.tabs, ["u1", "u2"]); assert.equal(j.USER.active, "u1");
+  // The walk matches the tab and reads its window's id ("agent-win"); the window
+  // closes before diaWindowById resolves it. The tab is gone with it, but the
+  // windows changed under the lookup, so it fails with the retry message whatever
+  // is left of the walk's stale snapshot.
+  const shapes = [
+    // S1: the agent window is last and the match is its last tab.
+    { name: "S1 [user, agent] a2", tab: "a2", agentInFront: false },
+    // S2: the agent window is in front. On 743fee5 the walk's positional window 0
+    // then named the user's window, and the action landed on the user's u2.
+    { name: "S2 [agent, user] a2", tab: "a2", agentInFront: true },
+    // S3: the match is not the window's last tab, so the walk's captured tabs run on.
+    { name: "S3 [user, agent] a1", tab: "a1", agentInFront: false }
+  ];
+  for (const shape of shapes) for (const action of lookups) {
+    const j = multiWindowFixture({ focusRaises: false, globalBulk: false, agentInFront: shape.agentInFront,
+      raiseOn: { at: "windowId", id: "agent-win", window: "agent-win", close: true } });
+    const label = `${action.name} ${shape.name}`;
+    await assert.rejects(action.invoke(j, shape.tab), new RegExp(`^Error: Dia windows changed during lookup for tab ${shape.tab}; retry$`), label);
+    assert.deepEqual(j.calls.filter(call => call[0] === "close"), [["close", "agent-win"]], `${label}: the window closed mid-walk`);
+    assert.ok(!j.calls.some(call => call[0] === action.call), `${label}: acted on nothing`);
+    assert.ok(!j.calls.some(call => call[1] === "user-win"), `${label}: nothing touches the user's window`);
+    assert.deepEqual(j.USER.tabs, ["u1", "u2"], label); assert.equal(j.USER.active, "u1", label);
   }
   // On the bulk path the anchor of a closed window is skipped, not passed on; the
   // walk then finds no such tab, which is a genuinely unknown tab.
@@ -437,9 +449,11 @@ test("focusDiaProfile without a window id: a front window that closes after its 
 });
 
 test("a target window that closes between focus() and the post-check is reported as not focused", async () => {
-  for (const focus of [
-    j => focusDiaTab("a2", { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() }),
-    j => focusDiaProfile("pill.dev", "agent-win", { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() })
+  for (const { focus, tabActive } of [
+    // The tab closed with its window, so it is not active either.
+    { focus: j => focusDiaTab("a2", { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() }), tabActive: false },
+    // A profile focus has no tab to check.
+    { focus: j => focusDiaProfile("pill.dev", "agent-win", { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() }), tabActive: true }
   ]) {
     const j = multiWindowFixture({ focusRaises: true, raiseOn: { at: "focus", window: "agent-win", close: true } });
     const result = await focus(j);
@@ -447,6 +461,7 @@ test("a target window that closes between focus() and the post-check is reported
     assert.equal(result.windowId, "agent-win"); assert.equal(result.profile, "pill.dev");
     assert.equal(result.appFrontmost, true);
     assert.equal(result.windowFrontmost, false); assert.equal(result.focused, false);
+    assert.equal(result.tabActive, tabActive);
     assert.match(result.warning, /this window did not become its front window/);
     assert.ok(!j.calls.some(call => call[1] === "user-win"), "nothing touches the user's window");
   }
