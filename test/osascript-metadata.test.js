@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { closeDiaWindow, getDiaInventory, runOsascript, scriptFailureDetail } from '../src/dia.js';
 import { createInventoryReader } from '../src/inventory.js';
 import { createToolLogger, instrumentTools, logContext, safeLine } from '../src/toollog.js';
-import { scriptFailureMetadata } from '../src/osascript-metadata.js';
+import { scriptFailureMetadata, wrappedScriptMetadata } from '../src/osascript-metadata.js';
+import { inventoryCall } from '../src/inventory-context.js';
 import { logReport } from '../src/log-report.js';
 
 const sentinel = 'PRIVATE_STDERR_SCRIPT_URL_COOKIE_SENTINEL';
@@ -345,5 +346,75 @@ test('wrapped AppleScript failure message carries no step marker', async t => {
     assert.match(error.message, /through Dia scripting: execution error: Dia got an error/);
     assert.doesNotMatch(error.message, /DIA_SCRIPT_STEP/);
     assert.equal(error.step, 'find_window'); assert.equal(error.errorNumber, -1728); assert.equal(error.errorClass, 'no_such_window'); return true;
+  });
+});
+
+// scriptFailureMetadata limits the logged signal to a fixed set; the exit summary
+// must still name any other signal the child really died from.
+for (const name of ['SIGBUS', 'SIGILL', 'SIGTRAP', 'SIGHUP', 'SIGQUIT', 'SIGPIPE']) {
+  test(`wrapped JXA failure ended by ${name} names it while the logged signal stays whitelisted`, async t => {
+    standInOsascript(t, 'DIA_SCRIPT_STEP:bulk_read\n', `kill -${name.slice(3)} $$`);
+    await assert.rejects(getDiaInventory(), error => {
+      assert.equal(error.message, `Unable to read profile inventory through Dia scripting: osascript was terminated by ${name} without an error message`);
+      assert.doesNotMatch(error.message, echoesScript);
+      assert.equal(error.signal, null); assert.equal(error.exitSignal, undefined); assert.equal(error.step, 'bulk_read'); return true;
+    });
+  });
+}
+
+test('wrapped AppleScript failure ended by SIGBUS names it, never the script source', async t => {
+  standInOsascript(t, 'DIA_SCRIPT_STEP:find_window\n', 'kill -BUS $$');
+  await assert.rejects(closeDiaWindow('100'), error => {
+    assert.equal(error.message, 'Unable to close Dia window 100 through Dia scripting: osascript was terminated by SIGBUS without an error message');
+    assert.doesNotMatch(error.message, echoesScript);
+    assert.equal(error.signal, null); assert.equal(error.step, 'find_window'); return true;
+  });
+});
+
+test('runOsascript keeps the raw exit signal out of logged and enumerable metadata', async () => {
+  const lines = [];
+  // The guarded spawn path rejects with this shape (src/dia.js spawn close handler).
+  const crash = Object.assign(new Error('Native command failed'), { code: null, signal: 'SIGBUS', killed: false, stdout: '', stderr: '' });
+  await logContext.run({ write: value => lines.push(safeLine(value)) }, async () => {
+    await assert.rejects(runOsascript(['-e', sentinel], 1024, 1000, 'close Dia window', async () => { throw crash; }, 'close'), error => {
+      assert.equal(error, crash);
+      assert.equal(error.signal, null); assert.equal(error.exitSignal, 'SIGBUS');
+      assert.equal(Object.keys(error).includes('exitSignal'), false);
+      assert.equal(scriptFailureDetail(error, ''), 'osascript was terminated by SIGBUS without an error message');
+      return true;
+    });
+  });
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0].props.signal, null); assert.equal('exitSignal' in lines[0].props, false);
+  assert.equal(JSON.stringify(lines).includes('SIGBUS'), false);
+});
+
+test('scriptFailureDetail prefers a valid raw exit signal and ignores an invalid one', () => {
+  const exit = props => Object.assign(new Error('Native command failed'), { stderr: '' }, props);
+  assert.equal(scriptFailureDetail(exit({ code: null, signal: null, exitSignal: 'SIGILL' })), 'osascript was terminated by SIGILL without an error message');
+  assert.equal(scriptFailureDetail(exit({ code: null, signal: 'SIGTERM', exitSignal: 'SIGTERM' })), 'osascript was terminated by SIGTERM without an error message');
+  assert.equal(scriptFailureDetail(exit({ code: 1, signal: null, exitSignal: 'not a signal; rm -rf' })), 'osascript exited with code 1 without an error message');
+  assert.equal(scriptFailureDetail(Object.assign(new Error('Command failed: osascript -e tell application id "x"'), { code: null, signal: null, exitSignal: 'bad' })), 'osascript failed without an error message');
+  // A spawn-path error with no code and no valid signal keeps its own short message.
+  assert.equal(scriptFailureDetail(exit({ code: null, signal: null, exitSignal: 'bad' })), 'Native command failed');
+});
+
+test('wrappedScriptMetadata accepts a primitive or null abort reason', () => {
+  for (const reason of ['stopped by client', 42, null, undefined, Symbol('abort')]) {
+    const metadata = wrappedScriptMetadata(reason, 'execute');
+    assert.equal(metadata.step, 'execute'); assert.equal(metadata.errorClass, 'other'); assert.equal(metadata.signal, null);
+    assert.equal('windowCount' in metadata, false); assert.equal('fallbackReason' in metadata, false);
+  }
+});
+
+test('a primitive abort reason mid-call surfaces as a wrapped failure, not a TypeError', async t => {
+  standInOsascript(t, 'DIA_SCRIPT_STEP:bulk_read\n', 'sleep 5');
+  const controller = new AbortController();
+  const pending = inventoryCall.run({ signal: controller.signal }, () => getDiaInventory());
+  setTimeout(() => controller.abort('stopped by client'), 100);
+  await assert.rejects(pending, error => {
+    assert.ok(!(error instanceof TypeError), error?.stack);
+    assert.equal(error.message, 'Unable to read profile inventory through Dia scripting: stopped by client');
+    assert.equal(error.step, 'bulk_read'); return true;
   });
 });

@@ -180,19 +180,26 @@ export async function runOsascript(args, maxBuffer, timeoutMs = OSASCRIPT_TIMEOU
     // Our deadline does not wait for the killed child, so the signal is the one it was sent.
     if (error?.deadline === true) metadata.signal = 'SIGKILL';
     if (bulk?.nativeCode === -1743) Object.assign(metadata, { ppid: process.ppid, execPath: process.execPath });
+    // metadata.signal keeps telemetry to a fixed set. The exit summary still needs the
+    // signal a crash really ended with (SIGBUS, SIGILL, SIGTRAP, ...), so keep it apart.
+    const exitSignal = typeof error?.signal === 'string' && /^SIG[A-Z0-9]+$/.test(error.signal) ? error.signal : null;
     const failure = signal?.aborted ? signal.reason : timedOut
       ? Object.assign(new Error(osascriptTimeoutMessage(timeoutMs)), { bulkFallback: sawBulkFallback || Boolean(error?.stderr?.includes(BULK_FALLBACK_MARKER)) })
       : error;
     // Lets inventory.read measure the time from this rejection to its own result.
     if (kill.killPath === 'exec_timeout' && failure && typeof failure === 'object') failure.osascriptRejectedAt = rejectedAt;
     if (!signal?.aborted && !timedOut && typeof cleanedStderr === 'string' && failure && typeof failure === 'object') failure.stderr = cleanedStderr;
-    Object.assign(failure, metadata);
+    // Not enumerable, so it never spreads into logged or wrapped metadata.
+    if (failure === error && exitSignal) Object.defineProperty(failure, 'exitSignal', { value: exitSignal, configurable: true, writable: true });
+    // An abort reason may be a primitive or null; only an object can carry metadata.
+    const annotate = failure && typeof failure === 'object' ? () => Object.assign(failure, metadata) : () => {};
+    annotate();
     // execFile's message echoes the entire JXA source, including lookup errors
     // that did not occur. Only stderr describes the native failure.
-    const diagnostic = Object.assign(new Error(typeof cleanedStderr === 'string' ? cleanedStderr : failure.message), metadata);
+    const diagnostic = Object.assign(new Error(typeof cleanedStderr === 'string' ? cleanedStderr : failure?.message ?? String(failure)), metadata);
     Object.assign(metadata, errorProps(diagnostic));
     if (metadata.errorClass === 'other') Object.assign(metadata, { errorName: error?.name ?? null, errorCode: error?.code ?? null });
-    Object.assign(failure, metadata);
+    annotate();
     Object.assign(diagnostic, metadata);
     emit("osascript", "osascript.call", { ok: false, durationMs: Date.now() - started, error: { tag: errorTag(diagnostic) }, props: { ...dispatch?.props, ...metadata } });
     if (timedOut && operation !== "read profile inventory") logInventory({ durationMs: Date.now() - started, event: "timeout", recovered: false, ...metadata, causeErrorClass: metadata.errorClass });
@@ -442,9 +449,11 @@ function parseJxaJson(stdout, operation) {
 export function scriptFailureDetail(error, detail) {
   if (detail) return detail;
   const message = error?.message || String(error);
-  const exited = typeof error?.stderr === 'string' && (Number.isInteger(error?.code) || typeof error?.signal === 'string');
+  // exitSignal is the raw signal runOsascript saw; signal is limited to the logged set.
+  const signal = [error?.exitSignal, error?.signal].find(value => typeof value === 'string' && /^SIG[A-Z0-9]+$/.test(value));
+  const exited = typeof error?.stderr === 'string' && (Number.isInteger(error?.code) || typeof error?.signal === 'string' || Boolean(signal));
   if (!exited && !message.startsWith('Command failed:')) return message;
-  if (typeof error?.signal === 'string' && /^SIG[A-Z0-9]+$/.test(error.signal)) return `osascript was terminated by ${error.signal} without an error message`;
+  if (signal) return `osascript was terminated by ${signal} without an error message`;
   if (Number.isInteger(error?.code)) return `osascript exited with code ${error.code} without an error message`;
   return 'osascript failed without an error message';
 }
@@ -459,8 +468,8 @@ async function runJxa(source, operation, step = "other") {
     return step === 'bulk_read' ? Object.assign(parsed, inventoryFallbackMetadata(metadata)) : parsed;
   } catch (error) {
     const detail = scriptFailureDetail(error, consumeProfileMetadata(error?.stderr)?.replaceAll(BULK_FALLBACK_MARKER, "").trim());
-    const message = error.nativeCode === -1743 || error.errorNumber === -1743 ? automationDeniedMessage(operation) : `Unable to ${operation} through Dia scripting: ${detail}`;
-    throw Object.assign(new Error(message), { ...wrappedScriptMetadata(error, step), bulkFallback: Boolean(error.bulkFallback || error?.stderr?.includes(BULK_FALLBACK_MARKER)) });
+    const message = error?.nativeCode === -1743 || error?.errorNumber === -1743 ? automationDeniedMessage(operation) : `Unable to ${operation} through Dia scripting: ${detail}`;
+    throw Object.assign(new Error(message), { ...wrappedScriptMetadata(error, step), bulkFallback: Boolean(error?.bulkFallback || error?.stderr?.includes(BULK_FALLBACK_MARKER)) });
   }
 }
 
@@ -472,7 +481,7 @@ async function runAppleScript(source, operation, step = "other") {
     return stdout.trim();
   } catch (error) {
     const detail = scriptFailureDetail(error, error?.stderr?.trim());
-    throw Object.assign(new Error(error.errorNumber === -1743 ? automationDeniedMessage(operation) : `Unable to ${operation} through Dia scripting: ${detail}`), { ...wrappedScriptMetadata(error, step) });
+    throw Object.assign(new Error(error?.errorNumber === -1743 ? automationDeniedMessage(operation) : `Unable to ${operation} through Dia scripting: ${detail}`), { ...wrappedScriptMetadata(error, step) });
   }
 }
 

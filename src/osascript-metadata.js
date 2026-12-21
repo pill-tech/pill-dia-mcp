@@ -51,10 +51,12 @@ export function scriptFailureMetadata(error, step, timedOut = false) {
 }
 
 export function wrappedScriptMetadata(error, step) {
-  return { ...scriptFailureMetadata(error, error.step || step),
+  // A cancelled call rethrows its abort reason, which may be a primitive or null.
+  const object = error !== null && typeof error === 'object';
+  return { ...scriptFailureMetadata(error, error?.step || step),
     ...automationProcessMetadata(error),
-    ...(error && Object.hasOwn(error, 'fallbackReason') ? inventoryFallbackMetadata(error) : {}),
-    ...Object.fromEntries(['windowCount', 'tabCount'].filter(key => key in error).map(key => [key, error[key]])),
+    ...(object && Object.hasOwn(error, 'fallbackReason') ? inventoryFallbackMetadata(error) : {}),
+    ...(object ? Object.fromEntries(['windowCount', 'tabCount'].filter(key => key in error).map(key => [key, error[key]])) : {}),
     ...(Number.isFinite(error?.osascriptRejectedAt) ? { osascriptRejectedAt: error.osascriptRejectedAt } : {}) };
 }
 
