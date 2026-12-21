@@ -38,10 +38,10 @@ import * as tabsDefaults from "./tabs.js";
 import { redactValue, safeErrorMessage } from "./redact.js";
 import { loadContextMemory, rememberProfileContexts } from "./context-memory.js";
 import { DETAILS, OWNER_FILTERS, pageBytes, shapeProfiles, shapeWindows } from "./listing.js";
-import { createFocusIntent } from "./focus-intent.js";
+import { createFocusIntent, sharedFocusIntent } from "./focus-intent.js";
 
 export function createBridge({ owner = currentOwner(), runTool = fn => fn(), sharedResources = false, lazySweeps = false, logger = defaultLog, onToolCall = () => {}, gpuBurst, cdp = {}, dia = {}, windows = {}, tabs = {}, memoryStore, readInventory: readInventorySource = defaultReadInventory, creationLog = defaultCreationLog, sweepOptions = {}, resourceOptions = {}, lifecycleOptions = {}, listPageBytes, toolTimeoutMs = Number(process.env.DIA_TOOL_TIMEOUT_MS) || 90_000,
-  focusIntent = createFocusIntent(), server = new McpServer({ name: "pill-dia-mcp", version: VERSION }) } = {}) {
+  focusIntent: injectedFocusIntent, server = new McpServer({ name: "pill-dia-mcp", version: VERSION }) } = {}) {
   // Tests build many bridges with stubbed CDP; a real ps/footprint reader there would
   // only add noise, so they opt in by passing gpuBurst.
   const burst = gpuBurst !== undefined ? gpuBurst : process.env.NODE_TEST_CONTEXT ? null
@@ -54,6 +54,12 @@ export function createBridge({ owner = currentOwner(), runTool = fn => fn(), sha
   const { activateTarget, breakTargetHang, closeTargetViaBrowser, callTarget, closeDownloadSubscriptions, releaseDownloadSubscriptions, closeTarget, createWindowTarget, evaluateTarget, getBrowserContexts, getBrowserTargets, getSystemProcessInfo, getWindowForTarget, getVersion, navigateTarget, screenshotTarget, uploadFilesTarget, withStaleRetry } = { ...cdpDefaults, ...cdp };
   const { activateApp, closeDiaTab, closeDiaWindow, createDiaTab, describeDiaProfiles, executeDiaJavascript, findDiaProfileForTab, findDiaProfiles, focusDiaProfile, focusDiaTab, frontmostApp, getDiaActiveProfile, isDiaApp } = { ...diaDefaults, ...dia };
   const { pidAlive, reconcileAbandonedClosingWindows, assertWindowNotClosing, requestWindowClose, claimRecoveredWindow, closeRecoveredSeed, classifyWindows, mainWindowId, readRegistry, registerWindow, registerWindowIfAbsent, retainConflictedWindow, registerPendingWindow, unregisterPendingWindow, resolvePendingWindows, pendingAgentWindows, sessionWindowFor, sweepAgentWindows, unregisterWindow } = { ...windowsDefaults, ...windows };
+  // Every bridge in the process shares one focus intent per state dir, mirrored to
+  // disk for other processes. Unit tests without their own state dir keep an
+  // isolated in-memory one: no disk I/O and no cross-talk between parallel tests.
+  const focusIntent = injectedFocusIntent || (sweepOptions.dir || !process.env.NODE_TEST_CONTEXT
+    ? sharedFocusIntent({ dir: sweepOptions.dir || windowsDefaults.WINDOW_STATE_DIR, alive: sweepOptions.alive || pidAlive })
+    : createFocusIntent());
   const { createMappedTab: mapTab, pruneTabBindings, tabBindings } = { ...tabsDefaults, ...(owner.sessionId ? { tabBindings: new Map() } : {}), ...tabs };
   const tabHistory = createTabHistory();
   // The narrow create lookup talks to the same Dia as the default inventory reader;

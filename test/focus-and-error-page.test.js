@@ -14,7 +14,7 @@ const guardedExecFile = mock.fn(forbidNative);
 guardedExecFile[promisify.custom] = forbidNative;
 childProcess.execFile = guardedExecFile;
 syncBuiltinESMExports();
-const { focusDiaTab, focusDiaProfile, verifyDiaFocus, FOCUS_VERIFY_TIMEOUT_MS, FOCUS_RETRY_AFTER_POLLS } = await import("../src/dia.js");
+const { closeDiaTab, executeDiaJavascript, focusDiaTab, focusDiaProfile, verifyDiaFocus, FOCUS_VERIFY_TIMEOUT_MS, FOCUS_RETRY_AFTER_POLLS } = await import("../src/dia.js");
 const { inventoryCall } = await import("../src/inventory-context.js");
 const { createBridge } = await import("../src/server.js");
 const { createInventoryReader } = await import("../src/inventory.js");
@@ -223,27 +223,43 @@ test("focusDiaProfile activates Dia and returns verified focus for the window", 
 // tab specifiers under it) names whichever window is at index i at that moment,
 // so a window raised by focus() moves out from under it. Dia.windows.byId names
 // one window wherever it sits. Dia's dictionary makes index read-only.
-function multiWindowFixture({ focusRaises = true, indexWritable = false, minimized = false, unminimizeRaises = false, raiseOnMinimizedRead = null, bulkPerWindow = false } = {}) {
+// raiseOn: { at: "minimized" | "profileName" | "tabId", tab?, window } raises that
+// window once, the first time the script reads the named property (for tabId,
+// of that tab): a reorder landing mid-script, like an async Genie un-minimize or
+// the user clicking a window. globalBulk false removes Dia's bulk tab-id read,
+// so the lookup takes its walk.
+function multiWindowFixture({ focusRaises = true, indexWritable = false, minimized = false, unminimizeRaises = false, raiseOnMinimizedRead = null, bulkPerWindow = false,
+  raiseOn = raiseOnMinimizedRead ? { at: "minimized", window: raiseOnMinimizedRead } : null, globalBulk = true } = {}) {
   const calls = [];
   const USER = { id: "user-win", profile: "Personal", tabs: ["u1", "u2"], active: "u1", minimized: false };
   const AGENT = { id: "agent-win", profile: "pill.dev", tabs: ["a1", "a2"], active: "a1", minimized };
   let order = [USER, AGENT];
   const raise = (win, why) => { calls.push(["raise", win.id, why]); order = [win, ...order.filter(w => w !== win)]; };
+  const hook = (at, tab) => {
+    if (!raiseOn || raiseOn.at !== at || (raiseOn.tab && raiseOn.tab !== tab)) return;
+    const target = order.find(w => w.id === raiseOn.window); raiseOn = null; raise(target, "concurrent");
+  };
   const indexed = (list, at, extra = {}) => new Proxy(Object.assign(list, extra), {
     get: (target, key) => typeof key === "string" && /^\d+$/.test(key) ? at(Number(key)) : Reflect.get(target, key)
   });
   const tabSpec = (resolve, ti) => {
     const tab = () => { const win = resolve(), id = win.tabs[ti]; if (!id) throw new Error("Invalid index."); return { win, id }; };
-    return { id: () => tab().id, focus: () => { const { win, id } = tab(); calls.push(["tabFocus", win.id, id]); win.active = id; if (focusRaises) raise(win, "focus"); } };
+    return { id: () => { const { id } = tab(); hook("tabId", id); return id; },
+      title: () => `title ${tab().id}`, url: () => "about:blank",
+      close: () => { const { win, id } = tab(); calls.push(["tabClose", win.id, id]); win.tabs = win.tabs.filter(other => other !== id); },
+      execute: () => { const { win, id } = tab(); calls.push(["tabExecute", win.id, id]); return 42; },
+      focus: () => { const { win, id } = tab(); calls.push(["tabFocus", win.id, id]); win.active = id; if (focusRaises) raise(win, "focus"); } };
   };
   const windowSpec = resolveWindow => {
     const resolve = () => { const win = resolveWindow(); if (!win) throw new Error("Invalid index."); return win; };
-    const profile = { name: () => resolve().profile,
+    const profile = { name: () => { const name = resolve().profile; hook("profileName"); return name; },
       focus: () => { const win = resolve(); calls.push(["profileFocus", win.id, win.profile]); if (focusRaises) raise(win, "focus"); },
       tabs: indexed(() => resolve().tabs.map((_, ti) => tabSpec(resolve, ti)), ti => tabSpec(resolve, ti)) };
-    const spec = { id: () => resolve().id, activeTab: () => ({ id: () => resolve().active }),
-      profiles: indexed(() => [profile], pi => pi === 0 ? profile : undefined,
-        bulkPerWindow ? { tabs: { id: () => { calls.push(["windowBulkRead", resolve().id]); return [resolve().tabs.slice()]; } } } : {}) };
+    const profiles = indexed(() => [profile], pi => pi === 0 ? profile : undefined,
+      bulkPerWindow ? { tabs: { id: () => { calls.push(["windowBulkRead", resolve().id]); return [resolve().tabs.slice()]; } } } : {});
+    // A function's own name is read-only, so the bulk name read is defined, not assigned.
+    if (bulkPerWindow) Object.defineProperty(profiles, "name", { value: () => { calls.push(["windowProfileNames", resolve().id]); return [resolve().profile]; } });
+    const spec = { id: () => resolve().id, activeTab: () => ({ id: () => resolve().active }), profiles };
     Object.defineProperty(spec, "index", { get: () => () => order.indexOf(resolve()) + 1, set: value => {
       calls.push(["setIndex", resolve().id, value]);
       if (!indexWritable) throw new Error("Can't set index of window. Access not allowed.");
@@ -253,7 +269,7 @@ function multiWindowFixture({ focusRaises = true, indexWritable = false, minimiz
     // and focus(): an async Genie un-minimize or the user clicking a window.
     Object.defineProperty(spec, "minimized", { get: () => () => {
       const win = resolve();
-      if (raiseOnMinimizedRead) { const target = order.find(w => w.id === raiseOnMinimizedRead); raiseOnMinimizedRead = null; raise(target, "concurrent"); }
+      hook("minimized");
       return win.minimized;
     }, set: value => {
       const win = resolve(); calls.push(["minimized", win.id, value]); win.minimized = value; if (!value && unminimizeRaises) raise(win, "unminimize");
@@ -263,13 +279,13 @@ function multiWindowFixture({ focusRaises = true, indexWritable = false, minimiz
   const positional = i => windowSpec(() => order[i]);
   const windows = indexed(() => order.map((_, i) => positional(i)), positional, {
     byId: id => windowSpec(() => order.find(win => win.id === id)),
-    profiles: { tabs: { id: () => order.map(win => [win.tabs.slice()]) } }
+    ...(globalBulk ? { profiles: { tabs: { id: () => order.map(win => [win.tabs.slice()]) } } } : {})
   });
   const Dia = { windows, activate: () => calls.push(["activate"]) };
   const app = { isNil: () => false, processIdentifier: 4242, activateWithOptions: () => { calls.push(["appKit"]); return true; } };
   const context = { Application: () => Dia, console: { log: () => {} }, ObjC: { import: () => {} },
     $: { NSApplicationActivateIgnoringOtherApps: 2, NSRunningApplication: { runningApplicationsWithBundleIdentifier: () => ({ count: 1, objectAtIndex: () => app }) } } };
-  return { calls, USER, AGENT, order: () => order.map(win => win.id), run: async source => JSON.parse(runInNewContext(source, context)) };
+  return { calls, USER, AGENT, order: () => order.map(win => win.id), run: async source => JSON.parse(runInNewContext(source, context)), context };
 }
 
 for (const variant of [
@@ -344,6 +360,48 @@ test("the un-minimize re-find resolves the tab through the anchored window's own
   assert.ok(j.calls.some(call => call[0] === "windowBulkRead" && call[1] === "agent-win"));
   assert.deepEqual(j.calls.find(call => call[0] === "tabFocus"), ["tabFocus", "agent-win", "a2"]);
   assert.equal(result.focused, true); assert.equal(result.windowId, "agent-win"); assert.equal(j.USER.active, "u1");
+});
+
+// Close and execute act right after the lookup, so a reorder landing between the
+// two must not send the action to the tab at the same offsets in the user's window.
+const tabActions = [
+  { name: "closeDiaTab", call: "tabClose", invoke: (j, id) => closeDiaTab(id, { run: j.run }) },
+  { name: "executeDiaJavascript", call: "tabExecute", invoke: (j, id) => executeDiaJavascript(id, "1", {
+    run: async source => { const lines = []; const out = runInNewContext(source, { ...j.context, console: { log: line => lines.push(line) } }); return { ...JSON.parse(out), lines }; } }) }
+];
+for (const action of tabActions) for (const globalBulk of [true, false]) {
+  test(`${action.name}: a window reorder after the lookup cannot act on the user's window (${globalBulk ? "bulk read" : "walk"})`, async () => {
+    const j = multiWindowFixture({ focusRaises: false, globalBulk, raiseOn: { at: "profileName", window: "agent-win" } });
+    await action.invoke(j, "a2");
+    assert.deepEqual(j.calls.filter(call => call[0] === action.call), [[action.call, "agent-win", "a2"]]);
+    assert.ok(j.calls.some(call => call[0] === "raise" && call[2] === "concurrent"), "the reorder happened");
+    assert.deepEqual(j.USER.tabs, ["u1", "u2"], "the user's tabs are untouched");
+  });
+}
+
+test("a reorder between the walk's id match and its anchor fails cleanly instead of acting on stale specifiers", async () => {
+  for (const action of tabActions) {
+    // The walk matches a2 at window offset 2; the agent window is raised before the
+    // anchor reads that window's id, so offset 2 then names the user's window.
+    const j = multiWindowFixture({ focusRaises: false, globalBulk: false, raiseOn: { at: "tabId", tab: "a2", window: "agent-win" } });
+    await assert.rejects(action.invoke(j, "a2"), /Unknown Dia tab: a2/);
+    assert.ok(!j.calls.some(call => call[0] === action.call), `${action.name} acted on nothing`);
+    assert.deepEqual(j.USER.tabs, ["u1", "u2"]);
+  }
+});
+
+test("focusDiaProfile anchors its window and profile by id: a reorder before focus() cannot focus the user's window", async () => {
+  for (const bulkPerWindow of [false, true]) {
+    const j = multiWindowFixture({ focusRaises: true, bulkPerWindow, raiseOn: { at: "minimized", window: "agent-win" } });
+    const result = await focusDiaProfile("pill.dev", "agent-win", { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() });
+    assert.deepEqual(j.calls.filter(call => call[0] === "profileFocus"), [["profileFocus", "agent-win", "pill.dev"]]);
+    assert.equal(result.windowId, "agent-win"); assert.equal(result.profile, "pill.dev"); assert.equal(result.focused, true);
+    assert.equal(j.calls.some(call => call[0] === "windowProfileNames" && call[1] === "agent-win"), bulkPerWindow);
+  }
+  // An unknown profile in the anchored window is an error, not another window's profile.
+  const j = multiWindowFixture();
+  await assert.rejects(focusDiaProfile("Personal", "agent-win", { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() }), /Unknown Dia profile: Personal/);
+  assert.ok(!j.calls.some(call => call[0] === "profileFocus"));
 });
 
 test("focus with an injected runner and no frontmost reader never reaches native macOS", async () => {

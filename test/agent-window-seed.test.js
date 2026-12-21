@@ -14,6 +14,7 @@ import { createMappedTab } from '../src/tabs.js';
 import { createInventoryReader } from '../src/inventory.js';
 import { setImmediate as yieldEventLoop } from 'node:timers/promises';
 import { ownerContext } from '../src/session-owner.js';
+import { createFocusIntent } from '../src/focus-intent.js';
 
 const page = (id, url, profile = 'Alpha') => ({ id, profiles: [{ name: profile, tabs: [{ id: `${id}-tab`, url }] }] });
 function fixture(t, options = {}) {
@@ -1181,7 +1182,7 @@ for (const failure of ['native profile tab create fails', 'profile tab target ne
 
 // #94 R2: the focus guard's settle starts when the native profile tab create
 // returns; the same 250 ms settle, after-read and single restore follow.
-function focusBridge(t, { failure, hook = true, focusTab } = {}) {
+function focusBridge(t, { failure, hook = true, focusTab, sweep = isolatedSweep(), focusVia, otherProcess } = {}) {
   const f = fixture(t, { nativeUrl: 'seed' });
   const handlers = new Map(), order = [];
   let restoredSignal, afterReadSignal, releaseFocus;
@@ -1191,7 +1192,7 @@ function focusBridge(t, { failure, hook = true, focusTab } = {}) {
   f.reads = 0; f.restored = 0;
   createBridge({ logger: () => {}, toolTimeoutMs: 10_000,
     server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) },
-    sweepOptions: isolatedSweep(), lifecycleOptions: isolatedLifecycle(),
+    sweepOptions: sweep, lifecycleOptions: isolatedLifecycle(),
     windows: f.registry, readInventory: f.readInventory,
     dia: { frontmostApp: async () => {
       f.reads++; order.push(`read${f.reads}`);
@@ -1220,15 +1221,27 @@ function focusBridge(t, { failure, hook = true, focusTab } = {}) {
         navigate: async () => {
           order.push('navigate');
           if (focusTab === 'during create') {
-            // A dia_tab_focus that returns between the native create and the after-read.
-            await f.focus();
+            // A dia_tab_focus that returns between the native create and the after-read,
+            // in this bridge or (focusVia) another bridge of the same process.
+            await (focusVia || f).focus();
             await afterRead;
             await new Promise(resolve => setImmediate(resolve));
             order.push('navigated');
             return {};
           }
+          if (focusTab === 'other process') {
+            // Another live process's focus: only its marker file in the shared dir tells.
+            const other = createFocusIntent({ dir: sweep.dir, pid: process.ppid });
+            if (otherProcess === 'in flight') f.focusing = other.run(() => focusGate);
+            else await other.run(async () => ({ focused: true }));
+            await afterRead;
+            await new Promise(resolve => setImmediate(resolve));
+            releaseFocus();
+            order.push('navigated');
+            return {};
+          }
           if (focusTab === 'in flight') {
-            f.focusing = f.focus();
+            f.focusing = (focusVia || f).focus();
             await afterRead;
             await new Promise(resolve => setImmediate(resolve));
             releaseFocus();
@@ -1274,6 +1287,39 @@ for (const focusTab of ['during create', 'in flight']) test(`focus guard leaves 
   assert.equal(f.reads, 2, 'the after-read still runs');
   if (f.focusing) assert.ok(!(await f.focusing).isError);
   assert.ok(f.order.indexOf('focusStart') < f.order.indexOf('read2'), f.order.join(' > '));
+});
+
+// Review 1 P2-1: which app is in front is machine-wide, so a focus in another
+// bridge of this process, or in another process, must count as well.
+for (const focusTab of ['during create', 'in flight']) test(`a dia_tab_focus in another bridge sharing the state dir keeps Dia in front: ${focusTab}`, async t => {
+  const sweep = isolatedSweep();
+  const a = focusBridge(t, { sweep });
+  const b = focusBridge(t, { sweep, focusTab, focusVia: a });
+  const result = await b.call();
+  assert.ok(!result.isError, JSON.stringify(result));
+  assert.equal(JSON.parse(result.content[0].text).focusRestored, false);
+  assert.equal(b.restored, 0, b.order.join(' > '));
+  assert.equal(b.reads, 2);
+  if (b.focusing) assert.ok(!(await b.focusing).isError);
+  assert.ok(a.order.includes('focusDone'), 'bridge A ran the focus');
+});
+
+for (const otherProcess of ['returned', 'in flight']) test(`a focus in another live process keeps Dia in front through its marker file: ${otherProcess}`, async t => {
+  const f = focusBridge(t, { focusTab: 'other process', otherProcess });
+  const result = await f.call();
+  assert.ok(!result.isError, JSON.stringify(result));
+  assert.equal(JSON.parse(result.content[0].text).focusRestored, false);
+  assert.equal(f.restored, 0, f.order.join(' > '));
+  if (f.focusing) await f.focusing;
+});
+
+test('a focus in a bridge with its own state dir does not stop another bridge restoring a steal', async t => {
+  const a = focusBridge(t);
+  const b = focusBridge(t, { focusTab: 'during create', focusVia: a });
+  const result = await b.call();
+  assert.ok(!result.isError, JSON.stringify(result));
+  assert.equal(JSON.parse(result.content[0].text).focusRestored, true);
+  assert.equal(b.restored, 1);
 });
 
 test('a dia_tab_focus that returned before the create started does not stop the guard restoring a steal', async t => {

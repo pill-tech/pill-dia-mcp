@@ -608,8 +608,26 @@ function diaTabIn(win, wanted, pi, ti) {
     const profiles = win.profiles();
     for (let pi = 0; pi < profiles.length; pi++) {
       const tabs = profiles[pi].tabs();
-      for (let ti = 0; ti < tabs.length; ti++) if (String(tabs[ti].id()) === wanted) return at(pi, ti) || { window: win, profile: profiles[pi], tab: tabs[ti] };
+      // Only the specifiers resolved under win count: the walk's own may be positional.
+      for (let ti = 0; ti < tabs.length; ti++) if (String(tabs[ti].id()) === wanted) { const match = at(pi, ti); if (match) return match; }
     }
+  } catch (_) {}
+  return null;
+}`;
+
+// Resolves profile wanted under one (id-anchored) window: the window's bulk name
+// read gives its offset, else a walk does; only win.profiles[pi] is returned,
+// after a name check, never a specifier the walk built.
+const JXA_PROFILE_IN_WINDOW = `
+function diaProfileIn(win, wanted) {
+  const at = pi => { try { const p = win.profiles[pi]; if (String(p.name()) === wanted) return p; } catch (_) {} return null; };
+  try {
+    const names = win.profiles.name();
+    if (Array.isArray(names)) for (let pi = 0; pi < names.length; pi++) if (String(names[pi]) === wanted) { const match = at(pi); if (match) return match; }
+  } catch (_) {}
+  try {
+    const profiles = win.profiles();
+    for (let pi = 0; pi < profiles.length; pi++) if (String(profiles[pi].name()) === wanted) { const match = at(pi); if (match) return match; }
   } catch (_) {}
   return null;
 }`;
@@ -715,17 +733,22 @@ export async function focusDiaProfile(profileName, windowId, { run = runJxa, fro
 const Dia = Application(${quoteAppleScriptString(DIA_BUNDLE_ID)});
 ${JXA_STEP}
 ${JXA_WINDOW_BY_ID}
+${JXA_PROFILE_IN_WINDOW}
 scriptStep("find_window");
 const wantedWindow = ${quoteAppleScriptString(windowId || "")};
-const w = wantedWindow ? Dia.windows().find(x => String(x.id()) === wantedWindow) : Dia.windows()[0];
+// The window and the profile under it are anchored by window id, so a reorder
+// before focus() cannot move them onto another window.
+let w = null;
+if (wantedWindow) w = diaWindowById(wantedWindow, null);
+else { try { const first = Dia.windows[0]; let id = null; try { id = String(first.id()); } catch (_) {} w = diaWindowById(id, first); } catch (_) {} }
 if (!w) throw new Error("Unknown Dia window: " + wantedWindow);
 const wanted = ${quoteAppleScriptString(profileName)};
 scriptStep("find_profile");
-let profile = w.profiles().find(p => String(p.name()) === wanted);
+let profile = diaProfileIn(w, wanted);
 if (!profile) throw new Error("Unknown Dia profile: " + wanted);
 ${jxaCaptureFocusTarget("w", "profile")}
 if (unminimized) {
-  try { const again = diaWindowById(targetWindowId, null); const match = again && again.profiles().find(p => String(p.name()) === wanted); if (match) profile = match; } catch (_) {}
+  try { const again = diaWindowById(targetWindowId, null); const match = again && diaProfileIn(again, wanted); if (match) profile = match; } catch (_) {}
 }
 scriptStep("activate");
 profile.focus();
@@ -782,10 +805,13 @@ if (!found) {
       const tabs = profiles[pi].tabs();
       for (let ti = 0; ti < tabs.length; ti++) {
         if (String(tabs[ti].id()) === wanted) {
-          // Without a usable window id the walk's own specifiers are the best there is.
           const anchor = anchored(w);
-          found = (anchor !== w && diaTabIn(anchor, wanted, pi, ti)) || { window: w, profile: profiles[pi], tab: tabs[ti] };
-          break walk;
+          // Without a usable window id the walk's own specifiers are the best there is.
+          if (anchor === w) { found = { window: w, profile: profiles[pi], tab: tabs[ti] }; break walk; }
+          // With one, never fall back to the walk's specifiers once the anchored window
+          // misses: they may already name another window. Keep walking instead.
+          found = diaTabIn(anchor, wanted, pi, ti) || diaTabIn(anchor, wanted);
+          if (found) break walk;
         }
       }
     }
