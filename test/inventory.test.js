@@ -9,11 +9,14 @@ import { logInventory } from "../src/inventory-context.js";
 const inventory = [{ id: "w", name: "window", activeProfile: "Alpha", activeTabId: "native", profiles: [{ name: "Alpha", index: 1, tabs: [{ id: "native", title: "page", url: "https://example.test/", loading: false }] }] }];
 const target = { type: "page", targetId: "live", browserContextId: "alpha", url: "https://example.test/" };
 const timeout = () => new Error("Unable to read profile inventory through Dia scripting: osascript timed out after 15000ms");
+// What runJxa throws when JXA skipped its in-process identity retry for a slow first pass.
+const skippedIdentity = (overrides = {}) => Object.assign(new Error("Unable to read profile inventory through Dia scripting: execution error: Error: Error: bulk_failed:identity_changed (-2700)"),
+  { fallbackReason: "identity_changed", bulkRetried: false, nativeCode: null, bulkFirstMs: 23063, bulkRetrySkipped: true, step: "bulk_read", errorNumber: -2700, errorClass: "other" }, overrides);
 
 function readerFixture() {
   let time = 0, error, reads = 0;
   const logs = [], waits = [];
-  const read = createInventoryReader({ hotMs: 0, file: null, read: async () => { reads++; if (error) throw error; return inventory; }, now: () => time, wait: async ms => waits.push(ms), log: line => logs.push(line) });
+  const read = createInventoryReader({ hotMs: 0, file: null, read: async () => { reads++; const failure = typeof error === "function" ? error(reads) : error; if (failure) throw failure; return inventory; }, now: () => time, wait: async ms => waits.push(ms), log: line => logs.push(line) });
   return { read, logs, waits, reads: () => reads, time: v => time = v, fail: e => error = e };
 }
 
@@ -335,4 +338,90 @@ for (const reason of ['native_timeout', 'native_error', 'identity_changed']) tes
     const mapped = createMappedStateReader({ inventory: read, targets: async () => [target] });
     await assert.rejects(mapped.readMappedState({ mutation: true }), e => e === error);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("mutation read retries a skipped bulk identity change once after 100ms and logs the recovery", async () => {
+  const f = readerFixture(); const error = skippedIdentity(); f.fail(n => n === 1 ? error : null);
+  const result = await f.read({ retry: true, tool: "dia_tab_create" });
+  assert.deepEqual(result.inventory, inventory); assert.equal(result.inventoryStale, false);
+  assert.deepEqual(f.waits, [100]); assert.equal(f.reads(), 2);
+  assert.equal(f.logs.length, 1);
+  assert.deepEqual({ ...f.logs[0], durationMs: undefined }, { tool: "dia_tab_create", durationMs: undefined, event: "script_error", recovered: true, recovery: "retry",
+    step: "bulk_read", errorClass: "other", causeErrorClass: "other", errorName: "Error", errorCode: null });
+});
+
+test("timeout retry keeps its 2000ms back-off and timeout event", async () => {
+  const f = readerFixture(); f.fail(n => n === 1 ? timeout() : null);
+  await f.read({ retry: true });
+  assert.deepEqual(f.waits, [2000]); assert.equal(f.reads(), 2);
+  assert.deepEqual(f.logs.map(l => [l.event, l.recovered, l.recovery]), [["timeout", true, "retry"]]);
+});
+
+for (const [name, second, secondEvent] of [
+  ["skipped identity again", () => skippedIdentity({ bulkFirstMs: 9000 }), "script_error"],
+  ["timeout", timeout, "timeout"],
+  ["unskipped identity", () => skippedIdentity({ bulkRetried: true, bulkRetrySkipped: false }), "script_error"],
+  ["non-script failure", () => new Error("unrelated failure"), null]
+]) test(`skipped bulk identity retry exhaustion (${name}) logs each failure and throws the first error`, async () => {
+  const f = readerFixture(); const first = skippedIdentity(), retried = second(); f.fail(n => n === 1 ? first : retried);
+  await assert.rejects(f.read({ retry: true, tool: "dia_window_create" }), e => e === first);
+  assert.deepEqual(f.waits, [100]); assert.equal(f.reads(), 2);
+  assert.deepEqual(f.logs.map(l => [l.event, l.recovered, l.recovery]), [
+    ["script_error", false, "retry"], ...(secondEvent ? [[secondEvent, false, undefined]] : [])]);
+  assert.ok(f.logs.every(l => l.tool === "dia_window_create"));
+});
+
+for (const phase of ["wait", "second read"]) test(`cancellation during the skipped identity retry ${phase} logs the first failure once`, async () => {
+  const logs = [], waits = []; let reads = 0, reached;
+  const started = new Promise(resolve => reached = resolve);
+  const first = skippedIdentity(), controller = new AbortController(), reason = new Error("deadline");
+  const read = createInventoryReader({ hotMs: 0, file: null, log: line => logs.push(line),
+    wait: async ms => { waits.push(ms); if (phase === "wait") { reached(); return new Promise(() => {}); } },
+    read: async () => { if (++reads === 1) throw first; reached(); return new Promise(() => {}); } });
+  await inventoryCall.run({ tool: "dia_tab_create", signal: controller.signal }, async () => {
+    const running = read({ retry: true }); await started; controller.abort(reason);
+    await assert.rejects(running, e => e === reason);
+  });
+  assert.deepEqual(waits, [100]); assert.equal(reads, phase === "wait" ? 1 : 2);
+  assert.deepEqual(logs.map(l => [l.event, l.recovered, l.recovery]), [["script_error", false, "cancelled"]]);
+});
+
+for (const [name, error] of [
+  ["identity retried in JXA", skippedIdentity({ bulkRetried: true, bulkRetrySkipped: false })],
+  ["identity without skip flag", skippedIdentity({ bulkRetrySkipped: undefined })],
+  ["skip flag as string", skippedIdentity({ bulkRetrySkipped: "true" })],
+  ["native_timeout", skippedIdentity({ fallbackReason: "native_timeout", nativeCode: -1712 })],
+  ["native_error", skippedIdentity({ fallbackReason: "native_error", nativeCode: -1728 })],
+  ["automation_denied", skippedIdentity({ fallbackReason: "automation_denied", nativeCode: -1743 })],
+  ["unsupported_shape", skippedIdentity({ fallbackReason: "unsupported_shape", nativeCode: -1700 })]
+]) test(`mutation read does not retry ${name}`, async () => {
+  const f = readerFixture(); f.fail(error);
+  await assert.rejects(f.read({ retry: true }), e => e === error);
+  assert.deepEqual(f.waits, []); assert.equal(f.reads(), 1);
+  assert.deepEqual(f.logs.map(l => [l.event, l.recovered, l.recovery]), [["script_error", false, "none"]]);
+});
+
+test("read-only skipped bulk identity change recovers from the stale snapshot without retrying", async () => {
+  const f = readerFixture(); await f.read(); f.time(5000); f.fail(skippedIdentity());
+  const result = await f.read({ allowStale: true });
+  assert.equal(result.inventoryStale, true); assert.equal(result.inventoryAgeMs, 5000); assert.equal(result.inventoryTimeout, false);
+  assert.deepEqual(f.waits, []); assert.equal(f.reads(), 2);
+  assert.deepEqual(f.logs.map(l => [l.event, l.recovered, l.recovery]), [["script_error", true, "stale"]]);
+});
+
+test("read-only skipped bulk identity change without a snapshot fails without retrying", async () => {
+  const f = readerFixture(); const error = skippedIdentity(); f.fail(error);
+  await assert.rejects(f.read({ allowStale: true, retry: false }), e => e === error);
+  assert.deepEqual(f.waits, []); assert.equal(f.reads(), 1);
+});
+
+test("mapped mutation lookups retry a skipped bulk identity change; read-only lookups use the snapshot", async () => {
+  const f = readerFixture(); await f.read();
+  const state = createMappedStateReader({ inventory: f.read, targets: async () => [target], bindings: new Map() });
+  f.fail(n => n === 2 ? skippedIdentity() : null);
+  const mutated = await state.readMappedState({ mutation: true });
+  assert.equal(mutated.inventoryStale, false); assert.deepEqual(f.waits, [100]); assert.equal(f.reads(), 3);
+  f.fail(skippedIdentity());
+  const cached = await state.readMappedState();
+  assert.equal(cached.inventoryStale, true); assert.deepEqual(f.waits, [100]); assert.equal(f.reads(), 4);
 });

@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runOsascript } from '../src/dia.js';
+import { closeDiaWindow, getDiaInventory, runOsascript } from '../src/dia.js';
 import { createInventoryReader } from '../src/inventory.js';
 import { createToolLogger, instrumentTools, logContext, safeLine } from '../src/toollog.js';
 import { scriptFailureMetadata } from '../src/osascript-metadata.js';
@@ -221,4 +221,90 @@ test('bulk outer deadline preserves streamed fallback reason without waiting for
   await reached; t.mock.timers.tick(1101); await rejected;
   assert.equal(lines[0].props.fallbackReason, 'unsupported_shape'); assert.equal(lines[0].props.nativeCode, -1700);
   assert.equal(stderr.listenerCount('data'), 0);
+});
+
+const identityStderr = 'DIA_SCRIPT_STEP:bulk_read\nDIA_BULK_METADATA:{"fallbackReason":"identity_changed","bulkRetried":false,"nativeCode":null,"bulkFirstMs":23063,"bulkRetrySkipped":true}\nexecution error: Error: Error: bulk_failed:identity_changed (-2700)\n';
+const assertIdentityMetadata = error => {
+  assert.equal(error.step, 'bulk_read'); assert.equal(error.fallbackReason, 'identity_changed'); assert.equal(error.bulkRetried, false);
+  assert.equal(error.nativeCode, null); assert.equal(error.bulkFirstMs, 23063); assert.equal(error.bulkRetrySkipped, true);
+  assert.equal(error.errorNumber, -2700); assert.equal(error.errorClass, 'other');
+};
+
+test('failed osascript strips step and bulk markers from stderr but keeps their metadata', async () => {
+  const lines = [];
+  await logContext.run({ write: line => lines.push(safeLine(line)) }, () => assert.rejects(runOsascript([], 1024, 1000, 'read profile inventory',
+    async () => { throw Object.assign(new Error(sentinel), { code: 1, stderr: `DIA_PROFILE_METADATA:{"profile":"Alpha"}\nDIA_INVENTORY_BULK_TO_WALK\n${identityStderr}` }); }, 'bulk_read'), error => {
+    assertIdentityMetadata(error);
+    assert.equal(error.stderr, 'DIA_INVENTORY_BULK_TO_WALK\nexecution error: Error: Error: bulk_failed:identity_changed (-2700)\n');
+    return true;
+  }));
+  const props = lines.find(line => line.name === 'osascript.call').props;
+  assert.equal(props.step, 'bulk_read'); assert.equal(props.errorNumber, -2700); assert.equal(props.bulkRetrySkipped, true);
+});
+
+for (const [stderr, number, errorClass] of [['DIA_SCRIPT_STEP:close\nexecution error: Error: missing (-1728)\nDIA_SCRIPT_STEP:find_window', -1728, 'no_such_window'],
+  ['execution error: SyntaxError: bad\nDIA_BULK_METADATA:{"fallbackReason":null}\nexecution error: (-2700)', -2700, 'script_syntax']]) {
+  test(`failure classification reads stderr without trailing protocol lines (${number})`, async () => {
+    await assert.rejects(runOsascript([], 1024, 1000, 'close window', async () => { throw Object.assign(new Error(sentinel), { code: 1, stderr }); }, 'bulk_read'), error => {
+      assert.equal(error.errorNumber, number); assert.equal(error.errorClass, errorClass);
+      assert.doesNotMatch(error.stderr, /DIA_SCRIPT_STEP|DIA_BULK_METADATA/); return true;
+    });
+  });
+}
+
+test('timed-out osascript failure keeps its own error without a stderr copy', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const stderr = new PassThrough();
+  const execute = () => { const pending = new Promise(() => {}); pending.child = { stderr }; return pending; };
+  const timedOut = assert.rejects(runOsascript([], 1024, 100, 'read profile inventory', execute, 'bulk_read'), error => {
+    assert.match(error.message, /osascript timed out/); assert.equal(error.stderr, undefined); return true;
+  });
+  t.mock.timers.tick(1101); await timedOut;
+  assert.equal(stderr.listenerCount('data'), 0);
+});
+
+function standInOsascript(t, stderr) {
+  const dir = mkdtempSync(join(tmpdir(), 'dia-osascript-stub-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, 'stderr.txt'), stderr);
+  writeFileSync(join(dir, 'osascript'), `#!/bin/sh\ncat "${join(dir, 'stderr.txt')}" >&2\nexit 1\n`);
+  chmodSync(join(dir, 'osascript'), 0o755);
+  const path = process.env.PATH, running = process.env.DIA_ASSUME_RUNNING;
+  process.env.PATH = `${dir}:${path}`; process.env.DIA_ASSUME_RUNNING = '1';
+  t.after(() => { process.env.PATH = path; if (running === undefined) delete process.env.DIA_ASSUME_RUNNING; else process.env.DIA_ASSUME_RUNNING = running; });
+}
+
+test('wrapped JXA inventory failure message carries no protocol markers and keeps bulk metadata', async t => {
+  standInOsascript(t, identityStderr);
+  await assert.rejects(getDiaInventory(), error => {
+    assert.equal(error.message, 'Unable to read profile inventory through Dia scripting: execution error: Error: Error: bulk_failed:identity_changed (-2700)');
+    assertIdentityMetadata(error); assert.equal(error.bulkFallback, false);
+    return true;
+  });
+});
+
+test('wrapped JXA failure keeps bulk-to-walk evidence while stripping markers', async t => {
+  standInOsascript(t, `DIA_SCRIPT_STEP:inventory_walk\nDIA_INVENTORY_BULK_TO_WALK\nexecution error: Error: walk failed (-2700)\n`);
+  await assert.rejects(getDiaInventory(), error => {
+    assert.equal(error.message, 'Unable to read profile inventory through Dia scripting: execution error: Error: walk failed (-2700)');
+    assert.equal(error.bulkFallback, true); assert.equal(error.step, 'inventory_walk'); return true;
+  });
+});
+
+test('wrapped failure with only protocol lines falls back to the native error message', async t => {
+  standInOsascript(t, 'DIA_SCRIPT_STEP:bulk_read\nDIA_BULK_METADATA:{"fallbackReason":"identity_changed","bulkRetrySkipped":true}\n');
+  await assert.rejects(getDiaInventory(), error => {
+    // execFile's own message (command line and all) is the pre-existing fallback.
+    assert.match(error.message, /^Unable to read profile inventory through Dia scripting: Command failed: osascript/);
+    assert.equal(error.fallbackReason, 'identity_changed'); assert.equal(error.bulkRetrySkipped, true); return true;
+  });
+});
+
+test('wrapped AppleScript failure message carries no step marker', async t => {
+  standInOsascript(t, 'DIA_SCRIPT_STEP:find_window\nexecution error: Dia got an error: Can’t get window id "100". (-1728)\n');
+  await assert.rejects(closeDiaWindow('100'), error => {
+    assert.match(error.message, /through Dia scripting: execution error: Dia got an error/);
+    assert.doesNotMatch(error.message, /DIA_SCRIPT_STEP/);
+    assert.equal(error.step, 'find_window'); assert.equal(error.errorNumber, -1728); assert.equal(error.errorClass, 'no_such_window'); return true;
+  });
 });

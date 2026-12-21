@@ -168,12 +168,15 @@ export async function runOsascript(args, maxBuffer, timeoutMs = OSASCRIPT_TIMEOU
     return { ...result, ...bulk, stderr };
   } catch (error) {
     const rejectedAt = Date.now();
-    consumeMetadata(error?.stderr);
+    // Parse step and bulk metadata, then keep their protocol lines out of the
+    // stderr that callers wrap into user-facing messages.
+    const cleanedStderr = consumeMetadata(error?.stderr);
+    const source = typeof cleanedStderr === 'string' ? Object.create(error, { stderr: { value: cleanedStderr } }) : error;
     // A maxBuffer kill also sets killed; it is an output failure, not a timeout.
     const timedOut = !signal?.aborted && error?.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' && (error?.deadline === true || error?.killed || error?.signal === "SIGKILL" || error?.name === "AbortError" || /osascript timed out/.test(error?.message || ""));
     const killPath = signal?.aborted ? 'abort' : timedOut ? 'exec_timeout' : null;
     const kill = killMetadata({ killPath, killLagMs: timedOut && dispatchedAt !== undefined ? rejectedAt - (dispatchedAt + timeoutMs) : null });
-    const metadata = { ...scriptFailureMetadata(error, step, timedOut), ...bulk, ...(timedOut || signal?.aborted ? inventoryCounts() : {}), ...kill };
+    const metadata = { ...scriptFailureMetadata(source, step, timedOut), ...bulk, ...(timedOut || signal?.aborted ? inventoryCounts() : {}), ...kill };
     // Our deadline does not wait for the killed child, so the signal is the one it was sent.
     if (error?.deadline === true) metadata.signal = 'SIGKILL';
     if (bulk?.nativeCode === -1743) Object.assign(metadata, { ppid: process.ppid, execPath: process.execPath });
@@ -182,10 +185,11 @@ export async function runOsascript(args, maxBuffer, timeoutMs = OSASCRIPT_TIMEOU
       : error;
     // Lets inventory.read measure the time from this rejection to its own result.
     if (kill.killPath === 'exec_timeout' && failure && typeof failure === 'object') failure.osascriptRejectedAt = rejectedAt;
+    if (!signal?.aborted && !timedOut && typeof cleanedStderr === 'string' && failure && typeof failure === 'object') failure.stderr = cleanedStderr;
     Object.assign(failure, metadata);
     // execFile's message echoes the entire JXA source, including lookup errors
     // that did not occur. Only stderr describes the native failure.
-    const diagnostic = Object.assign(new Error(typeof error?.stderr === 'string' ? error.stderr : failure.message), metadata);
+    const diagnostic = Object.assign(new Error(typeof cleanedStderr === 'string' ? cleanedStderr : failure.message), metadata);
     Object.assign(metadata, errorProps(diagnostic));
     if (metadata.errorClass === 'other') Object.assign(metadata, { errorName: error?.name ?? null, errorCode: error?.code ?? null });
     Object.assign(failure, metadata);

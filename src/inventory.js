@@ -11,6 +11,10 @@ import { recordInventoryCounts, inventoryFallbackMetadata } from "./osascript-me
 import { inventorySnapshotFile, loadInventorySnapshot, saveInventorySnapshot, inventorySnapshot } from './inventory-snapshot.js';
 
 const isScriptError = error => /osascript|Dia scripting|invalid JSON/.test(error?.message || "");
+// JXA skips its in-process identity retry once the first bulk pass ran past
+// BULK_RETRY_MAX_FIRST_MS, so it cannot outlive one osascript deadline. A
+// mutation's read owes that retry a fresh osascript process.
+export const isSkippedBulkIdentityRetry = error => error?.fallbackReason === 'identity_changed' && error?.bulkRetrySkipped === true;
 
 export const isCachedInventory = state => Boolean(state.inventoryStale || state.inventoryShared || state.inventoryReused);
 // A fresh native read made earlier in the same tool call, safe to map instead of reading again.
@@ -110,19 +114,20 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
       return { inventory: lastGood.inventory, inventoryStale: true, inventoryAgeMs: age, inventoryTimeout: isScriptTimeout(first.error) };
     };
     const fallback = stale();
-    if (retry && isScriptTimeout(first.error)) {
-      try { await withinCall(wait(2000)); } catch (error) {
-        logFailure({ tool, durationMs: first.durationMs, event: "timeout", recovered: false, recovery: "cancelled" }, first.error);
+    if (retry && (isScriptTimeout(first.error) || isSkippedBulkIdentityRetry(first.error))) {
+      const firstEvent = isScriptTimeout(first.error) ? "timeout" : "script_error";
+      // The skipped retry gets JXA's own 0.1 s settle pause, not the timeout back-off.
+      const settleMs = isScriptTimeout(first.error) ? 2000 : 100;
+      const cancelled = error => {
+        logFailure({ tool, durationMs: first.durationMs, event: firstEvent, recovered: false, recovery: "cancelled" }, first.error);
         throw error;
-      }
+      };
+      try { await withinCall(wait(settleMs)); } catch (error) { cancelled(error); }
       let second;
-      try { second = await attempt(); } catch (error) {
-        logFailure({ tool, durationMs: first.durationMs, event: "timeout", recovered: false, recovery: "cancelled" }, first.error);
-        throw error;
-      }
-      logFailure({ tool, durationMs: first.durationMs, event: "timeout", recovered: !second.error, recovery: "retry" }, first.error);
+      try { second = await attempt(); } catch (error) { cancelled(error); }
+      logFailure({ tool, durationMs: first.durationMs, event: firstEvent, recovered: !second.error, recovery: "retry" }, first.error);
       if (!second.error) return second;
-      if (isScriptTimeout(second.error)) logFailure({ tool, durationMs: second.durationMs, event: "timeout", recovered: false }, second.error);
+      if (isScriptError(second.error)) logFailure({ tool, durationMs: second.durationMs, event: isScriptTimeout(second.error) ? "timeout" : "script_error", recovered: false }, second.error);
     } else if (isScriptError(first.error)) {
       logFailure({ tool, durationMs: first.durationMs, event: isScriptTimeout(first.error) ? "timeout" : "script_error", recovered: Boolean(fallback), ...recovery }, first.error);
     }

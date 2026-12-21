@@ -4,6 +4,8 @@ import { createBridge } from "../src/server.js";
 import { createInventoryReader } from "../src/inventory.js";
 
 const timeout = () => new Error("Unable to read profile inventory through Dia scripting: osascript timed out after 15000ms");
+const skippedIdentity = () => Object.assign(new Error("Unable to read profile inventory through Dia scripting: execution error: Error: Error: bulk_failed:identity_changed (-2700)"),
+  { fallbackReason: "identity_changed", bulkRetried: false, nativeCode: null, bulkFirstMs: 23063, bulkRetrySkipped: true, step: "bulk_read" });
 const native = { id: "tab", title: "page", url: "https://example.test/", loading: false };
 const initial = () => [{ id: "user-window", name: "window", activeProfile: "Alpha", activeTabId: "tab", profiles: [{ name: "Alpha", index: 1, tabs: [native] }] }];
 
@@ -75,6 +77,22 @@ for (const tool of ["dia_window_create", "dia_tab_create"]) {
     const f = fixture(); const error = timeout(); f.fail(error);
     const result = await f.run(tool, { profileName: "Alpha", target: "agent", url: "about:blank" });
     assert.equal(result.error, error.message); assert.equal(f.reads(), 2); assert.equal(f.calls.windows, 0); assert.equal(f.calls.tabs, 0);
+  });
+  test(`${tool} retries a skipped bulk identity change on its pre-mutation read and creates exactly once`, async () => {
+    const f = fixture(); f.fail(n => n === 1 ? skippedIdentity() : null);
+    const result = await f.run(tool, { profileName: "Alpha", target: "agent", url: "about:blank" });
+    assert.equal(result.error, undefined); assert.equal(result.windowId, "agent-window");
+    assert.equal(f.calls.windows, 1); assert.equal(f.calls.tabs, 1); assert.equal(f.calls.navigations, 1);
+    assert.deepEqual(f.calls.waits, [100]);
+    assert.deepEqual(f.calls.logs.map(l => [l.tool, l.event, l.recovered, l.recovery]), [[tool, "script_error", true, "retry"]]);
+  });
+  test(`${tool} fails cleanly after two skipped bulk identity changes without creating anything`, async () => {
+    const f = fixture(); f.fail(() => skippedIdentity());
+    const result = await f.run(tool, { profileName: "Alpha", target: "agent", url: "about:blank" });
+    assert.match(result.error, /bulk_failed:identity_changed/); assert.doesNotMatch(result.error, /DIA_SCRIPT_STEP|DIA_BULK_METADATA/);
+    assert.equal(f.reads(), 2); assert.equal(f.calls.windows, 0); assert.equal(f.calls.tabs, 0); assert.deepEqual(f.calls.closes, []);
+    assert.deepEqual(f.calls.waits, [100]);
+    assert.deepEqual(f.calls.logs.map(l => [l.event, l.recovered, l.recovery]), [["script_error", false, "retry"], ["script_error", false, undefined]]);
   });
   test(`${tool} closes the sole seed target on two post-creation inventory timeouts`, async () => {
     const f = fixture(); f.fail((_, created) => created ? timeout() : null);
