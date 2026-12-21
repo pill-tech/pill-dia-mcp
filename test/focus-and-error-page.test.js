@@ -226,18 +226,23 @@ test("focusDiaProfile activates Dia and returns verified focus for the window", 
 // raiseOn: { at: "minimized" | "profileName" | "tabId", tab?, window } raises that
 // window once, the first time the script reads the named property (for tabId,
 // of that tab): a reorder landing mid-script, like an async Genie un-minimize or
-// the user clicking a window. globalBulk false removes Dia's bulk tab-id read,
-// so the lookup takes its walk.
+// the user clicking a window. at may also be "windowId" (id: the window whose id
+// read triggers it) or "focus" (after a tab or profile focus()); close: true
+// closes that window instead of raising it. globalBulk false removes Dia's bulk
+// tab-id read, so the lookup takes its walk.
 function multiWindowFixture({ focusRaises = true, indexWritable = false, minimized = false, unminimizeRaises = false, raiseOnMinimizedRead = null, bulkPerWindow = false,
-  raiseOn = raiseOnMinimizedRead ? { at: "minimized", window: raiseOnMinimizedRead } : null, globalBulk = true } = {}) {
+  raiseOn = raiseOnMinimizedRead ? { at: "minimized", window: raiseOnMinimizedRead } : null, globalBulk = true, agentInFront = false, userProfile = "Personal" } = {}) {
   const calls = [];
-  const USER = { id: "user-win", profile: "Personal", tabs: ["u1", "u2"], active: "u1", minimized: false };
+  const USER = { id: "user-win", profile: userProfile, tabs: ["u1", "u2"], active: "u1", minimized: false };
   const AGENT = { id: "agent-win", profile: "pill.dev", tabs: ["a1", "a2"], active: "a1", minimized };
-  let order = [USER, AGENT];
+  let order = agentInFront ? [AGENT, USER] : [USER, AGENT];
   const raise = (win, why) => { calls.push(["raise", win.id, why]); order = [win, ...order.filter(w => w !== win)]; };
-  const hook = (at, tab) => {
-    if (!raiseOn || raiseOn.at !== at || (raiseOn.tab && raiseOn.tab !== tab)) return;
-    const target = order.find(w => w.id === raiseOn.window); raiseOn = null; raise(target, "concurrent");
+  const close = win => { calls.push(["close", win.id]); order = order.filter(w => w !== win); };
+  const hook = (at, subject) => {
+    const wanted = raiseOn && (raiseOn.tab ?? raiseOn.id);
+    if (!raiseOn || raiseOn.at !== at || (wanted && wanted !== subject)) return;
+    const target = order.find(w => w.id === raiseOn.window), closing = raiseOn.close; raiseOn = null;
+    if (closing) close(target); else raise(target, "concurrent");
   };
   const indexed = (list, at, extra = {}) => new Proxy(Object.assign(list, extra), {
     get: (target, key) => typeof key === "string" && /^\d+$/.test(key) ? at(Number(key)) : Reflect.get(target, key)
@@ -248,18 +253,18 @@ function multiWindowFixture({ focusRaises = true, indexWritable = false, minimiz
       title: () => `title ${tab().id}`, url: () => "about:blank",
       close: () => { const { win, id } = tab(); calls.push(["tabClose", win.id, id]); win.tabs = win.tabs.filter(other => other !== id); },
       execute: () => { const { win, id } = tab(); calls.push(["tabExecute", win.id, id]); return 42; },
-      focus: () => { const { win, id } = tab(); calls.push(["tabFocus", win.id, id]); win.active = id; if (focusRaises) raise(win, "focus"); } };
+      focus: () => { const { win, id } = tab(); calls.push(["tabFocus", win.id, id]); win.active = id; if (focusRaises) raise(win, "focus"); hook("focus"); } };
   };
   const windowSpec = resolveWindow => {
     const resolve = () => { const win = resolveWindow(); if (!win) throw new Error("Invalid index."); return win; };
     const profile = { name: () => { const name = resolve().profile; hook("profileName"); return name; },
-      focus: () => { const win = resolve(); calls.push(["profileFocus", win.id, win.profile]); if (focusRaises) raise(win, "focus"); },
+      focus: () => { const win = resolve(); calls.push(["profileFocus", win.id, win.profile]); if (focusRaises) raise(win, "focus"); hook("focus"); },
       tabs: indexed(() => resolve().tabs.map((_, ti) => tabSpec(resolve, ti)), ti => tabSpec(resolve, ti)) };
     const profiles = indexed(() => [profile], pi => pi === 0 ? profile : undefined,
       bulkPerWindow ? { tabs: { id: () => { calls.push(["windowBulkRead", resolve().id]); return [resolve().tabs.slice()]; } } } : {});
     // A function's own name is read-only, so the bulk name read is defined, not assigned.
     if (bulkPerWindow) Object.defineProperty(profiles, "name", { value: () => { calls.push(["windowProfileNames", resolve().id]); return [resolve().profile]; } });
-    const spec = { id: () => resolve().id, activeTab: () => ({ id: () => resolve().active }), profiles };
+    const spec = { id: () => { const id = resolve().id; hook("windowId", id); return id; }, activeTab: () => ({ id: () => resolve().active }), profiles };
     Object.defineProperty(spec, "index", { get: () => () => order.indexOf(resolve()) + 1, set: value => {
       calls.push(["setIndex", resolve().id, value]);
       if (!indexWritable) throw new Error("Can't set index of window. Access not allowed.");
@@ -384,9 +389,66 @@ test("a reorder between the walk's id match and its anchor fails cleanly instead
     // The walk matches a2 at window offset 2; the agent window is raised before the
     // anchor reads that window's id, so offset 2 then names the user's window.
     const j = multiWindowFixture({ focusRaises: false, globalBulk: false, raiseOn: { at: "tabId", tab: "a2", window: "agent-win" } });
-    await assert.rejects(action.invoke(j, "a2"), /Unknown Dia tab: a2/);
+    // Not "Unknown Dia tab": the tab still exists, so the tool log must not file it as tab_not_found.
+    await assert.rejects(action.invoke(j, "a2"), /^Error: Dia windows changed during lookup for tab a2; retry$/);
     assert.ok(!j.calls.some(call => call[0] === action.call), `${action.name} acted on nothing`);
     assert.deepEqual(j.USER.tabs, ["u1", "u2"]);
+  }
+});
+
+test("a window closing between the walk's id read and its anchor never falls back to the walk's positional specifiers", async () => {
+  const lookups = [...tabActions, { name: "focusDiaTab", call: "tabFocus", invoke: (j, id) => focusDiaTab(id, { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() }) }];
+  for (const action of lookups) {
+    // The walk matches a2 and reads its window's id ("agent-win"); the window closes
+    // before diaWindowById resolves it. The tab is gone with it, but the windows
+    // changed under the lookup, so it fails with the retry message.
+    const j = multiWindowFixture({ focusRaises: false, globalBulk: false, raiseOn: { at: "windowId", id: "agent-win", window: "agent-win", close: true } });
+    await assert.rejects(action.invoke(j, "a2"), /^Error: Dia windows changed during lookup for tab a2; retry$/);
+    assert.deepEqual(j.calls.filter(call => call[0] === "close"), [["close", "agent-win"]], "the window closed mid-walk");
+    assert.ok(!j.calls.some(call => call[0] === action.call), `${action.name} acted on nothing`);
+    assert.ok(!j.calls.some(call => call[1] === "user-win"), "nothing touches the user's window");
+    assert.deepEqual(j.USER.tabs, ["u1", "u2"]); assert.equal(j.USER.active, "u1");
+  }
+  // On the bulk path the anchor of a closed window is skipped, not passed on; the
+  // walk then finds no such tab, which is a genuinely unknown tab.
+  for (const action of lookups) {
+    const j = multiWindowFixture({ focusRaises: false, globalBulk: true, raiseOn: { at: "windowId", id: "agent-win", window: "agent-win", close: true } });
+    await assert.rejects(action.invoke(j, "a2"), /^Error: Unknown Dia tab: a2$/);
+    assert.ok(!j.calls.some(call => call[0] === action.call), `${action.name} acted on nothing`);
+    assert.ok(!j.calls.some(call => call[1] === "user-win"), "nothing touches the user's window");
+  }
+});
+
+test("focusDiaProfile without a window id: a front window that closes after its id read throws instead of focusing the user's window", async () => {
+  // The agent window is Dia.windows[0] when its id is read and closes before
+  // diaWindowById resolves it, so Dia.windows[0] then names the user's window,
+  // which here has a profile of the same name.
+  const j = multiWindowFixture({ agentInFront: true, userProfile: "pill.dev", raiseOn: { at: "windowId", id: "agent-win", window: "agent-win", close: true } });
+  await assert.rejects(focusDiaProfile("pill.dev", undefined, { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() }), /Unknown Dia window/);
+  assert.deepEqual(j.calls.filter(call => call[0] === "close"), [["close", "agent-win"]]);
+  assert.ok(!j.calls.some(call => call[0] === "profileFocus"), "no profile is focused");
+  assert.ok(!j.calls.some(call => call[1] === "user-win"), "nothing touches the user's window");
+  assert.deepEqual(j.order(), ["user-win"]);
+  // With the window still there, the no-window-id path focuses the front window as before.
+  const k = multiWindowFixture({ agentInFront: true });
+  const result = await focusDiaProfile("pill.dev", undefined, { run: k.run, frontmost: fronts(DIA).frontmost, ...clock() });
+  assert.deepEqual(k.calls.filter(call => call[0] === "profileFocus"), [["profileFocus", "agent-win", "pill.dev"]]);
+  assert.equal(result.focused, true);
+});
+
+test("a target window that closes between focus() and the post-check is reported as not focused", async () => {
+  for (const focus of [
+    j => focusDiaTab("a2", { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() }),
+    j => focusDiaProfile("pill.dev", "agent-win", { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() })
+  ]) {
+    const j = multiWindowFixture({ focusRaises: true, raiseOn: { at: "focus", window: "agent-win", close: true } });
+    const result = await focus(j);
+    assert.deepEqual(j.calls.filter(call => call[0] === "close"), [["close", "agent-win"]], "the window closed after focus()");
+    assert.equal(result.windowId, "agent-win"); assert.equal(result.profile, "pill.dev");
+    assert.equal(result.appFrontmost, true);
+    assert.equal(result.windowFrontmost, false); assert.equal(result.focused, false);
+    assert.match(result.warning, /this window did not become its front window/);
+    assert.ok(!j.calls.some(call => call[1] === "user-win"), "nothing touches the user's window");
   }
 });
 

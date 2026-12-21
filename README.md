@@ -18,7 +18,7 @@ Download `pill-dia-mcp-vX.Y.Z.tar.gz` from [Releases](https://github.com/pill-te
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
-tar -xzf pill-dia-mcp-v0.1.6.tar.gz
+tar -xzf pill-dia-mcp-v0.1.7.tar.gz
 pill-dia-mcp/bin/pill-dia-mcp --version
 ```
 
@@ -101,7 +101,7 @@ Every call settles. DevTools HTTP 5 s, socket open 5 s, each DevTools command 30
 | `DIA_CDP_PORT` | `9222` | DevTools port (loopback only), used both to relaunch Dia and to connect |
 | `DIA_CDP_ENDPOINT` | `http://127.0.0.1:$DIA_CDP_PORT` | Full DevTools endpoint, if not the loopback port |
 | `DIA_AUTO_HEAL` | on | `0` never restarts Dia automatically |
-| `DIA_STATE_DIR` | `$XDG_STATE_HOME/pill-dia-mcp`, else `~/.local/state/pill-dia-mcp` | Window ownership and profile context state |
+| `DIA_STATE_DIR` | `$XDG_STATE_HOME/pill-dia-mcp`, else `~/.local/state/pill-dia-mcp` | Window ownership, profile context, and cross-server focus intent markers |
 | `DIA_TOOL_LOG_DIR` | `<state>/logs` | Local structured tool logs; `off` disables them |
 | `DIA_LOG_PROFILES` | empty | Comma-separated profile names logs may record; others are logged as `other` |
 | `DIA_ENSURE_LOG` | `~/Library/Logs/pill-dia-mcp-debug.log` | Debug-mode launcher log |

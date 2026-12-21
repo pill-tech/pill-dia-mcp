@@ -579,11 +579,12 @@ function quoteAppleScriptString(value) {
 // again by that id after it.
 const JXA_WINDOW_BY_ID = `
 function diaWindowById(id, fallback) {
-  if (id !== null) {
-    try { const byId = Dia.windows.byId(id); if (byId && String(byId.id()) === id) return byId; } catch (_) {}
-    try { const match = Dia.windows().find(x => String(x.id()) === id); if (match) return match; } catch (_) {}
-  }
-  return fallback;
+  // fallback only stands in for a window whose id could not be read: once an id
+  // is known, a window that no longer resolves is gone, not the one at its index.
+  if (id === null) return fallback;
+  try { const byId = Dia.windows.byId(id); if (byId && String(byId.id()) === id) return byId; } catch (_) {}
+  try { const match = Dia.windows().find(x => String(x.id()) === id); if (match) return match; } catch (_) {}
+  return null;
 }`;
 
 // Resolves tab wanted under one (id-anchored) window: only at the given profile
@@ -662,8 +663,13 @@ try {
   }
 } catch (_) {}
 const finalWindow = diaWindowById(targetWindowId, ${windowExpr});
-try { const index = Number(finalWindow.index()); if (Number.isInteger(index)) windowIndex = index; } catch (_) {}
-${tabCheck}`;
+if (finalWindow) {
+  try { const index = Number(finalWindow.index()); if (Number.isInteger(index)) windowIndex = index; } catch (_) {}
+  ${tabCheck}
+} else if (targetWindowId !== null) {
+  // The target window closed mid-focus: it is not Dia's front window.
+  windowIndex = 0;
+}`;
 }
 
 export const FOCUS_VERIFY_TIMEOUT_MS = 500;
@@ -768,6 +774,9 @@ const wanted = ${wantedExpr};
 let found = null;
 let position = null;
 let bulkRead = false;
+// A walk match whose window id was read but no longer resolves to that tab: the
+// windows changed under the lookup, which is worth a retry, not a gone tab.
+let anchoredMiss = false;
 try {
   scriptStep("bulk_read");
   const ids = Dia.windows.profiles.tabs.id();
@@ -795,7 +804,8 @@ const anchored = w => { let id = null; try { id = String(w.id()); } catch (_) {}
 if (position) {
   try {
     const [wi, pi, ti] = position;
-    found = diaTabIn(anchored(Dia.windows[wi]), wanted, pi, ti);
+    const anchor = anchored(Dia.windows[wi]);
+    if (anchor) found = diaTabIn(anchor, wanted, pi, ti);
   } catch (_) {}
 }
 if (!found) {
@@ -805,18 +815,23 @@ if (!found) {
       const tabs = profiles[pi].tabs();
       for (let ti = 0; ti < tabs.length; ti++) {
         if (String(tabs[ti].id()) === wanted) {
-          const anchor = anchored(w);
+          let id = null;
+          try { id = String(w.id()); } catch (_) {}
           // Without a usable window id the walk's own specifiers are the best there is.
-          if (anchor === w) { found = { window: w, profile: profiles[pi], tab: tabs[ti] }; break walk; }
+          if (id === null) { found = { window: w, profile: profiles[pi], tab: tabs[ti] }; break walk; }
           // With one, never fall back to the walk's specifiers once the anchored window
-          // misses: they may already name another window. Keep walking instead.
-          found = diaTabIn(anchor, wanted, pi, ti) || diaTabIn(anchor, wanted);
+          // misses or is gone: they may already name another window. Keep walking instead.
+          const anchor = diaWindowById(id, null);
+          found = anchor ? diaTabIn(anchor, wanted, pi, ti) || diaTabIn(anchor, wanted) : null;
           if (found) break walk;
+          anchoredMiss = true;
         }
       }
     }
   }
 }
+// The retry message deliberately avoids toollog's tab_not_found pattern.
+if (!found && anchoredMiss) throw new Error("Dia windows changed during lookup for tab " + wanted + "; retry");
 if (!found) throw new Error("Unknown Dia tab: " + wanted);
 // Hoisted helpers, declared after the lookup so its bulk path reads top to bottom.
 ${JXA_WINDOW_BY_ID}
