@@ -16,6 +16,7 @@ childProcess.execFile = guardedExecFile;
 syncBuiltinESMExports();
 const { closeDiaTab, executeDiaJavascript, focusDiaTab, focusDiaProfile, verifyDiaFocus, FOCUS_VERIFY_TIMEOUT_MS, FOCUS_RETRY_AFTER_POLLS, FOCUS_RAISE_ATTEMPTS } = await import("../src/dia.js");
 const { inventoryCall } = await import("../src/inventory-context.js");
+const { SCRIPT_STEPS } = await import("../src/osascript-metadata.js");
 const { createBridge } = await import("../src/server.js");
 const { createInventoryReader } = await import("../src/inventory.js");
 
@@ -559,6 +560,76 @@ test("without a readable window id the post-activation raise never re-raises or 
   assert.equal(j.USER.active, "u1", "the user's window keeps its tab");
   assert.deepEqual(j.order(), ["agent-win", "user-win"]);
   assert.equal(result.windowId, null);
+});
+
+// M1: without a readable window id the focus script can only read the window
+// order positionally. When this script activated Dia (it was not frontmost),
+// activation can bring the user's window forward into that position, and a
+// positional read of index 1 would report the user's window as the target.
+test("without a readable window id, focus from another app fails closed instead of reading the user's window by position", async () => {
+  for (const [name, focus] of [
+    ["tab", j => focusDiaTab("a2", { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() })],
+    // No windowId: the profile is found under Dia.windows[0], held positionally.
+    ["profile", j => focusDiaProfile("pill.dev", null, { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() })]
+  ]) {
+    const j = multiWindowFixture({ agentInFront: true, idUnreadable: ["agent-win"], frontmostBefore: CHROME.bundleId, activationRaises: "user-win" }), runs = [];
+    const run = async source => { const value = await j.run(source); runs.push(value); return value; };
+    const result = await focus({ run });
+    assert.deepEqual(j.order(), ["user-win", "agent-win"], `${name}: activation brought the user's window forward into index 1`);
+    assert.equal(runs[0].windowUnconfirmed, true, name);
+    assert.equal(runs[0].windowIndex, null, `${name}: the positional window was never read`);
+    assert.equal(runs.length, 1, `${name}: no id, so no recheck`);
+    assert.equal(result.windowId, null, name);
+    assert.equal(result.appFrontmost, true, name);
+    assert.equal(result.windowFrontmost, false, name);
+    assert.equal(result.focused, false, name);
+    assert.match(result.warning, /this window's id could not be read, so it could not be confirmed as Dia's front window/, name);
+    assert.match(result.warning, /Do not send desktop keystrokes or clicks/, name);
+    assert.equal("windowUnconfirmed" in result, false, `${name}: an internal read, not part of the tool result`);
+    assert.ok(!j.calls.some(call => ["tabFocus", "profileFocus", "setIndex"].includes(call[0]) && call[1] === "user-win"), `${name}: nothing raises or refocuses the user's window`);
+    assert.equal(j.USER.active, "u1", `${name}: the user's window keeps its tab`);
+  }
+  // An unreadable front app before activation is not proof Dia was frontmost either.
+  const k = multiWindowFixture({ agentInFront: true, idUnreadable: ["agent-win"], frontmostBefore: null });
+  const unknown = await focusDiaProfile("pill.dev", null, { run: k.run, frontmost: fronts(DIA).frontmost, ...clock() });
+  assert.equal(unknown.focused, false); assert.match(unknown.warning, /id could not be read/);
+});
+
+test("without a readable window id, focus while Dia is already frontmost keeps its best-effort positional read", async () => {
+  // Dia was in front, so the focus script's activation reordered nothing and the
+  // agent window it held at Dia.windows[0] is still there.
+  for (const [name, focus] of [
+    ["tab", j => focusDiaTab("a2", { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() })],
+    ["profile", j => focusDiaProfile("pill.dev", null, { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() })]
+  ]) {
+    const j = multiWindowFixture({ agentInFront: true, idUnreadable: ["agent-win"] });
+    const result = await focus(j);
+    assert.equal(result.windowId, null, name);
+    assert.equal(result.focused, true, name); assert.equal(result.windowFrontmost, true, name); assert.equal(result.warning, undefined, name);
+    assert.deepEqual(j.order(), ["agent-win", "user-win"], name);
+  }
+});
+
+test("verifyDiaFocus fails closed on an unconfirmed window even when Dia is in front", async () => {
+  const unconfirmed = await verifyDiaFocus({ windowId: null, windowIndex: null, tabActive: null, diaWasFrontmost: false, windowUnconfirmed: true }, { frontmost: fronts(DIA).frontmost, ...clock() });
+  assert.equal(unconfirmed.appFrontmost, true); assert.equal(unconfirmed.windowFrontmost, false); assert.equal(unconfirmed.focused, false);
+  assert.match(unconfirmed.warning, /id could not be read/);
+  // Another app still in front keeps its own, more useful warning.
+  const behind = await verifyDiaFocus({ windowId: null, windowIndex: null, tabActive: null, diaWasFrontmost: false, windowUnconfirmed: true }, { frontmost: fronts(CHROME).frontmost, ...clock(), timeoutMs: 0 });
+  assert.equal(behind.focused, false); assert.match(behind.warning, /Google Chrome is still the frontmost app/);
+});
+
+test("the focus recheck runs as its own refocus osascript step, so its latency is logged apart from the focus script", async () => {
+  for (const [label, focus] of [
+    ["refocus tab a2", run => focusDiaTab("a2", { run, frontmost: fronts(DIA).frontmost, ...clock() })],
+    ["refocus profile pill.dev", run => focusDiaProfile("pill.dev", "agent-win", { run, frontmost: fronts(DIA).frontmost, ...clock() })]
+  ]) {
+    const j = multiWindowFixture({ frontmostBefore: CHROME.bundleId }), steps = [];
+    await focus(async (source, operation, step) => { steps.push([operation, step]); return j.run(source); });
+    assert.deepEqual(steps.at(-1), [label, "refocus"]);
+    assert.notEqual(steps[0][1], "refocus");
+  }
+  assert.ok(SCRIPT_STEPS.has("refocus"), "an allowlisted step, so osascript.call keeps it instead of folding it into other");
 });
 
 test("focus un-minimizes the target window and finds its tab or profile again if that reordered the windows", async () => {

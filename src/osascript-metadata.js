@@ -1,4 +1,4 @@
-export const SCRIPT_STEPS = new Set(['other', 'bulk_read', 'inventory_walk', 'find_tab', 'find_window', 'find_profile', 'activate', 'close', 'execute', 'create_seed', 'create_window', 'poll_window_list', 'read_active_profile', 'read_frontmost_app']);
+export const SCRIPT_STEPS = new Set(['other', 'bulk_read', 'inventory_walk', 'find_tab', 'find_window', 'find_profile', 'activate', 'refocus', 'close', 'execute', 'create_seed', 'create_window', 'poll_window_list', 'read_active_profile', 'read_frontmost_app']);
 export const SCRIPT_ERROR_CLASSES = new Set(['app_not_running', 'no_such_window', 'apple_event_timeout', 'script_syntax', 'permission_denied', 'other']);
 export const SCRIPT_CALLERS = new Set(['tool', 'startup_sweep', 'periodic_sweep', 'resource_sample', 'freeze_tick', 'other']);
 const errorClasses = new Map([
