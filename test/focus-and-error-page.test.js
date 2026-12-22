@@ -154,7 +154,9 @@ test("verifyDiaFocus: an unreadable frontmost app is never focused", async () =>
   assert.match(result.warning, /Could not confirm that Dia is the frontmost app/);
 });
 
-// A JXA stand-in for one Dia window with one profile and two tabs.
+// A JXA stand-in for one Dia window with one profile and two tabs. Each run gets
+// fresh globals, like each osascript process: a focus and its recheck both
+// declare const Dia.
 function jxaFixture({ objc = true, activateFn = true, windowIndex = 2, activeTabAfterFocus = true, indexReadable = true } = {}) {
   const calls = [];
   let index = windowIndex, active = "t1";
@@ -182,7 +184,7 @@ function jxaFixture({ objc = true, activateFn = true, windowIndex = 2, activeTab
   }
   // The lookup indexes Dia.windows[w].profiles[p].tabs[t] after the bulk read.
   window.profiles[0] = Object.assign(profile, { tabs: Object.assign(() => tabs, { 0: tabs[0], 1: tabs[1] }) });
-  return { calls, run: async source => JSON.parse(runInNewContext(source, context)) };
+  return { calls, run: async source => JSON.parse(runInNewContext(source, { ...context })) };
 }
 
 test("focusDiaTab raises the window, activates Dia through its dictionary and AppKit, and verifies", async () => {
@@ -298,7 +300,7 @@ function multiWindowFixture({ missingError = invalidIndex, focusRaises = true, i
   const app = { isNil: () => false, processIdentifier: 4242, activateWithOptions: () => { calls.push(["appKit"]); activated(); return true; } };
   const context = { Application: () => Dia, console: { log: () => {} }, ObjC: { import: () => {} },
     $: { NSApplicationActivateIgnoringOtherApps: 2, NSRunningApplication: { runningApplicationsWithBundleIdentifier: () => ({ count: 1, objectAtIndex: () => app }) } } };
-  return { calls, tabIdReads, USER, AGENT, order: () => order.map(win => win.id), run: async source => JSON.parse(runInNewContext(source, context)), context,
+  return { calls, tabIdReads, USER, AGENT, order: () => order.map(win => win.id), run: async source => JSON.parse(runInNewContext(source, { ...context })), context,
     raise: id => raise(order.find(win => win.id === id), "later"), setFocusRaises: value => { focusRaises = value; } };
 }
 
