@@ -242,9 +242,9 @@ function matchesWindow(window, { profile, owner }) {
 }
 
 // Keeps compact dia_windows under its byte budget on a Dia with many windows.
-// Agent windows (what an agent routes to) come first, then the focused window
-// and windows closing, then the user's windows, each in listing order; kept rows
-// stay in listing order. `reply(rows, omitted)` builds the whole reply, so the
+// Agent windows (what an agent routes to) are kept first, then the focused window
+// and windows closing, then windows of unknown owner, then the user's windows,
+// each in listing order; kept rows stay in listing order. `reply(rows, omitted)` builds the whole reply, so the
 // budget counts every byte of it, the `omitted` count and its hint included. The
 // owner and profile filters or detail "full" reach the rows left out. Row fields
 // are already redacted and cut, so dropping whole rows never exposes part of one.
@@ -298,7 +298,7 @@ export function shapeWindows(full, windows, { detail, cursor, profile, owner, ma
       ...(pending ? { pendingAgentWindows: pending } : {}),
       ...(creations ? { agentWindowCreations: creations } : {}),
       ...(recentlyGone?.length ? { recentlyGone: recentlyGone.length } : {}),
-      more: omitted ? `${omitted} more windows not listed (agent windows come first): filter with owner or profile, or detail "full". ${more}` : more }),
+      more: omitted ? `${omitted} more ${omitted === 1 ? "window" : "windows"} not listed (agent windows are kept first): filter with owner or profile, or detail "full". ${more}` : more }),
     compactBytes);
   }
   const rows = selected.map(({ window, profileNames }) => {

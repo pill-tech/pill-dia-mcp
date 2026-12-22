@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createBridge } from "../src/server.js";
-import { createInventoryReader } from "../src/inventory.js";
+import { createInventoryReader, inventoryNote } from "../src/inventory.js";
 import { markInventoryChanged } from "../src/inventory-context.js";
 import { COMPACT_WINDOWS_BYTES, capCompactRows, pageReuseMs, shapeWindows } from "../src/listing.js";
 
@@ -73,7 +73,7 @@ for (const [windows, agents] of [[28, 4], [50, 6], [60, 8], [100, 10]]) {
     assert.ok(value.windows.every(window => window.focused === undefined || window.focused === true), "focused: false is never sent");
     assert.ok(value.windows.every(window => window.activeTab === null || [...window.activeTab].length <= 40));
     if (value.omitted) {
-      assert.match(value.more, new RegExp(`^${value.omitted} more windows not listed`));
+      assert.match(value.more, new RegExp(`^${value.omitted} more windows? not listed \\(agent windows are kept first\\)`));
       assert.match(value.more, /owner or profile/);
     }
     // An owner filter lists the agent windows alone.
@@ -81,6 +81,20 @@ for (const [windows, agents] of [[28, 4], [50, 6], [60, 8], [100, 10]]) {
     assert.deepEqual(agentsOnly.windows.map(window => window.id).sort(), [...agentIds].sort());
   });
 }
+
+test("compact omitted hint: one more window, N more windows", () => {
+  // Rows larger than the hint itself, so exactly one row can be left out.
+  const windows = Array.from({ length: 6 }, (_, i) => ({ id: `w${i}`, owner: "this_session", activeTabId: `t${i}`,
+    label: `${i} ${"x".repeat(78)}`, keepOpen: true,
+    profiles: [{ name: "Work", tabs: [{ id: `t${i}`, title: `${i} ${"y".repeat(60)}`, url: `https://example.com/${i}` }] }] }));
+  const hints = new Map();
+  for (let bytes = 3_000; bytes > 200 && hints.size < 2; bytes -= 1) {
+    const value = shapeWindows({ windows: [] }, windows, { compactBytes: bytes });
+    if (value.omitted === 1 || value.omitted === 2) hints.set(value.omitted, value.more);
+  }
+  assert.match(hints.get(1), /^1 more window not listed \(agent windows are kept first\)/);
+  assert.match(hints.get(2), /^2 more windows not listed/);
+});
 
 test("28 windows, the live check's shape (~150 B rows before trimming), fit without dropping any row", async () => {
   // The live check's 4 agent windows carried short task notes.
@@ -223,6 +237,40 @@ test("a reused page never hides a failed first read: stale pages stay marked sta
   const second = (await run("dia_windows", { cursor: first.next })).value;
   assert.equal(second.windows[0].id, inventory[first.windows.length].id);
   assert.equal(reads, 2, "the cursor page did not run another AppleScript scan");
+  assert.match(second.inventory, /^stale \(15s\), AppleScript timed out$/, "the reused page keeps the stale note");
+  clock += 1_000;
+  const third = (await run("dia_windows", { cursor: second.next })).value;
+  assert.match(third.inventory, /^stale \(16s\), AppleScript timed out$/, "every later page keeps it too");
+  assert.equal(reads, 2);
+  // Once a native read succeeds again, reused pages are no longer stale.
+  fail = false; clock += 1_000;
+  const fresh = (await run("dia_windows", { detail: "full" })).value;
+  assert.equal(fresh.inventory, undefined);
+  assert.equal(reads, 3);
+  clock += 1_000;
+  const next = (await run("dia_windows", { cursor: fresh.next })).value;
+  assert.equal(reads, 3, "the page reused the fresh read");
+  assert.equal(next.inventory, undefined, "a fresh read clears the stale note");
+});
+
+test("a reused read older than a failed one is stale; a script error says AppleScript failed", async () => {
+  const inventory = liveInventory({ windows: 4 });
+  let fail = null, clock = 9_000_000;
+  const reader = createInventoryReader({ file: null, hotMs: 0, log() {}, now: () => clock,
+    read: async () => { if (fail) throw new Error(fail); return structuredClone(inventory); } });
+  await reader({ allowStale: true });
+  clock += 5_000; fail = "Dia scripting failed: -1743";
+  const fallback = await reader({ allowStale: true });
+  assert.deepEqual([fallback.inventoryStale, fallback.inventoryTimeout], [true, false]);
+  clock += 1_000;
+  const page = await reader({ allowStale: true, pageReuseMs: 60_000 });
+  assert.deepEqual([page.inventoryStale, page.inventoryShared, page.inventoryAgeMs, page.inventoryTimeout], [true, true, 6_000, false]);
+  assert.deepEqual(inventoryNote(page), { inventory: "stale (6s), AppleScript failed" });
+  // A native read that succeeds after the failure clears it for later reuses.
+  fail = null; clock += 1_000;
+  await reader({ allowStale: true });
+  const after = await reader({ allowStale: true, pageReuseMs: 60_000 });
+  assert.deepEqual([after.inventoryStale, after.inventoryShared], [false, true]);
 });
 
 test("pageReuseMs reads DIA_LIST_PAGE_REUSE_MS, clamps it and treats empty as unset", t => {

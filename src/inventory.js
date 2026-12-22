@@ -34,11 +34,17 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
   let lastGood;
   let source = 'memory';
   let lastFresh, lastFreshEpoch, inFlight, inFlightEpoch;
+  // The newest native read that failed with a script error or timeout. A reused
+  // read older than it is marked stale, so a cursor walk that began on a stale
+  // fallback keeps saying so on every page until a native read succeeds again.
+  let lastFailed;
   // pageReuseMs: a listing page asked for with a cursor continues the snapshot its
   // first page read, so it may reuse this process's last fresh native read up to
   // that age instead of running another AppleScript scan of every window and tab
   // (DIA_LIST_PAGE_REUSE_MS). Only read-only callers qualify, and only while no
   // window or tab change happened since (the same epoch guard as hot reuse).
+  // A reuse never hides a newer failed read: it comes back stale, like the
+  // fallback that failure served (see lastFailed).
   async function readInventory({ allowStale = false, retry = false, pageReuseMs = 0, tool = inventoryCall.getStore()?.tool || "unknown" } = {}) {
     const call = inventoryCall.getStore();
     const guarded = Boolean(call?.trackMutation) || Number.isInteger(call?.mutationGuardFd);
@@ -96,7 +102,9 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
           throwIfCancelled();
           const age = Math.max(0, now() - result.readAt);
           fields.props.sharedAgeMs = fields.props.shared ? age : null;
-          return { ...result, inventoryStale: false, inventoryAgeMs: age, inventoryShared: Boolean(fields.props.shared) };
+          const failedSince = (fields.props.shared === 'hot' || fields.props.shared === 'page') && lastFailed && lastFailed.at > result.readAt;
+          return { ...result, inventoryStale: Boolean(failedSince), inventoryAgeMs: age, inventoryShared: Boolean(fields.props.shared),
+            ...(failedSince ? { inventoryTimeout: lastFailed.timeout } : {}) };
         } catch (error) {
           // Time from the killed osascript's rejection to this line (#74).
           if (Number.isFinite(error?.osascriptRejectedAt)) fields.props.postKillMs = Math.max(0, Math.round(now() - error.osascriptRejectedAt));
@@ -105,12 +113,16 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
         return result;
       } catch (error) {
         throwIfCancelled();
+        if (isScriptError(error)) lastFailed = { at: now(), timeout: isScriptTimeout(error) };
         if (error.bulkFallback || /bulk_to_walk/.test(error.message)) logFailure({ tool, durationMs: now() - started, event: "bulk_to_walk", recovered: false }, error);
         return { error, durationMs: now() - started };
       }
     };
     const first = await attempt();
-    if (!first.error) return first;
+    if (!first.error) {
+      if (first.inventoryStale) { const call = inventoryCall.getStore(); if (call) call.stale = first; }
+      return first;
+    }
     let recovery = { recovery: 'none' };
     const stale = () => {
       if (!shareable || !isScriptError(first.error)) return null;
