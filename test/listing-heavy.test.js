@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createBridge } from "../src/server.js";
-import { createInventoryReader, inventoryCall, inventoryNote } from "../src/inventory.js";
+import { createInventoryReader, createMappedStateReader, inventoryCall, inventoryNote } from "../src/inventory.js";
 import { markInventoryChanged } from "../src/inventory-context.js";
 import { COMPACT_WINDOWS_BYTES, capCompactRows, pageReuseMs, shapeWindows } from "../src/listing.js";
 
@@ -309,6 +309,123 @@ test("a slow failure that started before a newer scan never marks that scan stal
   clock += 1_000;
   const page = await reader({ allowStale: true, pageReuseMs: 60_000 });
   assert.deepEqual([page.inventoryShared, page.inventoryStale], [true, false]);
+});
+
+// Lets pending reads reach their first await.
+const settle = () => new Promise(resolve => setImmediate(resolve));
+async function until(check) { while (!check()) await settle(); }
+
+test("a joiner's failure is dated by the in-flight read it joined, not by its own later start", async () => {
+  const inventory = liveInventory({ windows: 4 });
+  let clock = 13_500_000, reject;
+  const reads = [() => new Promise((_, no) => { reject = no; }), async () => structuredClone(inventory)];
+  const reader = createInventoryReader({ file: null, hotMs: 0, log() {}, now: () => clock, read: () => reads.shift()() });
+  // X: a shareable read published as in flight at 10 s.
+  const x = reader({ allowStale: true });
+  await until(() => reject);
+  clock += 1_000;
+  // B: a non-shareable read that starts and succeeds at 11 s, after X began.
+  const b = await reader({});
+  clock += 1_000;
+  // J joins X at 12 s; X then times out, and both fall back to B's snapshot.
+  const j = reader({ allowStale: true });
+  await settle();
+  clock += 23_000;
+  reject(new Error("osascript timed out after 25000ms"));
+  const [xr, jr] = await Promise.all([x, j]);
+  assert.deepEqual([xr.inventoryStale, jr.inventoryStale], [true, true]);
+  assert.equal(reads.length, 0, "J joined X instead of reading again");
+  clock += 1_000;
+  // X began before B, so reusing B as a cursor page is not stale.
+  const page = await reader({ allowStale: true, pageReuseMs: 60_000 });
+  assert.equal(page.readAt, b.readAt, "the page reused B");
+  assert.deepEqual([page.inventoryShared, page.inventoryStale], [true, false]);
+});
+
+test("a slow earlier-started failure finishing after a newer failure never moves lastFailed back", async () => {
+  const inventory = liveInventory({ windows: 4 });
+  let clock = 13_700_000, reject;
+  const reads = [() => new Promise((_, no) => { reject = no; }), async () => structuredClone(inventory),
+    async () => { throw new Error("Dia scripting failed: -1743"); }];
+  const reader = createInventoryReader({ file: null, hotMs: 0, log() {}, now: () => clock, read: () => reads.shift()() });
+  // S starts at 0 s and is still running; G succeeds at 1 s; N starts at 2 s and fails at once.
+  const slow = reader({});
+  await until(() => reject);
+  clock += 1_000;
+  const good = await reader({});
+  clock += 1_000;
+  await assert.rejects(reader({}), /Dia scripting failed/);
+  // S times out last. Dated by its 0 s start it must not replace N's 2 s failure.
+  clock += 22_000;
+  reject(new Error("osascript timed out after 25000ms"));
+  await assert.rejects(slow, /timed out/);
+  clock += 1_000;
+  // G is older than N, so its reuse stays stale, with N's reason (a script error, not a timeout).
+  const page = await reader({ allowStale: true, pageReuseMs: 60_000 });
+  assert.equal(page.readAt, good.readAt, "the page reused G");
+  assert.deepEqual([page.inventoryShared, page.inventoryStale, page.inventoryTimeout], [true, true, false]);
+  assert.deepEqual(inventoryNote(page), { inventory: "stale (24s), AppleScript failed" });
+});
+
+// M3: a dia_profiles cursor page reusing a read a raw reader made after page 1's mapping.
+function mappedReader() {
+  const tabs = (profile, n) => Array.from({ length: n }, (_, t) => ({ id: `${profile}-${t}`, url: `https://${profile.toLowerCase()}.example.com/${t}`, title: `${profile} ${t}`, loading: false }));
+  let current = [{ id: "100", name: "Window", activeProfile: "Alpha", profiles: [{ name: "Alpha", index: 1, tabs: tabs("Alpha", 3) }, { name: "Bravo", index: 2, tabs: tabs("Bravo", 2) }] }];
+  let reads = 0, fail = false, clock = 15_000_000;
+  const inventory = createInventoryReader({ file: null, hotMs: 0, log() {}, now: () => clock, wait: async () => {},
+    read: async () => { reads++; if (fail) throw new Error("osascript timed out after 25000ms"); return structuredClone(current); } });
+  // Live page targets for page 1's tabs only, so a later tab has no target match.
+  const pages = current.flatMap(window => window.profiles.flatMap(profile => profile.tabs.map(tab =>
+    ({ type: "page", targetId: `t-${tab.id}`, browserContextId: `ctx-${profile.name}`, url: tab.url, title: tab.title }))));
+  const { readMappedState } = createMappedStateReader({ inventory, targets: async () => pages, bindings: new Map(), prune() {} });
+  return { inventory, readMappedState, reads: () => reads, tick: ms => { clock += ms; }, fail: value => { fail = value; },
+    addTab: () => { current = structuredClone(current); current[0].profiles[0].tabs.push(tabs("Alpha", 4)[3]); } };
+}
+
+test("a dia_profiles page reuses a raw read its last mapping covers: no extra scan", async () => {
+  const m = mappedReader();
+  const first = await m.readMappedState({});
+  assert.equal(first.inventoryShared, false);
+  m.tick(1_000);
+  await m.inventory({ allowStale: true }); // a raw reader (sweep, dia_windows); same tabs
+  assert.equal(m.reads(), 2);
+  m.tick(1_000);
+  const page = await m.readMappedState({ pageReuseMs: 60_000 });
+  assert.equal(m.reads(), 2, "the page reused the raw read");
+  assert.deepEqual([page.inventoryShared, page.inventoryStale], [true, false]);
+  assert.ok(page.profiles.every(profile => profile.mappingStatus === "mapped"));
+});
+
+test("a dia_profiles page never reuses a raw read its last mapping does not cover; a failed read falls back stale", async () => {
+  const m = mappedReader();
+  await m.readMappedState({});
+  m.tick(1_000);
+  m.addTab(); // a tab opened after page 1's mapping
+  await m.inventory({ allowStale: true });
+  assert.equal(m.reads(), 2);
+  m.tick(1_000);
+  // Uncovered: the page reads natively instead of reusing and escalating.
+  const page = await m.readMappedState({ pageReuseMs: 60_000 });
+  assert.equal(m.reads(), 3);
+  assert.deepEqual([page.inventoryShared, page.inventoryStale], [false, false]);
+  assert.ok(page.profiles.find(profile => profile.profile === "Alpha").tabs.some(tab => tab.id === "Alpha-3"));
+  // Covered again now: the next page reuses that read.
+  m.tick(1_000);
+  await m.readMappedState({ pageReuseMs: 60_000 });
+  assert.equal(m.reads(), 3);
+
+  // With the native read timing out, an uncovered page comes back stale rather
+  // than escalating to a retried read with no fallback.
+  const n = mappedReader();
+  await n.readMappedState({});
+  n.tick(1_000);
+  n.addTab();
+  await n.inventory({ allowStale: true });
+  n.tick(1_000);
+  n.fail(true);
+  const stale = await n.readMappedState({ pageReuseMs: 60_000 });
+  assert.equal(n.reads(), 3, "one native read, no retry");
+  assert.deepEqual([stale.inventoryStale, stale.inventoryTimeout], [true, true]);
 });
 
 test("a fresh native read later in the same call clears the call's stale note", async () => {

@@ -33,7 +33,9 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
     errorName: error?.name ?? null, errorCode: error?.code ?? null });
   let lastGood;
   let source = 'memory';
-  let lastFresh, lastFreshEpoch, inFlight, inFlightEpoch;
+  // inFlightStarted: when the published read began, so a joiner dates a failure
+  // by the read it joined rather than by its own later start.
+  let lastFresh, lastFreshEpoch, inFlight, inFlightEpoch, inFlightStarted;
   // When the newest native read that failed with a script error or timeout
   // started. A cursor page reusing an older read is marked stale, so a walk that
   // began on a stale fallback keeps saying so on every page until a native read
@@ -46,8 +48,10 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
   // (DIA_LIST_PAGE_REUSE_MS). Only read-only callers qualify, and only while no
   // window or tab change happened since (the same epoch guard as hot reuse).
   // A page reuse never hides a newer failed read: it comes back stale, like the
-  // fallback that failure served (see lastFailed).
-  async function readInventory({ allowStale = false, retry = false, pageReuseMs = 0, tool = inventoryCall.getStore()?.tool || "unknown" } = {}) {
+  // fallback that failure served (see lastFailed). pageReuseIf(result) may veto a
+  // page reuse (e.g. a mapper whose proof does not cover it); a vetoed page reads
+  // natively like any shareable read, stale fallback included.
+  async function readInventory({ allowStale = false, retry = false, pageReuseMs = 0, pageReuseIf, tool = inventoryCall.getStore()?.tool || "unknown" } = {}) {
     const call = inventoryCall.getStore();
     const guarded = Boolean(call?.trackMutation) || Number.isInteger(call?.mutationGuardFd);
     const shareable = allowStale && !retry && !guarded;
@@ -74,6 +78,8 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
     };
     const attempt = async () => {
       const started = now();
+      // When the native read this attempt waits on began: its own, or the joined one's.
+      let readStarted = started;
       const fields = { props: { shared: null, sharedAgeMs: null, postKillMs: null } };
       try {
         const result = await observed("inventory", "inventory.read", async () => { try {
@@ -81,6 +87,7 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
           let result;
           if (shareable && inFlight && inFlightEpoch === inventoryEpoch()) {
             fields.props.shared = 'inflight';
+            readStarted = inFlightStarted;
             result = await withinCall(inFlight);
           } else {
             const age = lastFresh ? now() - lastFresh.readAt : Infinity;
@@ -88,13 +95,14 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
             if (reusable && age < hotMs) {
               fields.props.shared = 'hot';
               result = lastFresh;
-            } else if (reusable && Number.isFinite(pageReuseMs) && age < pageReuseMs) {
+            } else if (reusable && Number.isFinite(pageReuseMs) && age < pageReuseMs && (!pageReuseIf || pageReuseIf(lastFresh))) {
               fields.props.shared = 'page';
               result = lastFresh;
             } else if (shareable) {
               // Only read-only work is published. Native work retains its starter's
               // signal/deadline; joiners race it against their own signal below.
               inFlightEpoch = inventoryEpoch();
+              inFlightStarted = started;
               const pending = fresh();
               inFlight = pending;
               try { result = await pending; }
@@ -115,8 +123,9 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
         return result;
       } catch (error) {
         throwIfCancelled();
-        // Its start, so a slow failure never marks a scan that began after it stale.
-        if (isScriptError(error) && !(lastFailed?.at > started)) lastFailed = { at: started, timeout: isScriptTimeout(error) };
+        // The failed read's start, so a slow failure never marks a scan that began
+        // after it stale, and never moves lastFailed back past a newer failure.
+        if (isScriptError(error) && !(lastFailed?.at > readStarted)) lastFailed = { at: readStarted, timeout: isScriptTimeout(error) };
         if (error.bulkFallback || /bulk_to_walk/.test(error.message)) logFailure({ tool, durationMs: now() - started, event: "bulk_to_walk", recovered: false }, error);
         return { error, durationMs: now() - started };
       }
@@ -179,6 +188,11 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
   freshSnapshot = () => inventory.freshSnapshot?.(),
   reuseMs = Number(process.env.DIA_EVALUATE_INVENTORY_REUSE_MS ?? 20_000) } = {}) {
   let lastMapped, mappingInFlight;
+  // Whether a fresh mapping proved every window/profile row and tab of this
+  // inventory: the same proof the cached branch below asks of shared reads.
+  const mappingCovers = inventory => Array.isArray(inventory) && inventory.every(window => window.profiles.every(profile =>
+    lastMapped?.some(previous => previous.profile === profile.name && previous.windowId === window.id &&
+      profile.tabs.every(tab => previous.tabs.some(prior => prior.id === tab.id)))));
   async function readMappedState(options = {}) {
     const previous = mappingInFlight;
     const pending = mapState(options, previous);
@@ -190,8 +204,13 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
     // A tool that already read native inventory itself in this call hands it over,
     // so the lookup does not spawn a second AppleScript read. Only a genuine fresh
     // read qualifies: cached, shared or reused inventory always reads again.
+    // A cursor page may reuse a read a raw reader (sweep, dia_windows) made after
+    // this mapper's last fresh mapping. Reuse it only when that mapping covers it:
+    // otherwise the proof check below would escalate to a retried read with no
+    // stale fallback, so read natively (shareable, with fallback) instead.
     const state = reusedInventory || (isPreparedInventory(preparedInventory) ? preparedInventory
-      : await inventory({ allowStale: !mutation, retry: mutation, ...(!mutation && pageReuseMs > 0 ? { pageReuseMs } : {}) }));
+      : await inventory({ allowStale: !mutation, retry: mutation,
+        ...(!mutation && pageReuseMs > 0 ? { pageReuseMs, pageReuseIf: result => mappingCovers(result.inventory) } : {}) }));
     const cached = isCachedInventory(state);
     // Inventory can finish before its starter proves the native/CDP identity.
     // Joiners wait for that proof, retaining their own cancellation and result.
