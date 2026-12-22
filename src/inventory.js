@@ -34,16 +34,18 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
   let lastGood;
   let source = 'memory';
   let lastFresh, lastFreshEpoch, inFlight, inFlightEpoch;
-  // The newest native read that failed with a script error or timeout. A reused
-  // read older than it is marked stale, so a cursor walk that began on a stale
-  // fallback keeps saying so on every page until a native read succeeds again.
+  // When the newest native read that failed with a script error or timeout
+  // started. A cursor page reusing an older read is marked stale, so a walk that
+  // began on a stale fallback keeps saying so on every page until a native read
+  // succeeds again. Hot reuse and evaluate's freshSnapshot reuse never carry it:
+  // their callers (CDP page tools) must not see a sibling's failure as stale.
   let lastFailed;
   // pageReuseMs: a listing page asked for with a cursor continues the snapshot its
   // first page read, so it may reuse this process's last fresh native read up to
   // that age instead of running another AppleScript scan of every window and tab
   // (DIA_LIST_PAGE_REUSE_MS). Only read-only callers qualify, and only while no
   // window or tab change happened since (the same epoch guard as hot reuse).
-  // A reuse never hides a newer failed read: it comes back stale, like the
+  // A page reuse never hides a newer failed read: it comes back stale, like the
   // fallback that failure served (see lastFailed).
   async function readInventory({ allowStale = false, retry = false, pageReuseMs = 0, tool = inventoryCall.getStore()?.tool || "unknown" } = {}) {
     const call = inventoryCall.getStore();
@@ -102,7 +104,7 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
           throwIfCancelled();
           const age = Math.max(0, now() - result.readAt);
           fields.props.sharedAgeMs = fields.props.shared ? age : null;
-          const failedSince = (fields.props.shared === 'hot' || fields.props.shared === 'page') && lastFailed && lastFailed.at > result.readAt;
+          const failedSince = fields.props.shared === 'page' && lastFailed && lastFailed.at > result.readAt;
           return { ...result, inventoryStale: Boolean(failedSince), inventoryAgeMs: age, inventoryShared: Boolean(fields.props.shared),
             ...(failedSince ? { inventoryTimeout: lastFailed.timeout } : {}) };
         } catch (error) {
@@ -113,16 +115,22 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
         return result;
       } catch (error) {
         throwIfCancelled();
-        if (isScriptError(error)) lastFailed = { at: now(), timeout: isScriptTimeout(error) };
+        // Its start, so a slow failure never marks a scan that began after it stale.
+        if (isScriptError(error) && !(lastFailed?.at > started)) lastFailed = { at: started, timeout: isScriptTimeout(error) };
         if (error.bulkFallback || /bulk_to_walk/.test(error.message)) logFailure({ tool, durationMs: now() - started, event: "bulk_to_walk", recovered: false }, error);
         return { error, durationMs: now() - started };
       }
     };
     const first = await attempt();
-    if (!first.error) {
-      if (first.inventoryStale) { const call = inventoryCall.getStore(); if (call) call.stale = first; }
-      return first;
-    }
+    // A stale page reuse sets the call's stale note; a later fresh native read
+    // in the same call clears it.
+    const settled = result => {
+      const call = inventoryCall.getStore();
+      if (call && result.inventoryStale) call.stale = result;
+      else if (call?.stale && !result.inventoryShared) call.stale = null;
+      return result;
+    };
+    if (!first.error) return settled(first);
     let recovery = { recovery: 'none' };
     const stale = () => {
       if (!shareable || !isScriptError(first.error)) return null;
@@ -147,7 +155,7 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
       let second;
       try { second = await attempt(); } catch (error) { cancelled(error); }
       logFailure({ tool, durationMs: first.durationMs, event: firstEvent, recovered: !second.error, recovery: "retry" }, first.error);
-      if (!second.error) return second;
+      if (!second.error) return settled(second);
       if (isScriptError(second.error)) logFailure({ tool, durationMs: second.durationMs, event: isScriptTimeout(second.error) ? "timeout" : "script_error", recovered: false }, second.error);
     } else if (isScriptError(first.error)) {
       logFailure({ tool, durationMs: first.durationMs, event: isScriptTimeout(first.error) ? "timeout" : "script_error", recovered: Boolean(fallback), ...recovery }, first.error);

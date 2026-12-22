@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createBridge } from "../src/server.js";
-import { createInventoryReader, inventoryNote } from "../src/inventory.js";
+import { createInventoryReader, inventoryCall, inventoryNote } from "../src/inventory.js";
 import { markInventoryChanged } from "../src/inventory-context.js";
 import { COMPACT_WINDOWS_BYTES, capCompactRows, pageReuseMs, shapeWindows } from "../src/listing.js";
 
@@ -271,6 +271,60 @@ test("a reused read older than a failed one is stale; a script error says AppleS
   await reader({ allowStale: true });
   const after = await reader({ allowStale: true, pageReuseMs: 60_000 });
   assert.deepEqual([after.inventoryStale, after.inventoryShared], [false, true]);
+});
+
+test("a hot reuse after a sibling's failed read stays fresh: CDP page tools never see it as stale", async () => {
+  const inventory = liveInventory({ windows: 4 });
+  let fail = false, clock = 12_000_000;
+  const reader = createInventoryReader({ file: null, hotMs: 2_000, log() {}, now: () => clock, wait: async () => {},
+    read: async () => { if (fail) throw new Error("Dia scripting failed: -1743"); return structuredClone(inventory); } });
+  await reader({ allowStale: true });
+  clock += 500; fail = true;
+  // A guarded caller's retried read (not shareable) fails without a fallback.
+  await assert.rejects(reader({ retry: true }), /Dia scripting failed/);
+  clock += 500;
+  const call = { stale: null };
+  const hot = await inventoryCall.run(call, () => reader({ allowStale: true }));
+  assert.deepEqual([hot.inventoryShared, hot.inventoryStale, hot.inventoryTimeout], [true, false, undefined]);
+  assert.equal(call.stale, null, "no stale note for the call");
+  // The same read reused as a cursor page (past the hot window) is marked stale.
+  clock += 2_000;
+  const page = await inventoryCall.run(call, () => reader({ allowStale: true, pageReuseMs: 60_000 }));
+  assert.equal(page.inventoryStale, true);
+  assert.equal(call.stale, page);
+});
+
+test("a slow failure that started before a newer scan never marks that scan stale", async () => {
+  const inventory = liveInventory({ windows: 4 });
+  let clock = 13_000_000, reject;
+  const reads = [() => new Promise((_, no) => { reject = no; }), async () => structuredClone(inventory)];
+  const reader = createInventoryReader({ file: null, hotMs: 0, log() {}, now: () => clock, read: () => reads.shift()() });
+  const slow = reader({});
+  while (!reject) await new Promise(resolve => setImmediate(resolve));
+  clock += 1_000;
+  await reader({}); // a scan that starts and succeeds while the first is in flight
+  clock += 24_000;
+  reject(new Error("osascript timed out after 25000ms"));
+  await assert.rejects(slow, /timed out/);
+  clock += 1_000;
+  const page = await reader({ allowStale: true, pageReuseMs: 60_000 });
+  assert.deepEqual([page.inventoryShared, page.inventoryStale], [true, false]);
+});
+
+test("a fresh native read later in the same call clears the call's stale note", async () => {
+  const inventory = liveInventory({ windows: 4 });
+  let fail = false, clock = 14_000_000;
+  const reader = createInventoryReader({ file: null, hotMs: 0, log() {}, now: () => clock,
+    read: async () => { if (fail) throw new Error("osascript timed out after 25000ms"); return structuredClone(inventory); } });
+  await reader({ allowStale: true });
+  clock += 5_000; fail = true;
+  const call = { stale: null };
+  const stale = await inventoryCall.run(call, () => reader({ allowStale: true }));
+  assert.equal(stale.inventoryStale, true);
+  assert.equal(call.stale, stale);
+  fail = false;
+  await inventoryCall.run(call, () => reader({}));
+  assert.equal(call.stale, null);
 });
 
 test("pageReuseMs reads DIA_LIST_PAGE_REUSE_MS, clamps it and treats empty as unset", t => {
