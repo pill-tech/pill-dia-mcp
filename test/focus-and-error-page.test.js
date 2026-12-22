@@ -155,14 +155,14 @@ test("verifyDiaFocus: an unreadable frontmost app is never focused", async () =>
 });
 
 // A JXA stand-in for one Dia window with one profile and two tabs.
-function jxaFixture({ objc = true, activateFn = true, windowIndex = 2, activeTabAfterFocus = true } = {}) {
+function jxaFixture({ objc = true, activateFn = true, windowIndex = 2, activeTabAfterFocus = true, indexReadable = true } = {}) {
   const calls = [];
   let index = windowIndex, active = "t1";
   const tabs = ["t1", "t2"].map(id => ({ id: () => id, focus: () => { calls.push(["focus", id]); if (activeTabAfterFocus) active = id; } }));
   const profile = { name: () => "Alpha", tabs: () => tabs, focus: () => calls.push(["profileFocus"]) };
   const window = { id: () => "win-1", profiles: () => [profile], activeTab: () => tabs.find(tab => tab.id() === active) };
   Object.defineProperty(window, "index", {
-    get: () => Object.assign(() => index, {}),
+    get: () => Object.assign(() => { if (!indexReadable) throw new Error("Can't get index."); return index; }, {}),
     set: value => { calls.push(["index", value]); index = value; }
   });
   const windows = Object.assign(() => [window], { profiles: { tabs: { id: () => [[tabs.map(tab => tab.id())]] } }, 0: window });
@@ -378,6 +378,13 @@ test("the post-activation raise is bounded and honest when the target never come
   // One focus, then FOCUS_RAISE_ATTEMPTS re-raises in the focus script and as many in the recheck.
   assert.equal(j.calls.filter(call => call[0] === "tabFocus").length, 1 + 2 * FOCUS_RAISE_ATTEMPTS);
   assert.ok(!j.calls.some(call => ["tabFocus", "setIndex"].includes(call[0]) && call[1] === "user-win"));
+});
+
+test("the post-activation raise leaves a window whose order cannot be read alone", async () => {
+  const j = jxaFixture({ indexReadable: false });
+  const result = await focusDiaTab("t2", { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() });
+  assert.deepEqual(j.calls.filter(call => call[0] === "focus"), [["focus", "t2"]], "no blind re-focus");
+  assert.equal(result.appFrontmost, true);
 });
 
 test("focus rechecks the window once Dia is in front when activation landed after the focus script read the order", async () => {

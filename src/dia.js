@@ -689,7 +689,9 @@ for (let attempt = 0; attempt < ${FOCUS_RAISE_ATTEMPTS}; attempt++) {
   if (!win) break;
   let index = null;
   try { index = Number(win.index()); } catch (_) {}
-  if (index === 1) break;
+  // Only a window known to sit behind another is raised: an unreadable order
+  // gives nothing to check a raise against.
+  if (!Number.isInteger(index) || index <= 1) break;
   try { win.index = 1; } catch (_) {}
   let raised = false;
   try { raised = Number(win.index()) === 1; } catch (_) {}
