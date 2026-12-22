@@ -200,7 +200,8 @@ test("focusDiaTab raises the window, activates Dia through its dictionary and Ap
   const result = await focusDiaTab("t2", { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() });
   assert.deepEqual(result, { tabId: "t2", profile: "Alpha", windowId: "win-1", focused: true, appFrontmost: true, windowFrontmost: true, tabActive: true,
     frontmostApp: { name: "Dia", bundleId: "company.thebrowser.dia" } });
-  assert.deepEqual(j.calls, [["focus", "t2"], ["import", "AppKit"], ["index", 1], ["activate"], ["lookup", "company.thebrowser.dia"], ["appKit", 2]]);
+  // The front app is sampled before focus(), which brings Dia forward by itself.
+  assert.deepEqual(j.calls, [["import", "AppKit"], ["focus", "t2"], ["index", 1], ["activate"], ["lookup", "company.thebrowser.dia"], ["appKit", 2]]);
 });
 
 test("focusDiaTab passes Dia's pid for the retry and reports an unsurfaced tab", async () => {
@@ -223,7 +224,7 @@ test("focusDiaProfile activates Dia and returns verified focus for the window", 
   const result = await focusDiaProfile("Alpha", "win-1", { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() });
   assert.deepEqual(result, { profile: "Alpha", windowId: "win-1", focused: true, appFrontmost: true, windowFrontmost: true, tabActive: true,
     frontmostApp: { name: "Dia", bundleId: "company.thebrowser.dia" } });
-  assert.deepEqual(j.calls.slice(0, 4), [["profileFocus"], ["import", "AppKit"], ["index", 1], ["activate"]]);
+  assert.deepEqual(j.calls.slice(0, 4), [["import", "AppKit"], ["profileFocus"], ["index", 1], ["activate"]]);
   const behind = await focusDiaProfile("Alpha", "win-1", { run: jxaFixture().run, frontmost: fronts(CHROME).frontmost, activate: async () => {}, ...clock() });
   assert.equal(behind.focused, false);
 });
@@ -246,11 +247,18 @@ test("focusDiaProfile activates Dia and returns verified focus for the window", 
 // with [null, null] for a read whose tab no longer resolved. frontmostBefore is
 // the app NSWorkspace reports before the focus script activates Dia (null: the
 // read throws); idUnreadable lists windows whose id() read throws.
+// indexZero stands in for real Dia's read-only window index: index() reads 0 for
+// every open window and setting it throws -10006. bulkWindowIds adds Dia's bulk
+// Dia.windows.id() read, front to back (without it the order comes from a walk).
+// focusActivatesDia: a tab or profile focus() brings Dia in front of other apps,
+// as Dia's does, so NSWorkspace reports Dia frontmost from then on.
 const invalidIndex = () => Object.assign(new Error("Invalid index."), { errorNumber: -1719 });
 function multiWindowFixture({ missingError = invalidIndex, focusRaises = true, indexWritable = false, minimized = false, unminimizeRaises = false, raiseOnMinimizedRead = null, bulkPerWindow = false,
   raiseOn = raiseOnMinimizedRead ? { at: "minimized", window: raiseOnMinimizedRead } : null, globalBulk = true, agentInFront = false, userProfile = "Personal",
-  activationRaises = null, frontmostBefore = DIA.bundleId, idUnreadable = [] } = {}) {
+  activationRaises = null, frontmostBefore = DIA.bundleId, idUnreadable = [], indexZero = false, bulkWindowIds = false, focusActivatesDia = false } = {}) {
   const calls = [], tabIdReads = [];
+  let frontBundle = frontmostBefore;
+  const focusedDia = () => { if (focusActivatesDia) frontBundle = DIA.bundleId; };
   const USER = { id: "user-win", profile: userProfile, tabs: ["u1", "u2"], active: "u1", minimized: false };
   const AGENT = { id: "agent-win", profile: "pill.dev", tabs: ["a1", "a2"], active: "a1", minimized };
   let order = agentInFront ? [AGENT, USER] : [USER, AGENT];
@@ -271,20 +279,21 @@ function multiWindowFixture({ missingError = invalidIndex, focusRaises = true, i
       title: () => `title ${tab().id}`, url: () => "about:blank",
       close: () => { const { win, id } = tab(); calls.push(["tabClose", win.id, id]); win.tabs = win.tabs.filter(other => other !== id); },
       execute: () => { const { win, id } = tab(); calls.push(["tabExecute", win.id, id]); return 42; },
-      focus: () => { const { win, id } = tab(); calls.push(["tabFocus", win.id, id]); win.active = id; if (focusRaises) raise(win, "focus"); hook("focus"); } };
+      focus: () => { const { win, id } = tab(); calls.push(["tabFocus", win.id, id]); win.active = id; focusedDia(); if (focusRaises) raise(win, "focus"); hook("focus"); } };
   };
   const windowSpec = resolveWindow => {
     const resolve = () => { const win = resolveWindow(); if (!win) throw missingError(); return win; };
     const profile = { name: () => { const name = resolve().profile; hook("profileName"); return name; },
-      focus: () => { const win = resolve(); calls.push(["profileFocus", win.id, win.profile]); if (focusRaises) raise(win, "focus"); hook("focus"); },
+      focus: () => { const win = resolve(); calls.push(["profileFocus", win.id, win.profile]); focusedDia(); if (focusRaises) raise(win, "focus"); hook("focus"); },
       tabs: indexed(() => resolve().tabs.map((_, ti) => tabSpec(resolve, ti)), ti => tabSpec(resolve, ti)) };
     const profiles = indexed(() => [profile], pi => pi === 0 ? profile : undefined,
       bulkPerWindow ? { tabs: { id: () => { calls.push(["windowBulkRead", resolve().id]); return [resolve().tabs.slice()]; } } } : {});
     // A function's own name is read-only, so the bulk name read is defined, not assigned.
     if (bulkPerWindow) Object.defineProperty(profiles, "name", { value: () => { calls.push(["windowProfileNames", resolve().id]); return [resolve().profile]; } });
     const spec = { id: () => { const id = resolve().id; if (idUnreadable.includes(id)) throw new Error("Can't get id."); hook("windowId", id); return id; }, activeTab: () => ({ id: () => resolve().active }), profiles };
-    Object.defineProperty(spec, "index", { get: () => () => order.indexOf(resolve()) + 1, set: value => {
+    Object.defineProperty(spec, "index", { get: () => () => indexZero ? (resolve(), 0) : order.indexOf(resolve()) + 1, set: value => {
       calls.push(["setIndex", resolve().id, value]);
+      if (indexZero) throw Object.assign(new Error("Can't set index of window. Access not allowed."), { errorNumber: -10006 });
       if (!indexWritable) throw new Error("Can't set index of window. Access not allowed.");
       if (value === 1) raise(resolve(), "index");
     } });
@@ -302,14 +311,15 @@ function multiWindowFixture({ missingError = invalidIndex, focusRaises = true, i
   const positional = i => windowSpec(() => order[i]);
   const windows = indexed(() => order.map((_, i) => positional(i)), positional, {
     byId: id => windowSpec(() => order.find(win => win.id === id)),
-    ...(globalBulk ? { profiles: { tabs: { id: () => order.map(win => [win.tabs.slice()]) } } } : {})
+    ...(globalBulk ? { profiles: { tabs: { id: () => order.map(win => [win.tabs.slice()]) } } } : {}),
+    ...(bulkWindowIds ? { id: () => { calls.push(["windowIds"]); if (order.some(win => idUnreadable.includes(win.id))) throw new Error("Can't get id."); return order.map(win => win.id); } } : {})
   });
   // activationRaises: activating Dia brings that window (Dia's previous front window) forward again.
   const activated = () => { if (activationRaises) raise(order.find(win => win.id === activationRaises), "activate"); };
   const Dia = { windows, activate: () => { calls.push(["activate"]); activated(); } };
   const app = { isNil: () => false, processIdentifier: 4242, activateWithOptions: () => { calls.push(["appKit"]); activated(); return true; } };
   const context = { Application: () => Dia, console: { log: () => {} }, ObjC: { import: () => {}, unwrap: value => value },
-    $: { NSWorkspace: workspace(frontmostBefore), NSApplicationActivateIgnoringOtherApps: 2, NSRunningApplication: { runningApplicationsWithBundleIdentifier: () => ({ count: 1, objectAtIndex: () => app }) } } };
+    $: { get NSWorkspace() { return workspace(frontBundle); }, NSApplicationActivateIgnoringOtherApps: 2, NSRunningApplication: { runningApplicationsWithBundleIdentifier: () => ({ count: 1, objectAtIndex: () => app }) } } };
   return { calls, tabIdReads, USER, AGENT, order: () => order.map(win => win.id), run: async source => JSON.parse(runInNewContext(source, { ...context })), context,
     raise: id => raise(order.find(win => win.id === id), "later"), setFocusRaises: value => { focusRaises = value; } };
 }
@@ -617,6 +627,107 @@ test("verifyDiaFocus fails closed on an unconfirmed window even when Dia is in f
   // Another app still in front keeps its own, more useful warning.
   const behind = await verifyDiaFocus({ windowId: null, windowIndex: null, tabActive: null, diaWasFrontmost: false, windowUnconfirmed: true }, { frontmost: fronts(CHROME).frontmost, ...clock(), timeoutMs: 0 });
   assert.equal(behind.focused, false); assert.match(behind.warning, /Google Chrome is still the frontmost app/);
+});
+
+// Real Dia: window index is read-only and reads 0 for every open window, while
+// Dia.windows (and its bulk id read) lists windows front to back. The order is
+// read from that list instead, so a 0 no longer reads as a closed window.
+const zeroIndexFocus = [
+  { name: "focusDiaTab", focus: (j, run, frontmost) => focusDiaTab("a2", { run, frontmost, activate: async () => {}, ...clock() }), focusCall: "tabFocus", refocus: "refocus tab a2" },
+  { name: "focusDiaProfile", focus: (j, run, frontmost) => focusDiaProfile("pill.dev", "agent-win", { run, frontmost, activate: async () => {}, ...clock() }), focusCall: "profileFocus", refocus: "refocus profile pill.dev" }
+];
+const recorded = j => { const runs = []; return { runs, run: async (source, label) => { const value = await j.run(source); runs.push([label, value]); return value; } }; };
+
+for (const action of zeroIndexFocus) {
+  for (const bulkWindowIds of [true, false]) {
+    const via = bulkWindowIds ? "bulk window ids" : "windows walk";
+    test(`${action.name} with Dia's constant-zero window index: a target behind the user's window that focus() raises is focused (${via})`, async () => {
+      for (const frontmostBefore of [DIA.bundleId, CHROME.bundleId]) {
+        const j = multiWindowFixture({ indexZero: true, bulkWindowIds, focusRaises: true, frontmostBefore }), r = recorded(j);
+        const result = await action.focus(j, r.run, fronts(DIA).frontmost);
+        const what = `${via}, ${frontmostBefore}`;
+        assert.equal(result.windowId, "agent-win", what);
+        assert.equal(result.focused, true, what); assert.equal(result.windowFrontmost, true, what); assert.equal(result.warning, undefined, what);
+        assert.equal(r.runs[0][1].windowIndex, 1, `${what}: the 0 index resolved from Dia's front-to-back window list`);
+        // Only a Dia that was already frontmost skips the recheck.
+        const rechecked = frontmostBefore !== DIA.bundleId;
+        assert.deepEqual(r.runs.map(([label]) => label).slice(1), rechecked ? [action.refocus] : [], what);
+        if (rechecked) assert.equal(r.runs[1][1].windowIndex, 1, what);
+        assert.equal(j.calls.some(call => call[0] === "windowIds"), bulkWindowIds, what);
+        assert.deepEqual(j.order(), ["agent-win", "user-win"], what);
+        assert.ok(!j.calls.some(call => [action.focusCall, "setIndex"].includes(call[0]) && call[1] === "user-win"), `${what}: nothing raises the user's window`);
+      }
+    });
+
+    test(`${action.name} with Dia's constant-zero window index: a target that never rises is retried a bounded number of times and not focused (${via})`, async () => {
+      const j = multiWindowFixture({ indexZero: true, bulkWindowIds, focusRaises: false, frontmostBefore: CHROME.bundleId }), r = recorded(j);
+      const result = await action.focus(j, r.run, fronts(DIA).frontmost);
+      assert.equal(result.appFrontmost, true); assert.equal(result.windowFrontmost, false); assert.equal(result.focused, false);
+      assert.match(result.warning, /this window did not become its front window/);
+      assert.equal(r.runs[0][1].windowIndex, 2, "the target sits behind the user's window");
+      // One focus, then FOCUS_RAISE_ATTEMPTS re-raises in the focus script and as many in the recheck: no early break on index 0.
+      assert.equal(j.calls.filter(call => call[0] === action.focusCall).length, 1 + 2 * FOCUS_RAISE_ATTEMPTS);
+      // index = 1 is tried (and refused, -10006) before activation and on every re-raise.
+      assert.equal(j.calls.filter(call => call[0] === "setIndex" && call[1] === "agent-win").length, 1 + 2 * FOCUS_RAISE_ATTEMPTS);
+      assert.deepEqual(j.order(), ["user-win", "agent-win"]);
+      assert.ok(!j.calls.some(call => [action.focusCall, "setIndex"].includes(call[0]) && call[1] === "user-win"));
+    });
+  }
+
+  test(`${action.name} with Dia's constant-zero window index: a target that closes mid-focus is reported closed, not focused`, async () => {
+    for (const bulkWindowIds of [true, false]) {
+      const j = multiWindowFixture({ indexZero: true, bulkWindowIds, focusRaises: true, frontmostBefore: CHROME.bundleId, raiseOn: { at: "focus", window: "agent-win", close: true } }), r = recorded(j);
+      const result = await action.focus(j, r.run, fronts(DIA).frontmost);
+      assert.deepEqual(j.calls.filter(call => call[0] === "close"), [["close", "agent-win"]]);
+      assert.equal(r.runs[0][1].windowIndex, 0);
+      assert.equal(r.runs.length, 1, "a closed window has nothing to recheck");
+      assert.equal(result.windowFrontmost, false); assert.equal(result.focused, false);
+      assert.match(result.warning, /this window did not become its front window/);
+    }
+  });
+}
+
+test("with Dia's constant-zero window index and an unreadable window id, the order is unknown (never closed): fail closed from another app, best effort when Dia was frontmost", async () => {
+  for (const [name, focus] of [
+    ["tab", (run) => focusDiaTab("a2", { run, frontmost: fronts(DIA).frontmost, ...clock() })],
+    ["profile", (run) => focusDiaProfile("pill.dev", null, { run, frontmost: fronts(DIA).frontmost, ...clock() })]
+  ]) {
+    for (const bulkWindowIds of [true, false]) {
+      const what = `${name}, ${bulkWindowIds ? "bulk" : "walk"}`;
+      // Another app was in front: the positional window is never read.
+      const j = multiWindowFixture({ indexZero: true, bulkWindowIds, agentInFront: true, idUnreadable: ["agent-win"], frontmostBefore: CHROME.bundleId, activationRaises: "user-win" }), r = recorded(j);
+      const closed = await focus(r.run);
+      assert.equal(r.runs[0][1].windowUnconfirmed, true, what); assert.equal(r.runs[0][1].windowIndex, null, what);
+      assert.equal(closed.focused, false, what); assert.match(closed.warning, /id could not be read/, what);
+      // Dia was already frontmost: the positional read stays best effort, and its 0 reads as unknown, not closed.
+      const k = multiWindowFixture({ indexZero: true, bulkWindowIds, agentInFront: true, idUnreadable: ["agent-win"] }), q = recorded(k);
+      const best = await focus(q.run);
+      assert.equal(q.runs[0][1].windowUnconfirmed, false, what);
+      assert.equal(q.runs[0][1].windowIndex, null, `${what}: index 0 without an id is an unknown order, not a closed window`);
+      assert.equal(q.runs.length, 1, `${what}: no id, so no recheck`);
+      assert.equal(best.focused, true, what); assert.equal(best.windowFrontmost, true, what); assert.equal(best.warning, undefined, what);
+      assert.ok(!k.calls.some(call => call[0] === "setIndex"), `${what}: an unknown order is never re-raised`);
+    }
+  }
+});
+
+// N1: Dia's tab and profile focus() bring Dia in front of other apps themselves,
+// so the front app is sampled before them; a read after focus() would always say
+// Dia was frontmost and skip the recheck.
+test("diaWasFrontmost is sampled before focus(), which brings Dia forward by itself, so the recheck still runs", async () => {
+  for (const action of zeroIndexFocus) {
+    for (const indexZero of [false, true]) {
+      for (const before of [CHROME.bundleId, "com.apple.finder"]) {
+        const what = `${action.name}, indexZero ${indexZero}, ${before}`;
+        const j = multiWindowFixture({ indexZero, bulkWindowIds: indexZero, focusRaises: true, focusActivatesDia: true, frontmostBefore: before }), r = recorded(j);
+        const result = await action.focus(j, r.run, fronts(DIA).frontmost);
+        assert.equal(j.context.$.NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier, DIA.bundleId, `${what}: focus() did bring Dia forward`);
+        assert.equal(r.runs[0][1].diaWasFrontmost, false, what);
+        assert.deepEqual(r.runs.map(([label]) => label).slice(1), [action.refocus], `${what}: the refocus recheck ran`);
+        assert.equal(result.focused, true, what);
+      }
+    }
+  }
 });
 
 test("the focus recheck runs as its own refocus osascript step, so its latency is logged apart from the focus script", async () => {

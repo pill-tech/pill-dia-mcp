@@ -32,6 +32,44 @@ test("zipInventory preserves order, empty tabs, coercions, null URLs and failed 
   assert.deepEqual(zipInventory({ ...raw, windowIndexes: [2, 1], appFrontmost: false }).map(window => window.frontmost), [false, false]);
 });
 
+// Real Dia's window index is read-only and reads 0 for every open window; its
+// windows are listed front to back, so then the first one is Dia's front window.
+test("Dia's constant-zero window index falls back to front-to-back position; a positive index keeps the exact index 1 check", () => {
+  const raw = { ids: ["front", "back"], names: ["a", "b"], profileNames: [["P"], ["Q"]], profileIndexes: [[1], [1]], tabIds: [[[]], [[]]], titles: [[[]], [[]]], urls: [[[]], [[]]], loading: [[[]], [[]]], activeProfiles: ["P", "Q"], activeTabs: ["", ""] };
+  const frontmost = extra => zipInventory({ ...raw, ...extra }).map(window => window.frontmost);
+  assert.deepEqual(frontmost({ windowIndexes: [0, 0], appFrontmost: true }), [true, false]);
+  assert.deepEqual(frontmost({ windowIndexes: [0, 0], appFrontmost: false }), [false, false]);
+  assert.deepEqual(frontmost({ windowIndexes: [2, 1], appFrontmost: true }), [false, true]);
+  assert.deepEqual(frontmost({ windowIndexes: [2, 1], appFrontmost: false }), [false, false]);
+  // Only an all-zero read is Dia's constant zero; a mixed read keeps the exact check.
+  assert.deepEqual(frontmost({ windowIndexes: [0, 1], appFrontmost: true }), [false, true]);
+  assert.deepEqual(frontmost({ appFrontmost: true }), [undefined, undefined], "no index read: frontmost stays omitted");
+  assert.equal("frontmost" in zipInventory(raw)[0], false);
+
+  const walk = (indexes, front) => {
+    const windows = ["front", "back"].map((id, w) => ({ id: () => id, name: () => id, profiles: () => [], activeProfile: () => { throw new Error("none"); }, activeTab: () => { throw new Error("none"); },
+      ...(indexes ? { index: () => indexes[w] } : {}) }));
+    const W = () => windows;
+    W.id = () => ["front", "back"]; Object.defineProperty(W, "name", { value: () => ["front", "back"] });
+    W.profiles = { name: () => [[], []], index: () => [[], []], tabs: { id: () => [[], []], title: () => [[], []], url: () => [[], []], loading: () => [[], []] } };
+    W.activeProfile = { name: () => ["", ""] }; W.activeTab = { id: () => ["", ""] };
+    if (indexes) W.index = () => indexes.slice();
+    const context = { Application: () => ({ windows: W }), delay() {}, ObjC: { import() {}, unwrap: value => value },
+      $: { NSWorkspace: { sharedWorkspace: { frontmostApplication: { bundleIdentifier: front } } } } };
+    const walked = JSON.parse(runInNewContext(JXA_INVENTORY_WALK, { ...context }));
+    const bulk = JSON.parse(runInNewContext(JXA_INVENTORY, { ...context }));
+    assert.equal(bulk.bulkFallback, false);
+    assert.deepEqual(bulk.inventory.map(window => window.frontmost), walked.map(window => window.frontmost), "the bulk read and the walk agree");
+    return walked.map(window => window.frontmost);
+  };
+  const DIA_ID = "company.thebrowser.dia";
+  assert.deepEqual(walk([0, 0], DIA_ID), [true, false]);
+  assert.deepEqual(walk([0, 0], "com.google.Chrome"), [false, false]);
+  assert.deepEqual(walk([2, 1], DIA_ID), [false, true]);
+  assert.deepEqual(walk([2, 1], "com.google.Chrome"), [false, false]);
+  assert.deepEqual(walk(null, DIA_ID), [undefined, undefined]);
+});
+
 test("JXA bulk failure walks, and wrong active bulk shape falls back per window", () => {
   const tab = { id: () => "t", title: () => "title", url: () => null, loading: () => false };
   const profile = { name: () => "Alpha", index: () => 1, tabs: () => [tab] };

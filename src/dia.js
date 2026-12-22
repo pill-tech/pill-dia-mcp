@@ -225,6 +225,12 @@ export function zipInventory(raw) {
   const ids = raw.ids;
   array(ids, ids.length);
   for (const key of ["names", "profileNames", "profileIndexes", "tabIds", "titles", "urls", "loading", "activeProfiles", "activeTabs"]) array(raw[key], ids.length);
+  // Dia's window index is read-only and reads 0 for every open window. Its
+  // windows collection is still ordered front to back, so when every window
+  // reads 0 the first one is Dia's front window. Any positive index keeps the
+  // exact index 1 check.
+  const windowIndexes = raw.windowIndexes;
+  const positional = Array.isArray(windowIndexes) && windowIndexes.length === ids.length && windowIndexes.every(index => index === 0);
   return ids.map((id, w) => {
     const names = raw.profileNames[w];
     array(names, names.length);
@@ -241,7 +247,7 @@ export function zipInventory(raw) {
       }) };
     });
     return { id: String(id), name: String(raw.names[w]), activeProfile: String(raw.activeProfiles[w]), activeTabId: String(raw.activeTabs[w]), profiles,
-      ...(raw.windowIndexes ? { frontmost: raw.appFrontmost === true && Number(raw.windowIndexes[w]) === 1 } : {}) };
+      ...(windowIndexes ? { frontmost: raw.appFrontmost === true && (positional ? w === 0 : Number(windowIndexes[w]) === 1) } : {}) };
   });
 }
 
@@ -250,7 +256,7 @@ ${JXA_STEP}
 scriptStep("inventory_walk");
 const Dia = Application("${DIA_BUNDLE_ID}");
 const appFrontmost = (() => { try { ObjC.import('AppKit'); return ObjC.unwrap($.NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier) === "${DIA_BUNDLE_ID}"; } catch { return false; } })();
-const out = [];
+const rows = [], windowIndexes = [];
 for (const w of Dia.windows()) {
   const profiles = [];
   for (const p of w.profiles()) {
@@ -276,15 +282,20 @@ for (const w of Dia.windows()) {
   try { activeTabId = String(w.activeTab().id()); } catch (_) {}
   let windowIndex;
   try { windowIndex = Number(w.index()); } catch {}
-  out.push({
-    id: String(w.id()),
-    name: String(w.name()),
-    ...(Number.isInteger(windowIndex) ? { frontmost: appFrontmost && windowIndex === 1 } : {}),
-    activeProfile,
-    activeTabId,
-    profiles
-  });
+  windowIndexes.push(windowIndex);
+  rows.push({ id: String(w.id()), name: String(w.name()), activeProfile, activeTabId, profiles });
 }
+// Dia's read-only window index reads 0 for every open window; its windows are
+// still listed front to back, so then the first one is Dia's front window.
+const positional = windowIndexes.length > 0 && windowIndexes.every(index => index === 0);
+const out = rows.map((row, w) => ({
+  id: row.id,
+  name: row.name,
+  ...(Number.isInteger(windowIndexes[w]) ? { frontmost: appFrontmost && (positional ? w === 0 : windowIndexes[w] === 1) } : {}),
+  activeProfile: row.activeProfile,
+  activeTabId: row.activeTabId,
+  profiles: row.profiles
+}));
 JSON.stringify(out);
 `;
 
@@ -615,6 +626,38 @@ function diaWindowById(id, fallback) {
   return null;
 }`;
 
+// A window's 1-based front-to-back order inside Dia: 1 is Dia's front window, 0
+// a window that is gone, null an order that could not be read. Dia's dictionary
+// makes window index read-only and it reads 0 for every open window, so a 0 is
+// resolved again from the windows collection, which Dia lists front to back
+// (the same order as macOS's own window list): by its bulk id read, else by a
+// walk. Without an id there is nothing to find there, so the order is unknown,
+// never 0. A positive index (other scripting dictionaries, a future Dia) is
+// used as is.
+const JXA_WINDOW_ORDER = `
+function diaWindowOrder(win, id) {
+  let raw;
+  try { raw = Number(win.index()); } catch (_) { return null; }
+  if (!Number.isInteger(raw) || raw < 0) return null;
+  if (raw >= 1) return raw;
+  if (id === null) return null;
+  try {
+    if (typeof Dia.windows.id === "function") {
+      const ids = Dia.windows.id();
+      if (Array.isArray(ids)) { const pos = ids.findIndex(x => String(x) === id); return pos >= 0 ? pos + 1 : 0; }
+    }
+  } catch (_) {}
+  try {
+    const list = Dia.windows();
+    let unreadable = false;
+    for (let i = 0; i < list.length; i++) {
+      try { if (String(list[i].id()) === id) return i + 1; } catch (_) { unreadable = true; }
+    }
+    return unreadable ? null : 0;
+  } catch (_) {}
+  return null;
+}`;
+
 // Resolves tab wanted under one (id-anchored) window: only at the given profile
 // and tab offsets when there are any (the caller's own walk covers a miss), else
 // by the window's own bulk [profile][tab] id read, else by walking it. Every
@@ -689,36 +732,42 @@ function jxaRaiseTarget(refocus) {
 for (let attempt = 0; attempt < ${FOCUS_RAISE_ATTEMPTS}; attempt++) {
   const win = diaWindowById(targetWindowId, null);
   if (!win) break;
-  let index = null;
-  try { index = Number(win.index()); } catch (_) {}
+  const index = diaWindowOrder(win, targetWindowId);
   // Only a window known to sit behind another is raised: an unreadable order
   // gives nothing to check a raise against.
   if (!Number.isInteger(index) || index <= 1) break;
   try { win.index = 1; } catch (_) {}
-  let raised = false;
-  try { raised = Number(win.index()) === 1; } catch (_) {}
+  const raised = diaWindowOrder(win, targetWindowId) === 1;
   if (!raised) { try { ${refocus} } catch (_) {} }
   if (typeof delay === "function") delay(${FOCUS_RAISE_SETTLE_S});
 }`;
 }
 
 // diaWasFrontmost records whether Dia was already the frontmost app before this
-// script activated it (NSWorkspace, the same no-TCC read as jxaFrontmostApp):
-// true or false from a readable bundle id, null when it could not be read. Only
-// true lets the caller trust this script's window order without a recheck, and
-// only true lets a window whose id could not be read be read by position at all.
-function jxaForegroundDia(windowExpr, refocus, tabCheck = "") {
+// script touched any window (NSWorkspace, the same no-TCC read as
+// jxaFrontmostApp): true or false from a readable bundle id, null when it could
+// not be read. Only true lets the caller trust this script's window order
+// without a recheck, and only true lets a window whose id could not be read be
+// read by position at all. It is read first, before the un-minimize and before
+// focus(): Dia's tab and profile focus() bring Dia forward themselves, so a
+// read after them reports Dia frontmost even when another app was in front.
+function jxaReadDiaWasFrontmost() {
   return `
-let windowId = targetWindowId, windowIndex = null, tabActive = null, diaPid = null, diaWasFrontmost = null, windowUnconfirmed = false;
-let appKit = false;
+let appKit = false, diaWasFrontmost = null;
 try { if (typeof ObjC !== "undefined") { ObjC.import("AppKit"); appKit = true; } } catch (_) {}
 if (appKit) {
   try {
     const before = ObjC.unwrap($.NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier);
     if (typeof before === "string" && before) diaWasFrontmost = before === ${quoteAppleScriptString(DIA_BUNDLE_ID)};
   } catch (_) {}
+}`;
 }
-try { const win = diaWindowById(targetWindowId, null); if (win && Number(win.index()) !== 1) win.index = 1; } catch (_) {}
+
+// Runs after jxaReadDiaWasFrontmost, whose appKit and diaWasFrontmost it uses.
+function jxaForegroundDia(windowExpr, refocus, tabCheck = "") {
+  return `
+let windowId = targetWindowId, windowIndex = null, tabActive = null, diaPid = null, windowUnconfirmed = false;
+try { const win = diaWindowById(targetWindowId, null); const order = win ? diaWindowOrder(win, targetWindowId) : null; if (Number.isInteger(order) && order > 1) win.index = 1; } catch (_) {}
 try { if (typeof Dia.activate === "function") Dia.activate(); } catch (_) {}
 try {
   if (appKit) {
@@ -745,7 +794,7 @@ function jxaReadFocusTarget(windowExpr, tabCheck, trusted = "false") {
   return `
 const finalWindow = targetWindowId !== null || ${trusted} ? diaWindowById(targetWindowId, ${windowExpr}) : null;
 if (finalWindow) {
-  try { const index = Number(finalWindow.index()); if (Number.isInteger(index)) windowIndex = index; } catch (_) {}
+  try { const index = diaWindowOrder(finalWindow, targetWindowId); if (Number.isInteger(index)) windowIndex = index; } catch (_) {}
   ${tabCheck}
 } else if (targetWindowId !== null) {
   // The target window closed mid-focus: it is not Dia's front window, and its tab is not active.
@@ -764,6 +813,7 @@ function jxaRecheckFocus(windowId, { prelude = "", findTarget, refocus, tabCheck
   return `
 const Dia = Application(${quoteAppleScriptString(DIA_BUNDLE_ID)});
 ${JXA_WINDOW_BY_ID}
+${JXA_WINDOW_ORDER}
 ${prelude}
 const targetWindowId = ${quoteAppleScriptString(windowId)};
 let windowIndex = 0, tabActive = null, windowUnconfirmed = false;
@@ -876,6 +926,7 @@ export async function focusDiaProfile(profileName, windowId, { run = runJxa, fro
 const Dia = Application(${quoteAppleScriptString(DIA_BUNDLE_ID)});
 ${JXA_STEP}
 ${JXA_WINDOW_BY_ID}
+${JXA_WINDOW_ORDER}
 ${JXA_PROFILE_IN_WINDOW}
 scriptStep("find_window");
 const wantedWindow = ${quoteAppleScriptString(windowId || "")};
@@ -889,6 +940,7 @@ const wanted = ${quoteAppleScriptString(profileName)};
 scriptStep("find_profile");
 let profile = diaProfileIn(w, wanted);
 if (!profile) throw new Error("Unknown Dia profile: " + wanted);
+${jxaReadDiaWasFrontmost()}
 ${jxaCaptureFocusTarget("w", "profile")}
 if (unminimized) {
   try { const again = diaWindowById(targetWindowId, null); const match = again && diaProfileIn(again, wanted); if (match) profile = match; } catch (_) {}
@@ -993,6 +1045,8 @@ export async function focusDiaTab(tabId, { run = runJxa, frontmost, activate, sl
   const source = `
 const Dia = Application(${quoteAppleScriptString(DIA_BUNDLE_ID)});
 ${diaTabLookupJxa(quoteAppleScriptString(tabId))}
+${JXA_WINDOW_ORDER}
+${jxaReadDiaWasFrontmost()}
 ${jxaCaptureFocusTarget("found.window", "found.profile")}
 if (unminimized) {
   try { const again = diaWindowById(targetWindowId, null); const match = again && diaTabIn(again, wanted); if (match) found = match; } catch (_) {}
