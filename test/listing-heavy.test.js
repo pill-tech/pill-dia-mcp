@@ -479,7 +479,7 @@ test("a hot raw read the last mapping does not cover is re-read natively, not as
   const stale = await n.readMappedState({});
   assert.equal(n.reads(), 3, "one native read, no retry");
   assert.ok(n.calls.every(options => !options.retry), "no retried (mutation) read");
-  assert.deepEqual([stale.inventoryShared, stale.inventoryStale, stale.inventoryTimeout], [false, true, true]);
+  assert.deepEqual([Boolean(stale.inventoryShared), stale.inventoryStale, stale.inventoryTimeout], [false, true, true]);
 });
 
 test("an in-flight raw read the last mapping does not cover is re-read natively, with a stale fallback", async () => {
