@@ -506,8 +506,9 @@ export async function expireDeadPendingWindows({ windows, registry, targets, get
   return pruned;
 }
 
-// Dia lists windows newest-first, not front-to-back, so "first window" can be an agent
-// window. The user's window is the first one no agent registered.
+// Dia lists windows front to back (macOS's own z-order), so windows[0] can still be an
+// agent window (right after one is created or focused). The user's window is the
+// frontmost one no agent registered.
 export function mainWindowId(windows, registry, { targets = [] } = {}) {
   const { byId, ambiguous } = ownership(windows, registry, targets);
   return windows.find(window => !byId.has(window.id) && !ambiguous.has(window.id))?.id || null;

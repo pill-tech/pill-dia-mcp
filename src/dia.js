@@ -377,8 +377,10 @@ for (let attempt = 0; attempt < 2; attempt++) {
 JSON.stringify({ ...result, ...bulkMetadata });
 `;
 
-// Dia orders windows newest-first, not front-to-back, so callers pass the exact window
-// (normally the user's main window) instead of assuming windows()[0].
+// Dia lists windows front to back (macOS's own z-order), so windows()[0] is Dia's front
+// window, which can still be an agent window (right after one is created or focused).
+// Callers therefore pass the exact window (normally the user's main window) instead
+// of assuming windows()[0].
 function jxaActiveProfile(windowId) {
   return String.raw`
 const Dia = Application("${DIA_BUNDLE_ID}");
