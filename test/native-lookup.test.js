@@ -95,9 +95,12 @@ for (const operation of operations) {
       tabId: "400", profileName: "profile 24/3", title: "title 400", url: "about:blank", closed: true, route: "native_tab_close"
     });
     // The sandbox has no window id, index, active tab or ObjC: the guarded
-    // foregrounding steps fall back and the injected frontmost app decides.
-    if (operation.name === "focus") assert.deepEqual(result, { tabId: "400", profile: "profile 24/3", windowId: null, focused: true,
-      appFrontmost: true, windowFrontmost: true, tabActive: true, frontmostApp: { name: "Dia", bundleId: "company.thebrowser.dia" } });
+    // foregrounding steps fall back and the injected frontmost app decides
+    // whether Dia is in front. Without a window id, or a read showing Dia was
+    // already frontmost, the window itself is unconfirmed, so focus fails closed.
+    if (operation.name === "focus") assert.deepEqual(result, { tabId: "400", profile: "profile 24/3", windowId: null, focused: false,
+      appFrontmost: true, windowFrontmost: false, tabActive: true, frontmostApp: { name: "Dia", bundleId: "company.thebrowser.dia" },
+      warning: "Dia is in front, but this window's id could not be read, so it could not be confirmed as Dia's front window. Do not send desktop keystrokes or clicks; they would not reach Dia." });
     if (operation.name === "execute") {
       assert.deepEqual(result, { tabId: "400", result: "42" });
       assert.deepEqual(JSON.parse(JSON.stringify(f.actions[0].options)), { javascript });
