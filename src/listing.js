@@ -25,7 +25,7 @@ export function pageBytes(value) {
   return Number.isFinite(bytes) && bytes >= 1_000 ? Math.floor(bytes) : DEFAULT_PAGE_BYTES;
 }
 
-// How long a cursor page may reuse the native read its listing started from.
+// How long a cursor page may reuse this server's latest native read.
 export const DEFAULT_PAGE_REUSE_MS = 60_000;
 export function pageReuseMs(value) {
   const raw = value ?? process.env.DIA_LIST_PAGE_REUSE_MS;

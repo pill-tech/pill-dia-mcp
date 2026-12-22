@@ -208,8 +208,9 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
     // read qualifies: cached, shared or reused inventory always reads again.
     // A cursor page may reuse a read a raw reader (sweep, dia_windows) made after
     // this mapper's last fresh mapping. Reuse it only when that mapping covers it:
-    // otherwise the proof check below would escalate to a retried read with no
-    // stale fallback, so read natively (shareable, with fallback) instead.
+    // otherwise the proof check below would discard it for a native read anyway,
+    // after a wasted page reuse, targets() call and mapping, so read natively
+    // (shareable, with fallback) now instead.
     const state = reusedInventory || (isPreparedInventory(preparedInventory) ? preparedInventory
       : await inventory({ allowStale: !mutation, retry: mutation, ...(reuse ? {} : { reuse: false }),
         ...(!mutation && reuse && pageReuseMs > 0 ? { pageReuseMs, pageReuseIf: result => mappingCovers(result.inventory) } : {}) }));
