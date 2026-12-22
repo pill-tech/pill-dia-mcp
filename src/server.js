@@ -37,10 +37,10 @@ import * as windowsDefaults from "./windows.js";
 import * as tabsDefaults from "./tabs.js";
 import { redactValue, safeErrorMessage } from "./redact.js";
 import { loadContextMemory, rememberProfileContexts } from "./context-memory.js";
-import { DETAILS, OWNER_FILTERS, pageBytes, shapeProfiles, shapeWindows } from "./listing.js";
+import { DETAILS, OWNER_FILTERS, pageBytes, pageReuseMs, shapeProfiles, shapeWindows, wantsFull } from "./listing.js";
 import { createFocusIntent, sharedFocusIntent } from "./focus-intent.js";
 
-export function createBridge({ owner = currentOwner(), runTool = fn => fn(), sharedResources = false, lazySweeps = false, logger = defaultLog, onToolCall = () => {}, gpuBurst, cdp = {}, dia = {}, windows = {}, tabs = {}, memoryStore, readInventory: readInventorySource = defaultReadInventory, creationLog = defaultCreationLog, sweepOptions = {}, resourceOptions = {}, lifecycleOptions = {}, listPageBytes, toolTimeoutMs = Number(process.env.DIA_TOOL_TIMEOUT_MS) || 90_000,
+export function createBridge({ owner = currentOwner(), runTool = fn => fn(), sharedResources = false, lazySweeps = false, logger = defaultLog, onToolCall = () => {}, gpuBurst, cdp = {}, dia = {}, windows = {}, tabs = {}, memoryStore, readInventory: readInventorySource = defaultReadInventory, creationLog = defaultCreationLog, sweepOptions = {}, resourceOptions = {}, lifecycleOptions = {}, listPageBytes, listPageReuseMs, toolTimeoutMs = Number(process.env.DIA_TOOL_TIMEOUT_MS) || 90_000,
   focusIntent: injectedFocusIntent, server = new McpServer({ name: "pill-dia-mcp", version: VERSION }) } = {}) {
   // Tests build many bridges with stubbed CDP; a real ps/footprint reader there would
   // only add noise, so they opt in by passing gpuBurst.
@@ -156,6 +156,10 @@ async function windowRegistry(inventory, inventoryStale = false) {
 // Listing replies are read by agents, not people: no indentation keeps them small.
 const COMPACT_JSON_TOOLS = new Set(["dia_profiles", "dia_windows"]);
 const LIST_PAGE_BYTES = pageBytes(listPageBytes);
+const LIST_PAGE_REUSE_MS = pageReuseMs(listPageReuseMs);
+// A cursor page continues its first page's snapshot: it reuses that native read
+// while it is recent instead of scanning every window and tab again.
+const listingRead = args => wantsFull(args) && typeof args?.cursor === "string" && args.cursor.length ? { pageReuseMs: LIST_PAGE_REUSE_MS } : {};
 
 function textResult(value, compactJson = false) {
   const safe = redactValue(value);
@@ -345,8 +349,8 @@ async function prepareNativeTab(tabId) {
 
 // dia_profiles without the debugging endpoint: AppleScript inventory only, no
 // context mappings, and never a heal (read-only tools must not restart Dia).
-async function inventoryWithoutCdp() {
-  const state = await readInventory({ allowStale: true });
+async function inventoryWithoutCdp(read = {}) {
+  const state = await readInventory({ allowStale: true, ...read });
   const registry = readRegistry();
   const mainId = mainWindowId(state.inventory, registry, { targets: [] });
   const main = state.inventory.find(window => window.id === mainId);
@@ -371,12 +375,12 @@ const detailParam = z.enum(DETAILS).optional().describe("compact (default): one 
 const cursorParam = z.string().max(64).optional().describe("The next value from the previous full page. Implies detail full.");
 const profileFilterParam = z.string().min(1).optional().describe("Only this Dia profile, by name as listed");
 
-async function profileListing() {
+async function profileListing(read = {}) {
   let state;
-  try { state = await readMappedState(); }
+  try { state = await readMappedState(read); }
   catch (error) {
     if (!isCdpDownError(error)) throw error;
-    return inventoryWithoutCdp(error);
+    return inventoryWithoutCdp(read);
   }
   const { registry, targets } = await windowRegistry(state.inventory, isCachedInventory(state));
   const mainId = mainWindowId(state.inventory, registry, { targets });
@@ -395,7 +399,7 @@ async function profileListing() {
   };
 }
 
-loggedServer.tool("dia_profiles", "List Dia profiles: by default one compact row per profile (name, CDP context, window and tab counts) plus the active profile and CDP reachability. detail \"full\" adds every window's tabs and CDP target matches, paged with a next cursor. Read-only: it never launches or restarts Dia. When Dia is not in debug mode, profiles still come back, with cdp.reachable false and no context mappings.", { detail: detailParam, cursor: cursorParam, profile: profileFilterParam }, async (args = {}) => safely(async () => shapeProfiles(await profileListing(), { detail: args.detail, cursor: args.cursor, profile: args.profile, maxBytes: LIST_PAGE_BYTES }), "dia_profiles"));
+loggedServer.tool("dia_profiles", "List Dia profiles: by default one compact row per profile (name, CDP context, window and tab counts) plus the active profile and CDP reachability. detail \"full\" adds every window's tabs and CDP target matches, paged with a next cursor. Read-only: it never launches or restarts Dia. When Dia is not in debug mode, profiles still come back, with cdp.reachable false and no context mappings.", { detail: detailParam, cursor: cursorParam, profile: profileFilterParam }, async (args = {}) => safely(async () => shapeProfiles(await profileListing(listingRead(args)), { detail: args.detail, cursor: args.cursor, profile: args.profile, maxBytes: LIST_PAGE_BYTES }), "dia_profiles"));
 
 loggedServer.tool("dia_profile_focus", "Switch the user's main Dia window to a profile and bring Dia to the front. Foregrounding; only for steps the user asked to see. focused is checked against the frontmost macOS app: it is true only when Dia is in front with this window as its front window. If focused is not true (see warning and frontmostApp), do not send desktop keystrokes or clicks.", { profileName: z.string().min(1), windowId: z.string().min(1).optional() }, async ({ profileName, windowId }) => safely(async () => {
   const { inventory } = await readInventory({ retry: true });
@@ -533,8 +537,8 @@ loggedServer.tool("dia_window_create", "Open a separate Dia agent window behind 
   return { windowId: created.window.windowId, ...created.tab, agentWindow: true, swept: created.window.swept, frontAppBefore, focusRestored };
 }, "dia_window_create"));
 
-loggedServer.tool("dia_windows", "List Dia windows with their owner: user (the user's own windows; do not open tabs there), this_session (agent windows this session, or an earlier turn of this conversation, opened), other_agent (another live agent session, or another conversation's window kept for its next turn) or orphaned_agent (session ended and the window is no longer kept); unknown means unresolved pending ownership and is excluded from main-window routing. By default one compact row per window (id, owner, profile, tab count, active tab title, focused); filter with profile and owner (agent = any agent window). detail \"full\" returns every field plus pendingAgentWindows (unmatched records) and agentWindowCreations, paged with a next cursor. Read-only: it never launches or restarts Dia; when Dia is not in debug mode the list comes from scripting alone, with cdp.reachable false.", { detail: detailParam, cursor: cursorParam, profile: profileFilterParam, owner: z.enum(OWNER_FILTERS).optional().describe("Only windows with this owner; agent matches this_session, other_agent and orphaned_agent") }, async (args = {}) => safely(async () => {
-  const state = await readInventory({ allowStale: true });
+loggedServer.tool("dia_windows", "List Dia windows with their owner: user (the user's own windows; do not open tabs there), this_session (agent windows this session, or an earlier turn of this conversation, opened), other_agent (another live agent session, or another conversation's window kept for its next turn) or orphaned_agent (session ended and the window is no longer kept); unknown means unresolved pending ownership and is excluded from main-window routing. By default one compact row per window (id, owner, profile, tab count, active tab title; focused: true on the focused window only), under 4 KB: agent windows come first and omitted counts windows left out; filter with profile and owner (agent = any agent window). detail \"full\" returns every field plus pendingAgentWindows (unmatched records) and agentWindowCreations, paged with a next cursor. Read-only: it never launches or restarts Dia; when Dia is not in debug mode the list comes from scripting alone, with cdp.reachable false.", { detail: detailParam, cursor: cursorParam, profile: profileFilterParam, owner: z.enum(OWNER_FILTERS).optional().describe("Only windows with this owner; agent matches this_session, other_agent and orphaned_agent") }, async (args = {}) => safely(async () => {
+  const state = await readInventory({ allowStale: true, ...listingRead(args) });
   const { inventory } = state;
   let registry, targets, cdp;
   try {

@@ -256,13 +256,13 @@ test('inventory failure table and first-read timings keep legacy rows, filters, 
 
 test('inventory share counts survive sanitizing, origin filtering and rollup rebuilds', async t => {
   const dir = fixture(t);
-  const rows = [null, 'inflight', 'hot', undefined, 'PRIVATE_URL'].map(shared => ({ ...event,
+  const rows = [null, 'inflight', 'hot', undefined, 'PRIVATE_URL', 'page'].map(shared => ({ ...event,
     component: 'inventory', name: 'inventory.read', props: { shared, sharedAgeMs: 1900 } }));
   rows.push({ ...rows[2], ids: { ...event.ids, origin: 'dev' } });
   fs.writeFileSync(join(dir, `${day}.ndjson`), rows.map(JSON.stringify).join('\n') + '\n');
   const parsed = JSON.parse(await logReport(['--day', day, '--json'], dir, now));
-  assert.deepEqual(parsed.inventoryShares, { fresh: 1, inflight: 1, hot: 1, legacy: 2 });
-  assert.match(await logReport(['--day', day], dir, now), /Inventory sharing \(reads\): inflight 1; hot 1; fresh 1; legacy 2/);
+  assert.deepEqual(parsed.inventoryShares, { fresh: 1, inflight: 1, hot: 1, page: 1, legacy: 2 });
+  assert.match(await logReport(['--day', day], dir, now), /Inventory sharing \(reads\): inflight 1; hot 1; page 1; fresh 1; legacy 2/);
   const safe = safeLine(rows[2]); assert.equal(safe.props.sharedAgeMs, 1900);
   const unsafe = safeLine({ ...rows[2], props: { shared: 'PRIVATE_URL', sharedAgeMs: -1 } });
   assert.equal(unsafe.props?.shared, undefined); assert.equal(unsafe.props?.sharedAgeMs, undefined);

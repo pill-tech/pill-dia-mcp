@@ -14,10 +14,23 @@ export const OWNER_FILTERS = ["user", "agent", "this_session", "other_agent", "o
 const AGENT_OWNERS = new Set(["this_session", "other_agent", "orphaned_agent"]);
 export const DEFAULT_PAGE_BYTES = 24_000;
 const TITLE_CHARS = 60;
+// Compact dia_windows rows carry a shorter active-tab title, and the whole reply
+// stays under COMPACT_WINDOWS_BYTES however many windows Dia has open: inside
+// 4 KB with room left for the stale-inventory note (about 50 bytes).
+export const ACTIVE_TAB_CHARS = 40;
+export const COMPACT_WINDOWS_BYTES = 3_800;
 
 export function pageBytes(value) {
   const bytes = Number(value ?? process.env.DIA_LIST_PAGE_BYTES);
   return Number.isFinite(bytes) && bytes >= 1_000 ? Math.floor(bytes) : DEFAULT_PAGE_BYTES;
+}
+
+// How long a cursor page may reuse the native read its listing started from.
+export const DEFAULT_PAGE_REUSE_MS = 60_000;
+export function pageReuseMs(value) {
+  const raw = value ?? process.env.DIA_LIST_PAGE_REUSE_MS;
+  const ms = raw === undefined || raw === null || raw === "" ? NaN : Number(raw);
+  return Number.isFinite(ms) && ms >= 0 ? Math.min(Math.floor(ms), 600_000) : DEFAULT_PAGE_REUSE_MS;
 }
 
 export function wantsFull({ detail, cursor } = {}) {
@@ -228,9 +241,34 @@ function matchesWindow(window, { profile, owner }) {
   return true;
 }
 
+// Keeps compact dia_windows under its byte budget on a Dia with many windows.
+// Agent windows (what an agent routes to) come first, then the focused window
+// and windows closing, then the user's windows, each in listing order; kept rows
+// stay in listing order. `reply(rows, omitted)` builds the whole reply, so the
+// budget counts every byte of it, the `omitted` count and its hint included. The
+// owner and profile filters or detail "full" reach the rows left out. Row fields
+// are already redacted and cut, so dropping whole rows never exposes part of one.
+export function capCompactRows(rows, reply, maxBytes = COMPACT_WINDOWS_BYTES) {
+  const all = reply(rows, 0);
+  if (size(all) <= maxBytes) return all;
+  // The longest the envelope can get: every row left out.
+  let used = size(reply([], rows.length));
+  const rank = row => AGENT_OWNERS.has(row.owner) ? 0 : row.focused || row.closing || row.closeRequested ? 1 : row.owner === "user" ? 3 : 2;
+  const order = rows.map((_, index) => index).sort((a, b) => rank(rows[a]) - rank(rows[b]) || a - b);
+  const keep = new Set();
+  // Stop at the first row that does not fit, so what is kept is always a prefix
+  // of that order: every agent window is listed before any user window.
+  for (const index of order) {
+    const bytes = size(rows[index]) + 1;
+    if (used + bytes > maxBytes) break;
+    keep.add(index); used += bytes;
+  }
+  return reply(rows.filter((_, index) => keep.has(index)), rows.length - keep.size);
+}
+
 // `windows` are classified inventory windows that still carry their profiles
 // and tabs; the full rows keep today's shape (profile names and a tab count).
-export function shapeWindows(full, windows, { detail, cursor, profile, owner, maxBytes } = {}) {
+export function shapeWindows(full, windows, { detail, cursor, profile, owner, maxBytes, compactBytes = COMPACT_WINDOWS_BYTES } = {}) {
   const annotated = windows.map(window => ({ window,
     profileNames: window.profiles.filter(entry => entry.tabs.length).map(entry => entry.name) }));
   const selected = annotated.filter(({ window, profileNames }) => matchesWindow({ ...window, profileNames }, { profile, owner }));
@@ -241,10 +279,11 @@ export function shapeWindows(full, windows, { detail, cursor, profile, owner, ma
       const tabs = window.profiles.flatMap(entry => entry.tabs);
       const active = tabs.find(tab => tab.id === window.activeTabId);
       const agent = AGENT_OWNERS.has(window.owner);
+      // Only the focused window says so: false and unknown are the default.
       return { id: window.id, owner: window.owner, profile: windowProfile({ ...window, profileNames }),
         tabs: new Set(tabs.map(tab => tab.id)).size,
-        activeTab: active ? clip(active.title || active.url || "") : null,
-        focused: window.frontmost === undefined ? null : window.frontmost === true,
+        activeTab: active ? clip(active.title || active.url || "", ACTIVE_TAB_CHARS) : null,
+        ...(window.frontmost === true ? { focused: true } : {}),
         ...(agent && window.label ? { label: clip(window.label, 80) } : {}),
         ...(agent && window.keepOpen ? { keepOpen: true } : {}),
         ...(window.closing ? { closing: true } : {}),
@@ -252,12 +291,15 @@ export function shapeWindows(full, windows, { detail, cursor, profile, owner, ma
     });
     const pending = pendingAgentWindows?.length || 0;
     const creations = agentWindowCreations?.length || 0;
-    return { ...rest, detail: "compact", ...(Object.keys(filters).length ? { filters, matched: rows.length } : {}),
-      total: windows.length, windows: rows,
+    const more = "Agent window records, pending ownership, recently closed windows: detail \"full\".";
+    return capCompactRows(rows, (kept, omitted) => ({ ...rest, detail: "compact",
+      ...(Object.keys(filters).length ? { filters, matched: rows.length } : {}),
+      total: windows.length, windows: kept, ...(omitted ? { omitted } : {}),
       ...(pending ? { pendingAgentWindows: pending } : {}),
       ...(creations ? { agentWindowCreations: creations } : {}),
       ...(recentlyGone?.length ? { recentlyGone: recentlyGone.length } : {}),
-      more: "Agent window records, pending ownership and recently closed windows: detail \"full\" (paged; pass next as cursor)." };
+      more: omitted ? `${omitted} more windows not listed (agent windows come first): filter with owner or profile, or detail "full". ${more}` : more }),
+    compactBytes);
   }
   const rows = selected.map(({ window, profileNames }) => {
     const { profiles, ...head } = window;

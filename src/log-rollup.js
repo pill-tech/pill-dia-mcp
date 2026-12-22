@@ -16,7 +16,7 @@ import { createBridgeSummary } from './bridge-summary.js';
 import { createDaemonSummary } from './daemon-summary.js';
 import { createToolOptionSummary } from './tool-option-summary.js';
 
-export const ROLLUP_VERSION = 54;
+export const ROLLUP_VERSION = 55; // 55: inventory.read shared "page" (listing cursor pages reuse their first page's read).
 const kib = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 function rolledBuckets(buckets, ts) {
   const row = value => ({ renderers: kib(value?.renderers) ?? 0, footprintKiB: kib(value?.footprintKiB) });
@@ -504,7 +504,7 @@ export async function summarizeDay(day, dir = getLogDir(), { now = new Date(), t
   const failureSummary = createFailureSummary();
   const wrapperCorrelation = createWrapperCorrelation(callKey);
   const busy = createBusyEpisodes();
-  const inventoryShares = { inflight: 0, hot: 0, fresh: 0, legacy: 0 };
+  const inventoryShares = { inflight: 0, hot: 0, page: 0, fresh: 0, legacy: 0 };
   const sessions = { opened: 0, closed: 0, closeReasons: {}, hours: {} };
   const daemon = createDaemonSummary();
   let total = 0, ok = 0, failed = 0, errors = 0, invalid = 0, excludedTests = 0;
@@ -589,7 +589,7 @@ export async function summarizeDay(day, dir = getLogDir(), { now = new Date(), t
       if (line.name === 'inventory.read' && FALLBACK_REASONS.has(line.props?.fallbackReason)) inventoryFallbacks[line.props.fallbackReason]++;
       if (line.name === 'inventory.read') {
         const shared = line.props?.shared;
-        inventoryShares[shared === null ? 'fresh' : ['inflight', 'hot'].includes(shared) ? shared : 'legacy']++;
+        inventoryShares[shared === null ? 'fresh' : ['inflight', 'hot', 'page'].includes(shared) ? shared : 'legacy']++;
         if (line.ok === true && Number.isInteger(line.props?.bulkFirstMs)) bulkFirstReads.durations.push(line.props.bulkFirstMs);
         if (line.ok === false) {
           const props = line.props || {};

@@ -1,0 +1,237 @@
+// v0.1.8 follow-ups from the live 28-window Dia check (#27077):
+// R1 compact dia_windows stays under 4 KB however many windows are open;
+// R2 detail "full" cursor pages reuse their first page's native read instead of
+// running another AppleScript scan of every window and tab.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createBridge } from "../src/server.js";
+import { createInventoryReader } from "../src/inventory.js";
+import { markInventoryChanged } from "../src/inventory-context.js";
+import { COMPACT_WINDOWS_BYTES, capCompactRows, pageReuseMs, shapeWindows } from "../src/listing.js";
+
+const PROFILES = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf"];
+const PAN = "4111111111111111";
+const leaksPan = text => /4111\d{2,}|\d{13,}/.test(text);
+
+// A Dia shaped like the live check: realistic numeric window ids, 3-20 tabs per
+// window spread over a couple of profiles, long page titles, a few agent windows.
+function liveInventory({ windows, agents = 0, panAt = -1 }) {
+  return Array.from({ length: windows }, (_, w) => {
+    const id = String(1_000_000 + w * 7919);
+    const names = [PROFILES[w % PROFILES.length], PROFILES[(w + 3) % PROFILES.length]];
+    const profiles = names.map((name, p) => ({ name, index: PROFILES.indexOf(name) + 1, tabs: Array.from({ length: 3 + ((w * 5 + p) % 9) }, (_, t) => ({
+      id: `${id}-${name}-${t}`, url: `https://app${t}.example.com/workspace/${w}/${t}?view=board&filter=open`, loading: false,
+      title: w === panAt && t === 0 ? `Checkout — card ${PAN} confirm payment` : `Quarterly planning board ${w}.${t} — Team workspace · Example App` })) }));
+    return { id, name: `Window ${w}`, activeProfile: names[0], activeTabId: profiles[0].tabs[0].id, frontmost: w === 1, profiles };
+  }).map((window, w, all) => w >= all.length - agents ? { ...window, agent: true } : window);
+}
+
+const LONG_LABEL = i => `Agent task ${i}: checking the billing page for the monthly invoice export`;
+const agentEntry = (windowId, profileName, i, label = LONG_LABEL) => ({ windowId, profileName, pid: process.pid, sessionId: undefined, createdAt: new Date().toISOString(),
+  label: label(i), ...(i % 2 ? { keepOpen: true } : {}) });
+
+function bridge({ inventory, registry = [], readInventory, listPageBytes, listPageReuseMs, targetsFor = inventory => inventory } = {}) {
+  const handlers = new Map();
+  const targets = () => targetsFor(inventory).flatMap(window => window.profiles.flatMap(profile => profile.tabs.slice(0, 1).map(tab =>
+    ({ type: "page", targetId: `t-${tab.id}`, browserContextId: `ctx-${profile.name}`, url: tab.url, title: tab.title }))));
+  createBridge({ listPageBytes, listPageReuseMs, readInventory: readInventory || (async () => ({ inventory: structuredClone(inventory) })),
+    server: { tool: (name, _description, schema, handler) => handlers.set(name, { schema, handler }) },
+    windows: { readRegistry: () => registry, registerPendingWindow: () => ({}), unregisterPendingWindow: () => {}, sweepAgentWindows: async () => [],
+      registerWindow: () => {}, unregisterWindow: () => {}, windowCreationRecords: () => [] },
+    tabs: { tabBindings: new Map() },
+    dia: { frontmostApp: async () => null, getDiaActiveProfile: async () => ({ active: null }) },
+    cdp: { getBrowserTargets: async () => targets(),
+      getVersion: async () => ({ Browser: "Dia/1.0" }), getBrowserContexts: async () => PROFILES.map(name => `ctx-${name}`) } });
+  return async (name, args) => {
+    const result = await handlers.get(name).handler(args);
+    const text = result.content[0].text;
+    return { bytes: Buffer.byteLength(text), text, value: result.isError ? { error: text } : JSON.parse(text) };
+  };
+}
+
+function withAgents(windows, agents, label) {
+  const inventory = liveInventory({ windows, agents });
+  const registry = inventory.filter(window => window.agent).map((window, i) => agentEntry(window.id, window.activeProfile, i, label));
+  return { inventory: inventory.map(({ agent: _, ...window }) => window), registry, agentIds: registry.map(entry => entry.windowId) };
+}
+
+for (const [windows, agents] of [[28, 4], [50, 6], [60, 8], [100, 10]]) {
+  test(`compact dia_windows stays under 4 KB at ${windows} windows (${agents} agent) and keeps every agent window`, async () => {
+    const { inventory, registry, agentIds } = withAgents(windows, agents);
+    const { bytes, value } = await bridge({ inventory, registry })("dia_windows", {});
+    assert.ok(bytes < 4096, `compact dia_windows was ${bytes} bytes at ${windows} windows`);
+    assert.ok(bytes <= COMPACT_WINDOWS_BYTES, `${bytes} bytes is over the ${COMPACT_WINDOWS_BYTES} B soft cap`);
+    assert.equal(value.total, windows);
+    const ids = value.windows.map(window => window.id);
+    for (const id of agentIds) assert.ok(ids.includes(id), `agent window ${id} kept`);
+    assert.ok(value.windows.filter(window => window.owner === "this_session").every(window => window.label), "agent labels kept");
+    assert.equal(value.windows.length + (value.omitted ?? 0), windows, "every window is listed or counted");
+    const order = inventory.map(window => window.id);
+    assert.deepEqual(ids, [...ids].sort((a, b) => order.indexOf(a) - order.indexOf(b)), "kept rows stay in listing order");
+    assert.ok(ids.includes(inventory[1].id), "the focused window is kept");
+    assert.equal(value.windows.find(window => window.id === inventory[1].id).focused, true);
+    assert.ok(value.windows.every(window => window.focused === undefined || window.focused === true), "focused: false is never sent");
+    assert.ok(value.windows.every(window => window.activeTab === null || [...window.activeTab].length <= 40));
+    if (value.omitted) {
+      assert.match(value.more, new RegExp(`^${value.omitted} more windows not listed`));
+      assert.match(value.more, /owner or profile/);
+    }
+    // An owner filter lists the agent windows alone.
+    const agentsOnly = (await bridge({ inventory, registry })("dia_windows", { owner: "agent" })).value;
+    assert.deepEqual(agentsOnly.windows.map(window => window.id).sort(), [...agentIds].sort());
+  });
+}
+
+test("28 windows, the live check's shape (~150 B rows before trimming), fit without dropping any row", async () => {
+  // The live check's 4 agent windows carried short task notes.
+  const { inventory, registry } = withAgents(28, 4, i => `Dia live check ${i}`);
+  const { bytes, value } = await bridge({ inventory, registry })("dia_windows", {});
+  assert.ok(bytes < 4096, `${bytes} bytes`);
+  assert.equal(value.windows.length, 28); assert.equal(value.omitted, undefined);
+});
+
+test("the stale-inventory note still fits under 4 KB at 100 windows", async () => {
+  const { inventory, registry } = withAgents(100, 10);
+  const stale = async () => ({ inventory: structuredClone(inventory), inventoryStale: true, inventoryAgeMs: 39_000, inventoryTimeout: true });
+  const run = bridge({ inventory, registry, readInventory: stale });
+  // The stale note is added by safely() from the call's stale state, which the
+  // reader records; emulate that path through the real reader instead.
+  let fail = false;
+  const reader = createInventoryReader({ file: null, hotMs: 0, log() {}, read: async () => {
+    if (fail) throw new Error("osascript timed out after 25000ms"); return structuredClone(inventory); } });
+  const live = bridge({ inventory, registry, readInventory: reader });
+  await live("dia_windows", {});
+  fail = true;
+  const { bytes, value } = await live("dia_windows", {});
+  assert.match(value.inventory, /^stale \(\d+s\), AppleScript timed out$/);
+  assert.ok(bytes < 4096, `${bytes} bytes with the stale note`);
+  assert.ok((await run("dia_windows", {})).bytes < 4096);
+});
+
+test("a card number straddling the 40-character activeTab cut is masked, never leaked, in a capped heavy reply", async () => {
+  for (let panAt = 0; panAt < 60; panAt += 7) {
+    const inventory = liveInventory({ windows: 60, panAt });
+    const { text, bytes } = await bridge({ inventory })("dia_windows", {});
+    assert.ok(bytes < 4096);
+    assert.ok(!leaksPan(text), `window ${panAt} leaked a card number: ${text}`);
+  }
+  for (let prefix = 25; prefix <= 45; prefix++) {
+    const inventory = liveInventory({ windows: 1 });
+    inventory[0].profiles[0].tabs[0].title = `${"T".repeat(prefix)} ${PAN} total`;
+    const { value } = await bridge({ inventory })("dia_windows", {});
+    const activeTab = value.windows[0].activeTab;
+    assert.ok([...activeTab].length <= 40, activeTab);
+    assert.ok(!leaksPan(activeTab), `prefix ${prefix} leaked: ${activeTab}`);
+  }
+});
+
+test("capCompactRows keeps a priority prefix: agent, then focused/closing, then unknown, then user rows", () => {
+  const row = (id, owner, extra = {}) => ({ id, owner, profile: "Alpha", tabs: 3, activeTab: "x".repeat(30), ...extra });
+  const rows = [row("u1", "user"), row("a1", "this_session"), row("u2", "user", { focused: true }), row("k1", "unknown"),
+    row("u3", "user"), row("a2", "other_agent"), row("u4", "user", { closing: true }), row("u5", "user")];
+  const reply = (kept, omitted) => ({ detail: "compact", total: rows.length, windows: kept, ...(omitted ? { omitted } : {}), more: "m" });
+  assert.deepEqual(capCompactRows(rows, reply, 10_000).windows, rows, "fits: untouched, no omitted");
+  const base = Buffer.byteLength(JSON.stringify(reply([], rows.length)));
+  const bytes = ids => ids.reduce((sum, id) => sum + Buffer.byteLength(JSON.stringify(rows.find(r => r.id === id))) + 1, 0);
+  for (const expected of [["a1", "a2"], ["a1", "u2", "a2", "u4"], ["a1", "u2", "k1", "a2", "u4"], ["u1", "a1", "u2", "k1", "a2", "u4"]]) {
+    // Room for exactly these rows (plus a byte less than the next one would need).
+    const maxBytes = base + bytes(expected) + 2;
+    const capped = capCompactRows(rows, reply, maxBytes);
+    assert.deepEqual(capped.windows.map(r => r.id), expected, `room for ${expected.length}`);
+    assert.equal(capped.omitted, rows.length - expected.length);
+    assert.ok(Buffer.byteLength(JSON.stringify(capped)) <= maxBytes);
+  }
+  // Many agent windows are capped too: the byte budget is hard.
+  const agents = Array.from({ length: 80 }, (_, i) => row(`a${i}`, "this_session", { label: "L".repeat(80) }));
+  const capped = shapeWindows({}, agents.map(r => ({ id: r.id, owner: r.owner, label: r.label, activeProfile: "Alpha", profiles: [{ name: "Alpha", tabs: [{ id: `${r.id}-t`, title: "t", url: "" }] }] })), {});
+  assert.ok(Buffer.byteLength(JSON.stringify(capped)) <= COMPACT_WINDOWS_BYTES);
+  assert.equal(capped.windows.length + capped.omitted, 80);
+});
+
+// R2: a full listing's cursor pages continue its first page's snapshot.
+function countingReader(inventory, options = {}) {
+  let reads = 0, clock = 1_000_000;
+  const reader = createInventoryReader({ file: null, hotMs: 0, log() {}, now: () => clock, ...options,
+    read: async () => { reads++; return structuredClone(inventory()); } });
+  return { reader, reads: () => reads, tick: ms => { clock += ms; } };
+}
+
+test("dia_profiles full pages reuse the first page's native read: one AppleScript scan per walk", async () => {
+  const inventory = liveInventory({ windows: 28 });
+  const counter = countingReader(() => inventory);
+  const run = bridge({ inventory, readInventory: counter.reader, listPageBytes: 2_000 });
+  let cursor, pages = 0;
+  const tabs = [];
+  do {
+    const { value } = await run("dia_profiles", cursor ? { cursor } : { detail: "full" });
+    assert.equal(value.inventory, undefined, "no stale note");
+    tabs.push(...value.profiles.flatMap(row => row.tabs.map(tab => tab.id)));
+    cursor = value.next; pages++; counter.tick(500); // a 50+ page walk within the minute
+  } while (cursor);
+  assert.ok(pages > 3, `${pages} pages`);
+  assert.equal(counter.reads(), 1, `expected one native read for ${pages} pages, got ${counter.reads()}`);
+  assert.equal(new Set(tabs).size, tabs.length, "no tab repeated");
+  assert.equal(tabs.length, inventory.reduce((sum, window) => sum + window.profiles.reduce((n, profile) => n + profile.tabs.length, 0), 0));
+  // A new listing (no cursor) always reads afresh, even right after a walk.
+  await run("dia_profiles", { detail: "full" });
+  await run("dia_profiles", {});
+  assert.equal(counter.reads(), 3);
+});
+
+test("dia_windows full cursor pages reuse the read; age, a window change or DIA_LIST_PAGE_REUSE_MS 0 read again", async () => {
+  const inventory = liveInventory({ windows: 40 });
+  const counter = countingReader(() => inventory);
+  const run = bridge({ inventory, readInventory: counter.reader, listPageBytes: 1_500 });
+  const first = (await run("dia_windows", { detail: "full" })).value;
+  assert.ok(first.next);
+  counter.tick(30_000);
+  const second = (await run("dia_windows", { cursor: first.next })).value;
+  assert.equal(counter.reads(), 1, "a 30 s old first page is reused");
+  assert.ok(second.next);
+  counter.tick(31_000);
+  await run("dia_windows", { cursor: second.next });
+  assert.equal(counter.reads(), 2, "past a minute the page reads afresh");
+  const third = (await run("dia_windows", { detail: "full" })).value;
+  assert.equal(counter.reads(), 3);
+  markInventoryChanged();
+  await run("dia_windows", { cursor: third.next });
+  assert.equal(counter.reads(), 4, "a window or tab change since the first page reads afresh");
+  // detail compact with a cursor is a compact listing: never a reused page.
+  await run("dia_windows", { detail: "compact", cursor: third.next });
+  assert.equal(counter.reads(), 5);
+
+  const off = countingReader(() => inventory);
+  const runOff = bridge({ inventory, readInventory: off.reader, listPageBytes: 1_500, listPageReuseMs: 0 });
+  const page = (await runOff("dia_windows", { detail: "full" })).value;
+  await runOff("dia_windows", { cursor: page.next });
+  assert.equal(off.reads(), 2, "reuse off: every page scans");
+});
+
+test("a reused page never hides a failed first read: stale pages stay marked stale", async () => {
+  const inventory = liveInventory({ windows: 40 });
+  let fail = false, reads = 0, clock = 5_000_000;
+  const reader = createInventoryReader({ file: null, hotMs: 0, log() {}, now: () => clock,
+    read: async () => { reads++; if (fail) throw new Error("osascript timed out after 25000ms"); return structuredClone(inventory); } });
+  const run = bridge({ inventory, readInventory: reader, listPageBytes: 1_500 });
+  await run("dia_windows", {}); // compact: a good read
+  clock += 14_000; fail = true;
+  const first = (await run("dia_windows", { detail: "full" })).value;
+  assert.match(first.inventory, /^stale \(14s\), AppleScript timed out$/);
+  // The cursor page reuses the last good native read (still within a minute)
+  // rather than a second 25 s timeout; the rows still line up with the cursor.
+  clock += 1_000;
+  const second = (await run("dia_windows", { cursor: first.next })).value;
+  assert.equal(second.windows[0].id, inventory[first.windows.length].id);
+  assert.equal(reads, 2, "the cursor page did not run another AppleScript scan");
+});
+
+test("pageReuseMs reads DIA_LIST_PAGE_REUSE_MS, clamps it and treats empty as unset", t => {
+  const prior = process.env.DIA_LIST_PAGE_REUSE_MS;
+  t.after(() => prior === undefined ? delete process.env.DIA_LIST_PAGE_REUSE_MS : process.env.DIA_LIST_PAGE_REUSE_MS = prior);
+  delete process.env.DIA_LIST_PAGE_REUSE_MS;
+  assert.equal(pageReuseMs(), 60_000);
+  assert.equal(pageReuseMs(0), 0); assert.equal(pageReuseMs(5_000.7), 5_000); assert.equal(pageReuseMs(9e9), 600_000);
+  assert.equal(pageReuseMs(-1), 60_000); assert.equal(pageReuseMs("nope"), 60_000);
+  process.env.DIA_LIST_PAGE_REUSE_MS = ""; assert.equal(pageReuseMs(), 60_000);
+  process.env.DIA_LIST_PAGE_REUSE_MS = "0"; assert.equal(pageReuseMs(), 0);
+});

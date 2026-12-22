@@ -34,7 +34,12 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
   let lastGood;
   let source = 'memory';
   let lastFresh, lastFreshEpoch, inFlight, inFlightEpoch;
-  async function readInventory({ allowStale = false, retry = false, tool = inventoryCall.getStore()?.tool || "unknown" } = {}) {
+  // pageReuseMs: a listing page asked for with a cursor continues the snapshot its
+  // first page read, so it may reuse this process's last fresh native read up to
+  // that age instead of running another AppleScript scan of every window and tab
+  // (DIA_LIST_PAGE_REUSE_MS). Only read-only callers qualify, and only while no
+  // window or tab change happened since (the same epoch guard as hot reuse).
+  async function readInventory({ allowStale = false, retry = false, pageReuseMs = 0, tool = inventoryCall.getStore()?.tool || "unknown" } = {}) {
     const call = inventoryCall.getStore();
     const guarded = Boolean(call?.trackMutation) || Number.isInteger(call?.mutationGuardFd);
     const shareable = allowStale && !retry && !guarded;
@@ -71,8 +76,12 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
             result = await withinCall(inFlight);
           } else {
             const age = lastFresh ? now() - lastFresh.readAt : Infinity;
-            if (shareable && lastFreshEpoch === inventoryEpoch() && age >= 0 && age < hotMs) {
+            const reusable = shareable && lastFreshEpoch === inventoryEpoch() && age >= 0;
+            if (reusable && age < hotMs) {
               fields.props.shared = 'hot';
+              result = lastFresh;
+            } else if (reusable && Number.isFinite(pageReuseMs) && age < pageReuseMs) {
+              fields.props.shared = 'page';
               result = lastFresh;
             } else if (shareable) {
               // Only read-only work is published. Native work retains its starter's
@@ -157,11 +166,12 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
     try { return await pending; }
     finally { if (mappingInFlight === pending) mappingInFlight = undefined; }
   }
-  async function mapState({ mutation = false, reusedInventory, preparedInventory, requireMappingProof = true }, previousMapping) {
+  async function mapState({ mutation = false, reusedInventory, preparedInventory, requireMappingProof = true, pageReuseMs = 0 }, previousMapping) {
     // A tool that already read native inventory itself in this call hands it over,
     // so the lookup does not spawn a second AppleScript read. Only a genuine fresh
     // read qualifies: cached, shared or reused inventory always reads again.
-    const state = reusedInventory || (isPreparedInventory(preparedInventory) ? preparedInventory : await inventory({ allowStale: !mutation, retry: mutation }));
+    const state = reusedInventory || (isPreparedInventory(preparedInventory) ? preparedInventory
+      : await inventory({ allowStale: !mutation, retry: mutation, ...(!mutation && pageReuseMs > 0 ? { pageReuseMs } : {}) }));
     const cached = isCachedInventory(state);
     // Inventory can finish before its starter proves the native/CDP identity.
     // Joiners wait for that proof, retaining their own cancellation and result.

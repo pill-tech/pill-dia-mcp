@@ -248,7 +248,7 @@ export function safeLine(input, now = new Date(), { stamp = true } = {}) {
   }
   if (input.name === 'inventory.read') {
     const shared = input.props?.shared;
-    if (shared === null || ['inflight', 'hot'].includes(shared)) props.shared = shared;
+    if (shared === null || ['inflight', 'hot', 'page'].includes(shared)) props.shared = shared;
     const age = input.props?.sharedAgeMs;
     if (age === null || (Number.isFinite(age) && age >= 0)) props.sharedAgeMs = age;
     if (Object.hasOwn(input.props || {}, 'postKillMs')) props.postKillMs = safePostKillMs(input.props.postKillMs);

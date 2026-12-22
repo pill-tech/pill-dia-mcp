@@ -64,7 +64,7 @@ In [Pill](https://pill.dev) it is the built-in **Dia Browser** integration.
 
 Every tool carries MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), so clients can offer a read-only level that exposes only the first four.
 
-Both listing tools answer compactly by default, so a Dia with many windows and tabs still fits in one tool result. With `detail: "full"` they return the complete listing in pages of about 24 KB (`DIA_LIST_PAGE_BYTES`); pass a reply's `next` back as `cursor` for the following page. A cursor is refused once Dia's windows have changed; start again without one.
+Both listing tools answer compactly by default, so a Dia with many windows and tabs still fits in one tool result. With `detail: "full"` they return the complete listing in pages of about 24 KB (`DIA_LIST_PAGE_BYTES`); pass a reply's `next` back as `cursor` for the following page. Pages after the first continue the first page's snapshot (up to a minute old, `DIA_LIST_PAGE_REUSE_MS`) rather than scanning Dia again; a call without a cursor always reads afresh. A cursor is refused once Dia's windows have changed; start again without one. Compact `dia_windows` stays under 4 KB however many windows are open: agent windows are listed first, and when user windows no longer fit, `omitted` says how many were left out (narrow with `owner` or `profile`, or use `detail: "full"`).
 
 The four read-only tools never launch, quit or restart Dia. If Dia is closed they say so (`Dia Browser is not running`). If Dia runs without debug mode, `dia_profiles` and `dia_windows` still list profiles, windows and tabs through AppleScript, with `cdp.reachable: false` and no context mappings, and `dia_page_state` and `dia_screenshot` return an error pointing to a Standard call or `pill-dia-mcp --ensure-debug`.
 
@@ -108,6 +108,7 @@ Every call settles. DevTools HTTP 5 s, socket open 5 s, each DevTools command 30
 | `DIA_TOOL_TIMEOUT_MS` | `90000` | Whole-tool deadline |
 | `DIA_OSASCRIPT_TIMEOUT_MS` | `25000` | Deadline for each AppleScript call (at most 600000); a slow start under heavy load, an unresponsive Dia or an open Automation prompt end there |
 | `DIA_LIST_PAGE_BYTES` | `24000` | Page size budget for `detail: "full"` listings (at least 1000) |
+| `DIA_LIST_PAGE_REUSE_MS` | `60000` | A `detail: "full"` page asked for with a `cursor` reuses the native read its listing started from while it is younger than this, instead of another AppleScript scan of every window and tab (at most 600000; `0` reads afresh for every page) |
 | `DIA_OWNER_ID` | `PILL_THREAD_ID`, else none | Names the conversation that owns this server's agent windows across server restarts (up to 256 characters; a longer one is ignored). Set it per conversation: one value shared by every server makes all conversations one owner |
 | `DIA_ORPHAN_GRACE_MS` | `1800000` | A named owner's window stays reserved, once its creating server has exited, for this long after its last use (at most 7 days; `0` turns it off) |
 | `DIA_PID_ORPHAN_GRACE_MS` | `60000` | How long a crashed unnamed server's window is kept after its last use (at most 30 minutes; `0` turns it off) |

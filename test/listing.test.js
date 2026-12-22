@@ -129,8 +129,9 @@ test("dia_windows defaults to one compact row per window, under 4 KB, with the u
   const [first] = value.windows;
   assert.deepEqual(Object.keys(first).sort(), ["activeTab", "focused", "id", "owner", "profile", "tabs"]);
   assert.equal(first.owner, "user"); assert.equal(first.profile, "Alpha"); assert.equal(first.tabs, 210); assert.equal(first.focused, true);
-  assert.ok(first.activeTab.length <= 60); assert.ok(first.activeTab.endsWith("…"));
-  assert.equal(value.windows[1].focused, false);
+  assert.ok([...first.activeTab].length <= 40); assert.ok(first.activeTab.endsWith("…"));
+  assert.equal(value.windows[1].focused, undefined, "only the focused window carries focused");
+  assert.equal(value.omitted, undefined, "21 windows fit without capping");
   assert.ok(!/https:\/\//.test(JSON.stringify(value)));
 });
 
@@ -206,16 +207,17 @@ const PAN = "4111111111111111";
 const leaksPan = text => /4111\d{2,}|\d{6,}/.test(text);
 
 test("compact activeTab never leaks a card number cut at the title limit (title and URL)", async () => {
-  for (let prefix = 40; prefix <= 60; prefix++) {
+  // The compact dia_windows limit is 40 characters: sweep a PAN across it.
+  for (let prefix = 20; prefix <= 45; prefix++) {
     const title = `${"T".repeat(prefix)} ${PAN} total`;
-    const url = `https://pay.example.com/checkout/confirm?${"q".repeat(prefix - 40)}&cardnumber=${PAN}&cvc=123`;
+    const url = `https://pay.example.com/checkout/confirm?${"q".repeat(prefix - 20)}&cardnumber=${PAN}&cvc=123`;
     for (const [field, tab] of [["title", { id: "t", title, url: "https://example.com/", loading: false }], ["url", { id: "t", title: "", url, loading: false }]]) {
       const inventory = [{ id: "w", name: "w", activeProfile: "Alpha", activeTabId: "t", frontmost: true, profiles: [{ name: "Alpha", index: 1, tabs: [tab] }] }];
       const { value } = await bridge({ inventory }).run("dia_windows", {});
       const activeTab = value.windows[0].activeTab;
-      assert.ok([...activeTab].length <= 60, `${field} ${prefix}: ${activeTab}`);
+      assert.ok([...activeTab].length <= 40, `${field} ${prefix}: ${activeTab}`);
       assert.ok(!leaksPan(activeTab), `${field} prefix ${prefix} leaked: ${activeTab}`);
-      if (field === "title" && prefix <= 50) assert.match(activeTab, /••••/, `${field} ${prefix} masked: ${activeTab}`);
+      if (field === "title" && prefix <= 30) assert.match(activeTab, /••••/, `${field} ${prefix} masked: ${activeTab}`);
     }
   }
 });

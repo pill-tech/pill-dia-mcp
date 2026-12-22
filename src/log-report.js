@@ -241,7 +241,7 @@ export function formatReport(result) {
     `Page evaluate timeouts (failures; tool.call wrappers excluded): ${['evaluate_pending', 'renderer_unresponsive'].map(tag => `${tag} ${result.errorTags.find(row => row.tag === tag)?.count || 0}`).join('; ')}`,
     `Renderer recoveries: ${result.rendererRecoveries || 0} lines (Runtime.terminateExecution, recovered:true)`,
     `Inventory size: ${inventoryText('windowCount')}; ${inventoryText('tabCount')}`,
-    `Inventory sharing (reads): inflight ${result.inventoryShares?.inflight || 0}; hot ${result.inventoryShares?.hot || 0}; fresh ${result.inventoryShares?.fresh || 0}; legacy ${result.inventoryShares?.legacy || 0}`,
+    `Inventory sharing (reads): inflight ${result.inventoryShares?.inflight || 0}; hot ${result.inventoryShares?.hot || 0}; page ${result.inventoryShares?.page || 0}; fresh ${result.inventoryShares?.fresh || 0}; legacy ${result.inventoryShares?.legacy || 0}`,
     `Inventory recovery: memory ${result.inventoryRecovery.memory}; shared file ${result.inventoryRecovery.shared_file}; no snapshot ${result.inventoryRecovery.no_snapshot}; too old ${result.inventoryRecovery.too_old}`,
     `Inventory bulk fallback reasons (reads): ${Object.entries(result.inventoryFallbacks || {}).map(([reason, count]) => `${reason} ${count}`).join('; ') || '-'}`,
     `Inventory first bulk read (OK reads): p50 ${ms(result.bulkFirstMs?.p50 ?? null)}, max ${ms(result.bulkFirstMs?.max ?? null)} ms (${result.bulkFirstMs?.count || 0} samples)`,
