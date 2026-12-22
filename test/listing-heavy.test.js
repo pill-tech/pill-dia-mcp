@@ -368,19 +368,34 @@ test("a slow earlier-started failure finishing after a newer failure never moves
 });
 
 // M3: a dia_profiles cursor page reusing a read a raw reader made after page 1's mapping.
-function mappedReader() {
+// calls: the options of every inventory read the mapper made (the test's raw reads are not recorded).
+// hold(): the next native read waits until the returned function is called.
+function mappedReader({ hotMs = 0 } = {}) {
   const tabs = (profile, n) => Array.from({ length: n }, (_, t) => ({ id: `${profile}-${t}`, url: `https://${profile.toLowerCase()}.example.com/${t}`, title: `${profile} ${t}`, loading: false }));
   let current = [{ id: "100", name: "Window", activeProfile: "Alpha", profiles: [{ name: "Alpha", index: 1, tabs: tabs("Alpha", 3) }, { name: "Bravo", index: 2, tabs: tabs("Bravo", 2) }] }];
-  let reads = 0, fail = false, clock = 15_000_000;
-  const inventory = createInventoryReader({ file: null, hotMs: 0, log() {}, now: () => clock, wait: async () => {},
-    read: async () => { reads++; if (fail) throw new Error("osascript timed out after 25000ms"); return structuredClone(current); } });
+  let reads = 0, fail = false, gate = null, clock = 15_000_000;
+  const calls = [];
+  const inventory = createInventoryReader({ file: null, hotMs, log() {}, now: () => clock, wait: async () => {},
+    read: async () => {
+      reads++;
+      // A read's outcome is fixed when it starts, so fail() during a held read affects only later ones.
+      const snapshot = structuredClone(current), held = gate, failing = fail;
+      gate = null;
+      if (held) await held;
+      if (failing) throw new Error("osascript timed out after 25000ms");
+      return snapshot;
+    } });
+  const recorded = options => { calls.push(options); return inventory(options); };
+  recorded.freshSnapshot = inventory.freshSnapshot;
   // Live page targets for page 1's tabs only, so a later tab has no target match.
   const pages = current.flatMap(window => window.profiles.flatMap(profile => profile.tabs.map(tab =>
     ({ type: "page", targetId: `t-${tab.id}`, browserContextId: `ctx-${profile.name}`, url: tab.url, title: tab.title }))));
-  const { readMappedState } = createMappedStateReader({ inventory, targets: async () => pages, bindings: new Map(), prune() {} });
-  return { inventory, readMappedState, reads: () => reads, tick: ms => { clock += ms; }, fail: value => { fail = value; },
+  const { readMappedState } = createMappedStateReader({ inventory: recorded, targets: async () => pages, bindings: new Map(), prune() {} });
+  return { inventory, readMappedState, reads: () => reads, calls, tick: ms => { clock += ms; }, fail: value => { fail = value; },
+    hold: () => { let release; gate = new Promise(resolve => { release = resolve; }); return release; },
     addTab: () => { current = structuredClone(current); current[0].profiles[0].tabs.push(tabs("Alpha", 4)[3]); } };
 }
+const hasAlpha3 = state => state.profiles.find(profile => profile.profile === "Alpha").tabs.some(tab => tab.id === "Alpha-3");
 
 test("a dia_profiles page reuses a raw read its last mapping covers: no extra scan", async () => {
   const m = mappedReader();
@@ -405,10 +420,13 @@ test("a dia_profiles page never reuses a raw read its last mapping does not cove
   assert.equal(m.reads(), 2);
   m.tick(1_000);
   // Uncovered: the page reads natively instead of reusing and escalating.
+  m.calls.length = 0;
   const page = await m.readMappedState({ pageReuseMs: 60_000 });
   assert.equal(m.reads(), 3);
+  assert.equal(m.calls.length, 1, "one inventory read: the vetoed page read itself, no escalation");
+  assert.ok(m.calls.every(options => !options.retry), "no retried (mutation) read");
   assert.deepEqual([page.inventoryShared, page.inventoryStale], [false, false]);
-  assert.ok(page.profiles.find(profile => profile.profile === "Alpha").tabs.some(tab => tab.id === "Alpha-3"));
+  assert.ok(hasAlpha3(page));
   // Covered again now: the next page reuses that read.
   m.tick(1_000);
   await m.readMappedState({ pageReuseMs: 60_000 });
@@ -426,6 +444,67 @@ test("a dia_profiles page never reuses a raw read its last mapping does not cove
   const stale = await n.readMappedState({ pageReuseMs: 60_000 });
   assert.equal(n.reads(), 3, "one native read, no retry");
   assert.deepEqual([stale.inventoryStale, stale.inventoryTimeout], [true, true]);
+});
+
+// N-1: hot reuse and in-flight joins of a raw read the last mapping does not cover.
+test("a hot raw read the last mapping does not cover is re-read natively, not as a retried mutation read", async () => {
+  const m = mappedReader({ hotMs: 2_000 });
+  await m.readMappedState({});
+  m.tick(5_000);
+  m.addTab();
+  await m.inventory({ allowStale: true }); // a raw reader (dia_windows) sees the new tab
+  assert.equal(m.reads(), 2);
+  m.tick(500); // within hotMs: the mapper's read reuses it hot, then finds no proof
+  m.calls.length = 0;
+  const state = await m.readMappedState({});
+  assert.equal(m.reads(), 3, "one native read for the proof");
+  assert.deepEqual(m.calls.map(options => [Boolean(options.retry), options.reuse ?? true]), [[false, true], [false, false]]);
+  assert.deepEqual([state.inventoryShared, state.inventoryStale], [false, false]);
+  assert.ok(hasAlpha3(state));
+  assert.ok(state.profiles.every(profile => profile.mappingStatus === "mapped"));
+  // Proved now: a hot reuse of that read needs no further scan.
+  m.tick(500);
+  await m.readMappedState({});
+  assert.equal(m.reads(), 3);
+
+  // The proof read timing out falls back stale: one native read, no retry, no throw.
+  const n = mappedReader({ hotMs: 2_000 });
+  await n.readMappedState({});
+  n.tick(5_000);
+  n.addTab();
+  await n.inventory({ allowStale: true });
+  n.tick(500);
+  n.fail(true);
+  n.calls.length = 0;
+  const stale = await n.readMappedState({});
+  assert.equal(n.reads(), 3, "one native read, no retry");
+  assert.ok(n.calls.every(options => !options.retry), "no retried (mutation) read");
+  assert.deepEqual([stale.inventoryShared, stale.inventoryStale, stale.inventoryTimeout], [false, true, true]);
+});
+
+test("an in-flight raw read the last mapping does not cover is re-read natively, with a stale fallback", async () => {
+  for (const failProof of [false, true]) {
+    const m = mappedReader();
+    await m.readMappedState({});
+    m.tick(1_000);
+    m.addTab();
+    const release = m.hold();
+    const raw = m.inventory({ allowStale: true }); // a raw reader's scan, still running
+    m.calls.length = 0;
+    const mapping = m.readMappedState({}); // joins it in flight
+    await new Promise(resolve => setImmediate(resolve));
+    if (failProof) m.fail(true);
+    release();
+    await raw;
+    const state = await mapping;
+    assert.equal(m.reads(), 3, "the joined scan plus one native proof read");
+    assert.deepEqual(m.calls.map(options => [Boolean(options.retry), options.reuse ?? true]), [[false, true], [false, false]]);
+    if (failProof) assert.deepEqual([state.inventoryStale, state.inventoryTimeout], [true, true]);
+    else {
+      assert.deepEqual([state.inventoryShared, state.inventoryStale], [false, false]);
+      assert.ok(hasAlpha3(state));
+    }
+  }
 });
 
 test("a fresh native read later in the same call clears the call's stale note", async () => {

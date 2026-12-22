@@ -50,8 +50,10 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
   // A page reuse never hides a newer failed read: it comes back stale, like the
   // fallback that failure served (see lastFailed). pageReuseIf(result) may veto a
   // page reuse (e.g. a mapper whose proof does not cover it); a vetoed page reads
-  // natively like any shareable read, stale fallback included.
-  async function readInventory({ allowStale = false, retry = false, pageReuseMs = 0, pageReuseIf, tool = inventoryCall.getStore()?.tool || "unknown" } = {}) {
+  // natively like any shareable read, stale fallback included. reuse: false
+  // skips hot, page and in-flight reuse but keeps a shareable read's publishing
+  // and stale fallback (a mapper that needs native evidence for a shared read).
+  async function readInventory({ allowStale = false, retry = false, pageReuseMs = 0, pageReuseIf, reuse = true, tool = inventoryCall.getStore()?.tool || "unknown" } = {}) {
     const call = inventoryCall.getStore();
     const guarded = Boolean(call?.trackMutation) || Number.isInteger(call?.mutationGuardFd);
     const shareable = allowStale && !retry && !guarded;
@@ -85,13 +87,13 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
         const result = await observed("inventory", "inventory.read", async () => { try {
           throwIfCancelled();
           let result;
-          if (shareable && inFlight && inFlightEpoch === inventoryEpoch()) {
+          if (shareable && reuse && inFlight && inFlightEpoch === inventoryEpoch()) {
             fields.props.shared = 'inflight';
             readStarted = inFlightStarted;
             result = await withinCall(inFlight);
           } else {
             const age = lastFresh ? now() - lastFresh.readAt : Infinity;
-            const reusable = shareable && lastFreshEpoch === inventoryEpoch() && age >= 0;
+            const reusable = shareable && reuse && lastFreshEpoch === inventoryEpoch() && age >= 0;
             if (reusable && age < hotMs) {
               fields.props.shared = 'hot';
               result = lastFresh;
@@ -200,7 +202,7 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
     try { return await pending; }
     finally { if (mappingInFlight === pending) mappingInFlight = undefined; }
   }
-  async function mapState({ mutation = false, reusedInventory, preparedInventory, requireMappingProof = true, pageReuseMs = 0 }, previousMapping) {
+  async function mapState({ mutation = false, reusedInventory, preparedInventory, requireMappingProof = true, pageReuseMs = 0, reuse = true }, previousMapping) {
     // A tool that already read native inventory itself in this call hands it over,
     // so the lookup does not spawn a second AppleScript read. Only a genuine fresh
     // read qualifies: cached, shared or reused inventory always reads again.
@@ -209,8 +211,8 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
     // otherwise the proof check below would escalate to a retried read with no
     // stale fallback, so read natively (shareable, with fallback) instead.
     const state = reusedInventory || (isPreparedInventory(preparedInventory) ? preparedInventory
-      : await inventory({ allowStale: !mutation, retry: mutation,
-        ...(!mutation && pageReuseMs > 0 ? { pageReuseMs, pageReuseIf: result => mappingCovers(result.inventory) } : {}) }));
+      : await inventory({ allowStale: !mutation, retry: mutation, ...(reuse ? {} : { reuse: false }),
+        ...(!mutation && reuse && pageReuseMs > 0 ? { pageReuseMs, pageReuseIf: result => mappingCovers(result.inventory) } : {}) }));
     const cached = isCachedInventory(state);
     // Inventory can finish before its starter proves the native/CDP identity.
     // Joiners wait for that proof, retaining their own cancellation and result.
@@ -250,9 +252,12 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
           profile.tabs.every(tab => previous.tabs.some(prior => prior.id === tab.id)));
         return !proved && (profile.mappingStatus !== 'mapped' || profile.tabs.some(tab => !tab.targetMatches.length));
       })) {
-        // Raw inventory consumers (e.g. dia_windows) may leave no mapping proof.
-        // Obtain fresh native evidence rather than matching cached URLs to CDP.
-        return readMappedState({ mutation: true });
+        // Raw inventory consumers (e.g. dia_windows) may leave no mapping proof
+        // for a hot or in-flight read. Obtain fresh native evidence rather than
+        // matching cached URLs to CDP, through a read-only native read: it keeps
+        // the stale fallback a page read has, instead of a mutation's retried read
+        // with none. Its result is never shared, so this check cannot repeat.
+        return readMappedState({ reuse: false });
       }
     } else {
       let memory = {};
