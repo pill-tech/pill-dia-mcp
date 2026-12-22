@@ -679,13 +679,15 @@ try { const win = ${windowExpr}; if (win.minimized()) { win.minimized = false; u
 // again over a window raised before it, so the raise is redone afterwards and
 // checked: index = 1 where Dia's dictionary allows it, else focus() again, which
 // raises its window inside Dia. Bounded, and a no-op once the window is in front.
+// Only a window anchored by its id is raised: without one, a positional specifier
+// may already name another window once activation reorders them.
 // Only Dia's own scripting is used: no System Events, so no Accessibility prompt.
 export const FOCUS_RAISE_ATTEMPTS = 3;
 export const FOCUS_RAISE_SETTLE_S = 0.05;
-function jxaRaiseTarget(windowExpr, refocus) {
+function jxaRaiseTarget(refocus) {
   return `
 for (let attempt = 0; attempt < ${FOCUS_RAISE_ATTEMPTS}; attempt++) {
-  const win = diaWindowById(targetWindowId, ${windowExpr});
+  const win = diaWindowById(targetWindowId, null);
   if (!win) break;
   let index = null;
   try { index = Number(win.index()); } catch (_) {}
@@ -700,14 +702,25 @@ for (let attempt = 0; attempt < ${FOCUS_RAISE_ATTEMPTS}; attempt++) {
 }`;
 }
 
+// diaWasFrontmost records whether Dia was already the frontmost app before this
+// script activated it (NSWorkspace, the same no-TCC read as jxaFrontmostApp):
+// true or false from a readable bundle id, null when it could not be read. Only
+// true lets the caller trust this script's window order without a recheck.
 function jxaForegroundDia(windowExpr, refocus, tabCheck = "") {
   return `
-let windowId = targetWindowId, windowIndex = null, tabActive = null, diaPid = null;
-try { const win = diaWindowById(targetWindowId, ${windowExpr}); if (Number(win.index()) !== 1) win.index = 1; } catch (_) {}
+let windowId = targetWindowId, windowIndex = null, tabActive = null, diaPid = null, diaWasFrontmost = null;
+let appKit = false;
+try { if (typeof ObjC !== "undefined") { ObjC.import("AppKit"); appKit = true; } } catch (_) {}
+if (appKit) {
+  try {
+    const before = ObjC.unwrap($.NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier);
+    if (typeof before === "string" && before) diaWasFrontmost = before === ${quoteAppleScriptString(DIA_BUNDLE_ID)};
+  } catch (_) {}
+}
+try { const win = diaWindowById(targetWindowId, null); if (win && Number(win.index()) !== 1) win.index = 1; } catch (_) {}
 try { if (typeof Dia.activate === "function") Dia.activate(); } catch (_) {}
 try {
-  if (typeof ObjC !== "undefined") {
-    ObjC.import("AppKit");
+  if (appKit) {
     const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(${quoteAppleScriptString(DIA_BUNDLE_ID)});
     const app = apps && Number(apps.count) > 0 ? apps.objectAtIndex(0) : null;
     if (app && !app.isNil()) {
@@ -716,7 +729,7 @@ try {
     }
   }
 } catch (_) {}
-${jxaRaiseTarget(windowExpr, refocus)}
+${jxaRaiseTarget(refocus)}
 ${jxaReadFocusTarget(windowExpr, tabCheck)}`;
 }
 
@@ -747,7 +760,7 @@ let windowIndex = 0, tabActive = null;
 const target = diaWindowById(targetWindowId, null);
 const found = target ? ${findTarget} : null;
 if (found) {
-  ${jxaRaiseTarget("null", refocus)}
+  ${jxaRaiseTarget(refocus)}
 }
 ${jxaReadFocusTarget("null", tabCheck)}
 JSON.stringify({ windowIndex, tabActive });
@@ -766,9 +779,13 @@ const focusSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 // recheck, when given, runs once Dia is frontmost if the focus script's window
 // read may be stale or showed another Dia window in front: macOS activates Dia
 // after that script returns, and activation can bring Dia's previous front
-// window forward again. It raises the target again and returns a fresh
+// window forward again. The script's index 1 is trusted only when Dia was
+// already frontmost before it activated Dia (native.diaWasFrontmost true) and
+// Dia was in front at the first read here: an activation that may still land is
+// rechecked. It raises the target again and returns a fresh
 // { windowIndex, tabActive }; frontmost is then read again, so the final answer
-// never rests on a read from before the raise.
+// never rests on a read from before the raise. A recheck that fails or returns
+// nothing usable leaves the window unconfirmed: not focused.
 export async function verifyDiaFocus(native, { kind = "tab", frontmost = frontmostApp, activate = activateApp, recheck = null, sleep = focusSleep, now = Date.now,
   timeoutMs = FOCUS_VERIFY_TIMEOUT_MS, intervalMs = FOCUS_VERIFY_INTERVAL_MS } = {}) {
   const read = async () => {
@@ -797,13 +814,18 @@ export async function verifyDiaFocus(native, { kind = "tab", frontmost = frontmo
   let state = native;
   const nativeIndex = Number.isInteger(native?.windowIndex) ? native.windowIndex : null;
   // polls > 0: Dia came forward only after the focus script read the window order.
+  // diaWasFrontmost other than true: Dia's activation by that script may land
+  // after its read even when Dia is in front at the first read here.
   // A closed target (index 0) has nothing to raise.
-  if (recheck && isDiaApp(front) && nativeIndex !== null && nativeIndex !== 0 && (nativeIndex !== 1 || polls > 0)) {
-    try {
-      const again = await withinCall(recheck());
-      // A window known by id whose order cannot be read again is not confirmed in front.
-      if (again && typeof again === "object") state = { ...native, windowIndex: Number.isInteger(again.windowIndex) ? again.windowIndex : 0, tabActive: again.tabActive };
-    } catch (_) { throwIfCancelled(); } // A failed recheck keeps the focus script's own read.
+  const stale = nativeIndex !== 1 || polls > 0 || native?.diaWasFrontmost !== true;
+  if (recheck && isDiaApp(front) && nativeIndex !== null && nativeIndex !== 0 && stale) {
+    let again = null;
+    try { again = await withinCall(recheck()); } catch (_) { throwIfCancelled(); }
+    // A window known by id whose order cannot be read again, or a recheck that
+    // failed, is not confirmed in front: the focus script's read may be stale.
+    state = again && typeof again === "object"
+      ? { ...native, windowIndex: Number.isInteger(again.windowIndex) ? again.windowIndex : 0, tabActive: again.tabActive }
+      : { ...native, windowIndex: 0 };
     front = await read();
   }
   const appFrontmost = isDiaApp(front);
@@ -859,7 +881,7 @@ if (unminimized) {
 scriptStep("activate");
 profile.focus();
 ${jxaForegroundDia("w", "profile.focus();")}
-JSON.stringify({ profile: profileName, windowId, windowIndex, diaPid });
+JSON.stringify({ profile: profileName, windowId, windowIndex, diaPid, diaWasFrontmost });
 `;
   const native = await changesInventory(() => run(source, `focus profile ${profileName}`, "find_window"));
   const recheck = typeof native?.windowId === "string" ? () => changesInventory(() => run(jxaRecheckFocus(native.windowId, {
@@ -963,7 +985,7 @@ if (unminimized) {
 scriptStep("activate");
 found.tab.focus();
 ${jxaForegroundDia("found.window", "found.tab.focus();", JXA_TAB_ACTIVE_CHECK)}
-JSON.stringify({ tabId: wanted, profile: profileName, windowId, windowIndex, tabActive, diaPid });
+JSON.stringify({ tabId: wanted, profile: profileName, windowId, windowIndex, tabActive, diaPid, diaWasFrontmost });
 `;
   const native = await changesInventory(() => run(source, `focus tab ${tabId}`, "find_tab"));
   const recheck = typeof native?.windowId === "string" ? () => changesInventory(() => run(jxaRecheckFocus(native.windowId, {
