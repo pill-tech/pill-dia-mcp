@@ -31,7 +31,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import * as cdpDefaults from "./cdp.js";
-import { CDP_ENDPOINT, CDP_DOWN_HINT, cdpDownError, isCdpDownError, isSessionScopedCdpMethod, refusedCdpMethodError, resolveProfileContexts } from "./cdp.js";
+import { CDP_ENDPOINT, CDP_DOWN_HINT, cdpDownError, isCdpDownError, isSessionScopedCdpMethod, refusedCdpMethodError, resolveProfileContexts, usesOwnerCdpSession } from "./cdp.js";
 import * as diaDefaults from "./dia.js";
 import * as windowsDefaults from "./windows.js";
 import * as tabsDefaults from "./tabs.js";
@@ -1039,16 +1039,15 @@ loggedServer.tool("dia_cdp", "Send an arbitrary Chrome DevTools Protocol command
   throwIfCancelled();
   if (method !== "Page.captureScreenshot") {
     // Page.navigate keeps callTarget's download and navigation path.
-    const result = isSessionScopedCdpMethod(method)
-      ? await callTarget(state.target, method, params, undefined, { persistSession: true })
-      : await callTarget(state.target, method, params);
+    const options = isSessionScopedCdpMethod(method) ? { persistSession: true } : usesOwnerCdpSession(method) ? { useOwnerSession: true } : undefined;
+    const result = await callTarget(state.target, method, params, undefined, options);
     return { ...guard.info, profileName, diaTabId: state.tab?.id || null, target: state.target, method, result };
   }
   // Raw captures can allocate beyond-viewport GPU surfaces (#93: +1.35 GiB each);
   // log their shape like dia_screenshot's, never their params or image data.
   const started = performance.now(), shape = { captureRoute: "dia_cdp", ...captureShape(params) };
   try {
-    const result = await callTarget(state.target, method, params);
+    const result = await callTarget(state.target, method, params, undefined, { useOwnerSession: true });
     emit("cdp", "page.screenshot", { kind: "perf", ok: true, durationMs: performance.now() - started, props: { host: safeHost(state.target.url), ...shape, ...base64ImageMeta(result?.data) }, ids: { targetId: state.target.targetId } });
     return { ...guard.info, profileName, diaTabId: state.tab?.id || null, target: state.target, method, result };
   } catch (error) {

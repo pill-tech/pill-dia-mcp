@@ -317,6 +317,15 @@ export function isSessionScopedCdpMethod(method) {
   return SESSION_METHODS.has(method) || (dot > 0 && SESSION_DOMAINS.has(method.slice(0, dot)));
 }
 
+// Commands that read emulation from the DevTools session they arrive on: a capture on
+// another connection ignores this owner's device metrics and, with a clip, lays the
+// page out without them. They borrow the owner's session when one is open and never
+// open one, so they stay out of isSessionScopedCdpMethod.
+const OWNER_SESSION_METHODS = new Set(['Page.captureScreenshot', 'Page.printToPDF', 'Page.getLayoutMetrics']);
+export function usesOwnerCdpSession(method) {
+  return OWNER_SESSION_METHODS.has(method);
+}
+
 // dia_cdp answers one command at a time and never reads events. Request interception
 // and certificate-error overrides pause the page until an event is answered, which
 // would leave the tab stuck, so they are refused before any connection opens.
@@ -337,11 +346,10 @@ function closeCdpSessions(match, { explicit = true } = {}) {
 
 // Blink clears some emulation overrides on the whole page whenever any DevTools
 // session detaches from it (InspectorEmulationAgent::disable), even one that never
-// set them: the transient sockets dia_evaluate, dia_screenshot and others use. They
-// are the emulated media type, the default background color, the OS text scale, ad
-// highlighting (the overlay agent's disable()) and the navigator platform (disable()
-// resets the user agent and navigator overrides). The session
-// remembers the ones it set and sends them again after such a detach and before the
+// set them: the transient sockets dia_evaluate and others use. They are the emulated
+// media type, the default background color, the OS text scale, ad highlighting (the
+// overlay agent's disable()) and the navigator platform (disable() resets the user
+// agent and navigator overrides). The session remembers the ones it set and sends them again after such a detach and before the
 // next command that uses another socket.
 // setEmulatedMedia replaces both the media type (missing means none) and the
 // session's media features on every call, so a media type is re-sent together with
@@ -410,8 +418,8 @@ function noteTargetDetach(targetId) {
   });
 }
 
-// Before a command over a socket other than the session's: restore the current
-// owner's overrides on this tab if another socket detached since they were sent.
+// Before a command over another socket, or a capture over the session itself: restore
+// the current owner's overrides on this tab if a socket detached since they were sent.
 async function restoreVolatile(target) {
   const entry = cdpSessions.get(cdpSessionKey(currentOwner(), target.targetId));
   if (!entry || (!entry.volatileDirty && !entry.reapplying)) return;
@@ -473,6 +481,17 @@ function ensureCdpSession(target) {
   return entry;
 }
 
+// Closed on purpose while the command waited: no caller may retry it, not even as a
+// failed connection.
+function amendSessionError(entry, error) {
+  if (entry.explicitlyClosed && (!error.tag || isStaleCdpError(error))) error.tag = 'session_closed';
+  if (!error.errorClass) {
+    const metadata = navigationMetadata(error);
+    if (metadata.errorClass === 'target_closed') Object.assign(error, { ...metadata, step: 'tab_lookup' });
+  }
+  return error;
+}
+
 async function callCdpSession(target, method, params, timeoutMs) {
   setLogTarget(target);
   for (let attempt = 0; ; attempt++) {
@@ -491,14 +510,36 @@ async function callCdpSession(target, method, params, timeoutMs) {
         closeCdpSessions(candidate => candidate === entry, { explicit: false });
         if (attempt === 0) continue;
       }
-      // Closed on purpose while the command waited: no caller may retry it.
-      if (entry.explicitlyClosed && !error.tag) error.tag = 'session_closed';
-      if (!error.errorClass) {
-        const metadata = navigationMetadata(error);
-        if (metadata.errorClass === 'target_closed') Object.assign(error, { ...metadata, step: 'tab_lookup' });
-      }
-      throw error;
+      throw amendSessionError(entry, error);
     }
+  }
+}
+
+// Runs one command on the session this owner already has on the tab, open or still
+// connecting. Returns null, with nothing sent, when there is none or it dropped: its
+// overrides went with it, so the caller's transient socket sees the same page.
+async function callOwnerSession(target, method, params, timeoutMs) {
+  const entry = cdpSessions.get(cdpSessionKey(currentOwner(), target.targetId));
+  if (!entry || entry.closed) return null;
+  if (entry.endpoint !== target.webSocketDebuggerUrl || (entry.socket && entry.socket.readyState !== SOCKET_OPEN)) { entry.close(); return null; }
+  setLogTarget(target);
+  let socket;
+  try {
+    socket = await withinCall(entry.ready);
+    await restoreVolatile(target);
+    if (entry.closed) {
+      if (!entry.explicitlyClosed) return null;
+      throw new CdpCommandNotSentError(method, new Error('Target closed (session closed before the command)'));
+    }
+    // One aborted or expired capture must not drop the session's overrides.
+    return { result: await cdpCall(socket, method, params, timeoutMs, { closeOnAbort: false }) };
+  } catch (error) {
+    throwIfCancelled();
+    if (error instanceof CdpCommandNotSentError && socket?.readyState !== SOCKET_OPEN && !entry.explicitlyClosed) {
+      entry.close();
+      return null;
+    }
+    throw amendSessionError(entry, error);
   }
 }
 
@@ -1128,8 +1169,14 @@ export async function callBrowser(method, params = {}, timeoutMs = 2000) {
 
 // persistSession: dia_cdp's session-scoped commands (isSessionScopedCdpMethod), kept
 // on the tab's long-lived socket so their effect outlives the call.
-export async function callTarget(target, method, params = {}, timeoutMs = CALL_TIMEOUT_MS, { measurePhases = false, reuseSession = false, persistSession = false, evaluateCapture } = {}) {
+// useOwnerSession: captures (usesOwnerCdpSession) that must see this owner's emulation.
+// They borrow its session only, never the download observer, which has no overrides.
+export async function callTarget(target, method, params = {}, timeoutMs = CALL_TIMEOUT_MS, { measurePhases = false, reuseSession = false, persistSession = false, useOwnerSession = false, evaluateCapture } = {}) {
   if (persistSession) return callCdpSession(target, method, params, timeoutMs);
+  if (useOwnerSession) {
+    const borrowed = await callOwnerSession(target, method, params, timeoutMs);
+    if (borrowed) return borrowed.result;
+  }
   // A wake or a navigation-history read borrows an already attached socket, the
   // observer first, else this owner's dia_cdp session, rather than attach (and later
   // detach) one more. Keep it available for terminateExecution when an expired
@@ -1300,7 +1347,7 @@ export async function navigateTarget(target, url) {
 export async function screenshotTarget(target, format = "png", quality) {
   const params = { format };
   if (format === "jpeg" && quality !== undefined) params.quality = quality;
-  const result = await callTarget(target, "Page.captureScreenshot", params);
+  const result = await callTarget(target, "Page.captureScreenshot", params, undefined, { useOwnerSession: true });
   return result.data;
 }
 

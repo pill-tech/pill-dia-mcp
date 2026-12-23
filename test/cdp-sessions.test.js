@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { callTarget, evaluateTarget, screenshotTarget, closeTarget, closeTargetViaBrowser, closeDownloadSubscriptions,
-  releaseDownloadSubscriptions, isSessionScopedCdpMethod, refusedCdpMethodError, socketTransport, isStaleCdpError, withStaleRetry } from '../src/cdp.js';
+  releaseDownloadSubscriptions, isSessionScopedCdpMethod, refusedCdpMethodError, usesOwnerCdpSession, socketTransport, isStaleCdpError, withStaleRetry } from '../src/cdp.js';
 import { ownerContext } from '../src/session-owner.js';
 import { inventoryCall } from '../src/inventory-context.js';
 import { createBridge } from '../src/server.js';
@@ -33,6 +33,7 @@ function fixture(t, { holdOpen = false, hang = new Set(), failing = new Set(), h
       let result = {};
       if (method === 'Page.captureScreenshot') result = { data: 'iVBORw0KGgo=' };
       if (method === 'Runtime.evaluate') result = { result: { type: 'number', value: 390 } };
+      if (method === 'Page.getNavigationHistory') result = { currentIndex: 0, entries: [{ id: 1, url: 'https://example.test/', transitionType: 'typed' }] };
       if (method === 'Page.navigate') result = { frameId: 'frame', loaderId: 'loader' };
       if (method === 'Page.addScriptToEvaluateOnNewDocument') result = { identifier: '1' };
       if (method === 'Target.closeTarget') result = { success: true };
@@ -73,7 +74,7 @@ test('session-scoped methods are the stateful CDP domains and per-session Page, 
     'Emulation', '.Emulation', 'emulation.setDeviceMetricsOverride', '', undefined, null, 42]) assert.equal(isSessionScopedCdpMethod(method), false, String(method));
 });
 
-test('1: emulation commands share one socket that stays open while dia_evaluate and dia_screenshot run on their own', async t => {
+test('1: emulation commands share one socket that stays open while dia_evaluate runs on its own and dia_screenshot rides it', async t => {
   const f = fixture(t), target = page();
   await persist(target, 'Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
   await persist(target, 'Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
@@ -86,12 +87,12 @@ test('1: emulation commands share one socket that stays open while dia_evaluate 
   assert.equal(session.readyState, 1, 'dia_evaluate leaves the session open');
   assert.equal(await screenshotTarget(target), 'iVBORw0KGgo=');
   assert.equal(session.readyState, 1, 'dia_screenshot leaves the session open');
-  const evaluate = f.only('Runtime.evaluate'), capture = f.only('Page.captureScreenshot');
-  assert.notEqual(evaluate, session); assert.notEqual(capture, session);
+  const evaluate = f.only('Runtime.evaluate');
+  assert.notEqual(evaluate, session);
   assert.equal(evaluate.readyState, 3, 'dia_evaluate still uses a transient socket');
-  assert.equal(capture.readyState, 3, 'dia_screenshot still uses a transient socket');
+  assert.equal(f.only('Page.captureScreenshot'), session, 'dia_screenshot captures on the session that holds the emulation');
   assert.deepEqual(f.requests.filter(request => request.socket === session).map(request => request.method),
-    ['Emulation.setDeviceMetricsOverride', 'Emulation.setTouchEmulationEnabled', 'Emulation.setEmulatedMedia'], 'nothing else rides the session');
+    ['Emulation.setDeviceMetricsOverride', 'Emulation.setTouchEmulationEnabled', 'Emulation.setEmulatedMedia', 'Page.captureScreenshot'], 'nothing else rides the session');
 });
 
 test('2: clearDeviceMetricsOverride goes over the exact socket that set the override', async t => {
@@ -203,7 +204,7 @@ test('7c: concurrent first calls share one open, and a tab closed mid-open never
   assert.notEqual(f.requests.at(-1).socket, opening);
 });
 
-test('8: Page.navigate and Page.captureScreenshot keep their own paths and leave an open session alone', async t => {
+test('8: Page.navigate keeps its own path beside an open session, and captureScreenshot borrows it only when asked', async t => {
   const f = fixture(t), target = page();
   await persist(target, 'Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
   const session = f.only('Emulation.setDeviceMetricsOverride');
@@ -212,28 +213,32 @@ test('8: Page.navigate and Page.captureScreenshot keep their own paths and leave
   assert.notEqual(navigate, session);
   assert.equal(f.only('Page.enable').url, target.webSocketDebuggerUrl, 'navigation still sets up the download observer');
   assert.notEqual(f.only('Page.enable'), session, 'the download observer stays separate from the session');
+  assert.equal(navigate.readyState, 3);
+  await callTarget(target, 'Page.captureScreenshot', { format: 'png' }, undefined, { useOwnerSession: true });
+  assert.equal(f.only('Page.captureScreenshot'), session);
   await callTarget(target, 'Page.captureScreenshot', { format: 'png' });
-  assert.notEqual(f.only('Page.captureScreenshot'), session);
+  const own = f.socketsFor('Page.captureScreenshot').at(-1);
+  assert.ok(own !== session && own.readyState === 3, 'without the option: a transient socket');
   assert.equal(session.readyState, 1);
-  assert.equal(navigate.readyState, 3); assert.equal(f.only('Page.captureScreenshot').readyState, 3);
 });
 
-test('8b: dia_cdp sends session-scoped methods with persistSession and every other method on its usual path', async t => {
+test('8b: dia_cdp sends session-scoped methods with persistSession, captures with useOwnerSession and every other method on its usual path', async t => {
   const handlers = new Map(), sent = [];
   const target = { type: 'page', targetId: 'abc', browserContextId: 'def', url: 'https://example.com/', webSocketDebuggerUrl: 'ws://example.test/' };
   createBridge({ logger: () => {}, toolTimeoutMs: 5000, gpuBurst: null, server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) },
     readInventory: async () => ({ inventory: [{ id: '100', profiles: [{ name: 'Alpha', index: 1, tabs: [{ id: '101', url: 'https://example.com/' }] }] }] }),
     windows: { readRegistry: () => [], resolvePendingWindows: async () => ({ registry: [], targets: [] }) },
     cdp: { getBrowserTargets: async () => [target], getBrowserContexts: async () => [], getVersion: async () => ({}),
-      callTarget: async (_target, method, params, timeoutMs, options) => { sent.push([method, options?.persistSession === true, timeoutMs]); return method === 'Page.captureScreenshot' ? { data: '' } : {}; } } });
+      callTarget: async (_target, method, params, timeoutMs, options) => { sent.push([method, options?.persistSession === true ? 'persist' : options?.useOwnerSession === true ? 'borrow' : 'usual', timeoutMs]); return method === 'Page.captureScreenshot' ? { data: '' } : {}; } } });
   for (const method of ['Emulation.setDeviceMetricsOverride', 'Page.addScriptToEvaluateOnNewDocument', 'Browser.grantPermissions',
-    'Page.navigate', 'Page.captureScreenshot', 'Runtime.evaluate', 'Input.dispatchMouseEvent']) {
+    'Page.navigate', 'Page.captureScreenshot', 'Page.printToPDF', 'Page.getLayoutMetrics', 'Runtime.evaluate', 'Input.dispatchMouseEvent']) {
     const result = await handlers.get('dia_cdp')({ profileName: 'Alpha', tabId: '101', method, params: method === 'Page.navigate' ? { url: 'https://example.com/b' } : {} });
     assert.ok(!result.isError, `${method}: ${JSON.stringify(result)}`);
   }
-  assert.deepEqual(sent.filter(([method]) => method !== 'Page.getNavigationHistory').map(([method, persisted]) => [method, persisted]), [
-    ['Emulation.setDeviceMetricsOverride', true], ['Page.addScriptToEvaluateOnNewDocument', true], ['Browser.grantPermissions', true],
-    ['Page.navigate', false], ['Page.captureScreenshot', false], ['Runtime.evaluate', false], ['Input.dispatchMouseEvent', false]]);
+  assert.deepEqual(sent.filter(([method]) => method !== 'Page.getNavigationHistory').map(([method, route]) => [method, route]), [
+    ['Emulation.setDeviceMetricsOverride', 'persist'], ['Page.addScriptToEvaluateOnNewDocument', 'persist'], ['Browser.grantPermissions', 'persist'],
+    ['Page.navigate', 'usual'], ['Page.captureScreenshot', 'borrow'], ['Page.printToPDF', 'borrow'], ['Page.getLayoutMetrics', 'borrow'],
+    ['Runtime.evaluate', 'usual'], ['Input.dispatchMouseEvent', 'usual']]);
   assert.ok(sent.filter(([method]) => method !== 'Page.getNavigationHistory').every(([, , timeoutMs]) => timeoutMs === undefined), 'the default CDP timeout applies');
 });
 
@@ -268,14 +273,21 @@ test('P2-2a: media type with its features, background color and text scale are r
   assert.deepEqual(sentOn(f, session, mark), expected, 'restored in the background after the detach, media type with the features of the same call');
   mark = f.requests.length;
   await screenshotTarget(target);
-  const capture = f.socketsFor('Page.captureScreenshot')[0];
-  const order = f.requests.slice(mark).map(request => [request.method, request.socket === session ? 'session' : request.socket === capture ? 'capture' : 'other']);
-  const shot = order.findIndex(([method]) => method === 'Page.captureScreenshot');
-  assert.deepEqual(order.slice(0, shot).filter(([, socket]) => socket === 'session').map(([method]) => method), VOLATILE,
-    'restored again before the next command on another socket');
+  await settle();
+  assert.deepEqual(sentOn(f, session, mark).map(([method]) => method), [...VOLATILE, 'Page.captureScreenshot'],
+    'restored again before the capture on the session, which detaches nothing and so restores nothing after');
+  assert.equal(f.requests.length, mark + VOLATILE.length + 1, 'no other socket was involved');
+  await evaluateTarget(target, 'innerWidth');
+  await settle();
+  mark = f.requests.length;
+  await evaluateTarget(target, 'innerWidth');
+  const next = f.requests.slice(mark);
+  assert.deepEqual(next.slice(0, next.findIndex(({ method }) => method === 'Runtime.evaluate')).filter(({ socket }) => socket === session).map(({ method }) => method), VOLATILE,
+    'restored again before the next command on another socket too');
   await settle();
   assert.equal(session.readyState, 1);
-  assert.ok(f.requests.every(request => request.socket !== session || request.method.startsWith('Emulation.')), 'only emulation rides the session');
+  assert.ok(f.requests.every(request => request.socket !== session || request.method.startsWith('Emulation.') || request.method === 'Page.captureScreenshot'),
+    'only emulation and captures ride the session');
 });
 
 test('P2-2b: cleared overrides are no longer restored', async t => {
@@ -292,7 +304,7 @@ test('P2-2b: cleared overrides are no longer restored', async t => {
   await settle();
   await screenshotTarget(target);
   await settle();
-  assert.deepEqual(sentOn(f, session, mark), [], 'nothing is sent again once cleared');
+  assert.deepEqual(sentOn(f, session, mark), [['Page.captureScreenshot', { format: 'png' }]], 'nothing is sent again once cleared');
 });
 
 test('P2-2c: a media type is restored with its features; a call without one clears what is restored', async t => {
@@ -313,7 +325,7 @@ test('P2-2c: a media type is restored with its features; a call without one clea
   await settle();
   await screenshotTarget(target);
   await settle();
-  assert.deepEqual(sentOn(f, session, mark), [], 'nothing is restored once a call carries no media type');
+  assert.deepEqual(sentOn(f, session, mark), [['Page.captureScreenshot', { format: 'png' }]], 'nothing is restored once a call carries no media type');
   await persist(target, 'Emulation.setEmulatedMedia', { media: 'screen' });
   await persist(target, 'Emulation.setEmulatedMedia', { media: '', features: coarse });
   mark = f.requests.length;
@@ -506,4 +518,198 @@ test('m-a: an override set or cleared while a restore is in flight is never over
   assert.deepEqual(sentOn(f, session, restoreFrom), [['Emulation.setEmulatedOSTextScale', { scale: 3 }]],
     'the cleared color is skipped and the newer text scale is sent, never the stale snapshot');
   assert.ok(sentOn(f, session, mark).length >= 4);
+});
+
+// 0.1.10: Chromium reads device emulation from the DevTools session a capture arrives
+// on, so captures borrow the session that holds this owner's overrides.
+const PHONE = { width: 390, height: 844, deviceScaleFactor: 1, mobile: true };
+const borrow = (target, method, params = {}, timeoutMs) => callTarget(target, method, params, timeoutMs, { useOwnerSession: true });
+// The real tools over mock sockets: dia_cdp and dia_screenshot as an MCP client calls
+// them. Idle transient sockets are pooled by address for an MCP session, across tests,
+// so each test with one uses its own tab.
+function toolbox(target, owner = ownerA) {
+  const handlers = new Map();
+  createBridge({ owner, logger: () => {}, toolTimeoutMs: 5000, gpuBurst: null, server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) },
+    readInventory: async () => ({ inventory: [{ id: '100', profiles: [{ name: 'Alpha', index: 1, tabs: [{ id: '101', url: target.url }] }] }] }),
+    windows: { readRegistry: () => [], resolvePendingWindows: async () => ({ registry: [], targets: [] }) },
+    cdp: { getBrowserTargets: async () => [{ ...target, browserContextId: 'def' }], getBrowserContexts: async () => [], getVersion: async () => ({}) } });
+  return (name, args = {}) => ownerContext.run(owner, async () => {
+    const result = await handlers.get(name)({ profileName: 'Alpha', tabId: '101', ...args });
+    assert.ok(!result.isError, `${name}: ${JSON.stringify(result)}`);
+    return result;
+  });
+}
+
+test('0.1.10: usesOwnerCdpSession covers the captures that read emulation, and none of them is session-scoped', () => {
+  for (const method of ['Page.captureScreenshot', 'Page.printToPDF', 'Page.getLayoutMetrics']) {
+    assert.equal(usesOwnerCdpSession(method), true, method);
+    assert.equal(isSessionScopedCdpMethod(method), false, method);
+  }
+  for (const method of ['Page.navigate', 'Page.getNavigationHistory', 'Runtime.evaluate', 'Emulation.setDeviceMetricsOverride', '', undefined, null, 42])
+    assert.equal(usesOwnerCdpSession(method), false, String(method));
+});
+
+test('0.1.10 regression: dia_screenshot and dia_cdp captures run on the session holding the device metrics, not a transient socket or the download observer', async t => {
+  const f = fixture(t), target = page('CAPTURE'), tool = toolbox(target);
+  await tool('dia_cdp', { method: 'Emulation.setDeviceMetricsOverride', params: PHONE });
+  const session = f.only('Emulation.setDeviceMetricsOverride');
+  await tool('dia_evaluate', { expression: 'innerWidth', awaitPromise: true, returnByValue: true }); // starts the download observer
+  const observer = f.only('Page.enable');
+  assert.ok(observer !== session && observer.readyState === 1, 'a download observer is open on the same tab');
+  const opened = f.sockets.length, clip = { x: 0, y: 0, width: 390, height: 200, scale: 1 };
+  await tool('dia_screenshot', { format: 'png' });
+  await tool('dia_cdp', { method: 'Page.captureScreenshot', params: { format: 'png' } });
+  await tool('dia_cdp', { method: 'Page.captureScreenshot', params: { format: 'png', clip, captureBeyondViewport: true } });
+  const captures = f.requests.filter(({ method }) => method === 'Page.captureScreenshot');
+  assert.deepEqual(captures.map(({ params }) => params), [{ format: 'png' }, { format: 'png' }, { format: 'png', clip, captureBeyondViewport: true }]);
+  for (const { socket } of captures) assert.equal(socket, session, 'captured on the exact session that set the override');
+  assert.equal(f.sockets.length, opened, 'no socket opened for a capture');
+  assert.equal(session.readyState, 1); assert.equal(observer.readyState, 1);
+});
+
+test('0.1.10: with no session of its own, a capture uses a transient socket and opens no persistent session', async t => {
+  for (const other of [false, true]) {
+    const f = fixture(t), target = page(other ? 'FOREIGN' : 'NONE'), tool = toolbox(target, ownerB);
+    if (other) await ownerContext.run(ownerA, () => persist(target, 'Emulation.setDeviceMetricsOverride', PHONE));
+    const foreign = f.sockets[0];
+    await tool('dia_screenshot', { format: 'png' });
+    await tool('dia_cdp', { method: 'Page.captureScreenshot', params: { format: 'png' } });
+    const observer = f.only('Page.enable');
+    for (const socket of f.socketsFor('Page.captureScreenshot')) {
+      assert.notEqual(socket, foreign, "never another owner's session");
+      assert.notEqual(socket, observer, 'never the download observer');
+    }
+    // Ending the MCP session closes its persistent sessions; none may exist, so its
+    // next session-scoped command is the first to open one.
+    const before = f.sockets.length;
+    await ownerContext.run(ownerB, () => persist(target, 'Emulation.setTouchEmulationEnabled', { enabled: true }));
+    assert.equal(f.sockets.length, before + 1, 'the captures left no session behind');
+    if (other) assert.equal(foreign.readyState, 1);
+    closeDownloadSubscriptions();
+    t.mock.restoreAll();
+  }
+});
+
+test('0.1.10: overrides a detach cleared are restored on the session before the capture, and the capture detaches nothing', async t => {
+  const f = fixture(t), target = page();
+  await persist(target, 'Emulation.setEmulatedMedia', { media: 'print' });
+  const session = f.only('Emulation.setEmulatedMedia');
+  for (const method of ['Page.captureScreenshot', 'Page.printToPDF']) {
+    await evaluateTarget(target, 'innerWidth'); // its detach clears the media type in Blink
+    await settle();
+    const mark = f.requests.length;
+    await borrow(target, method);
+    await settle(); await settle();
+    assert.deepEqual(sentOn(f, session, mark), [['Emulation.setEmulatedMedia', { media: 'print' }], [method, {}]],
+      'the media type is back before the capture, and nothing is restored after it');
+    assert.equal(f.requests.length, mark + 2, 'no other socket was involved');
+  }
+});
+
+test('0.1.10: a capture waits for a restore in flight on the session', async t => {
+  const held = new Set(), releases = [];
+  const f = fixture(t, { held, releases }), target = page();
+  await persist(target, 'Emulation.setEmulatedMedia', { media: 'print' });
+  held.add('Emulation.setEmulatedMedia');
+  await evaluateTarget(target, 'innerWidth');
+  await settle();
+  assert.equal(releases.length, 1, 'the background restore is in flight');
+  const capture = borrow(target, 'Page.captureScreenshot');
+  await settle();
+  assert.equal(f.socketsFor('Page.captureScreenshot').length, 0, 'not captured without the media type');
+  held.clear();
+  releases.shift()();
+  await capture;
+  assert.equal(f.only('Page.captureScreenshot'), f.only('Emulation.setEmulatedMedia'));
+});
+
+test('0.1.10: an aborted or expired capture keeps the session and its overrides', async t => {
+  const f = fixture(t, { hang: new Set(['Page.captureScreenshot']) }), target = page();
+  await persist(target, 'Emulation.setDeviceMetricsOverride', PHONE);
+  const session = f.only('Emulation.setDeviceMetricsOverride');
+  const controller = new AbortController();
+  const pending = inventoryCall.run({ signal: controller.signal }, () => screenshotTarget(target));
+  await settle();
+  assert.equal(f.only('Page.captureScreenshot'), session);
+  controller.abort(new Error('tool deadline'));
+  await assert.rejects(pending, /tool deadline/);
+  assert.equal(session.readyState, 1, 'an aborted capture leaves the session open');
+  await assert.rejects(borrow(target, 'Page.captureScreenshot', {}, 20), /Timed out after 20ms/);
+  assert.equal(session.readyState, 1, 'an expired capture leaves the session open');
+  await persist(target, 'Emulation.clearDeviceMetricsOverride');
+  assert.equal(f.only('Emulation.clearDeviceMetricsOverride'), session);
+});
+
+test('0.1.10: a session closed on purpose fails a waiting capture with session_closed and is never retried', async t => {
+  const closers = { session: () => releaseDownloadSubscriptions(ownerA), tab: () => closeTarget('CLOSED') };
+  for (const [name, close] of Object.entries(closers)) for (const phase of ['before send', 'in flight']) {
+    const f = fixture(t, { hang: new Set(['Page.captureScreenshot']) }), target = page('CLOSED');
+    await ownerContext.run(ownerA, () => persist(target, 'Emulation.setDeviceMetricsOverride', PHONE));
+    let attempts = 0;
+    const pending = ownerContext.run(ownerA, () => withStaleRetry(() => { attempts++; return screenshotTarget(target); }));
+    const rejected = assert.rejects(pending, error => error.tag === 'session_closed' && error.errorClass === 'target_closed'
+      && error.step === 'tab_lookup' && !isStaleCdpError(error), `${name}, ${phase}`);
+    if (phase === 'in flight') await settle();
+    await close();
+    await rejected;
+    assert.equal(attempts, 1, `${name}, ${phase}: not retried`);
+    assert.equal(f.sockets.length, 1, `${name}, ${phase}: no other socket opened`);
+    closeDownloadSubscriptions();
+    t.mock.restoreAll();
+  }
+});
+
+test('0.1.10: a tab closed while its session connects fails the waiting capture with session_closed, even if the connection then fails', async t => {
+  for (const fails of [false, true]) {
+    const f = fixture(t, { holdOpen: true }), target = page('T9');
+    const setting = assert.rejects(persist(target, 'Emulation.setDeviceMetricsOverride', PHONE));
+    const capture = assert.rejects(withStaleRetry(() => screenshotTarget(target)), error => error.tag === 'session_closed' && !isStaleCdpError(error));
+    await settle();
+    assert.equal(f.sockets.length, 1, 'the capture waits on the connecting session');
+    await closeTarget('T9');
+    if (fails) f.sockets[0].drop(); else f.opens.shift()();
+    await setting; await capture;
+    assert.equal(f.sockets.length, 1, 'no other socket opened');
+    t.mock.restoreAll();
+  }
+});
+
+test('0.1.10: a dropped or replaced session is evicted and the capture sent once on a transient socket', async t => {
+  const cases = {
+    'dead before the call': { before: session => { session.readyState = 3; } },
+    'dropped before the send': { during: session => { session.readyState = 3; } },
+    'dropped with a close event': { during: session => session.drop() },
+    'recreated target': { url: 'ws://mock.test/devtools/page/T1?again' }
+  };
+  for (const [name, { before, during, url }] of Object.entries(cases)) {
+    const f = fixture(t), target = page();
+    await persist(target, 'Emulation.setDeviceMetricsOverride', PHONE);
+    const session = f.only('Emulation.setDeviceMetricsOverride');
+    before?.(session);
+    const pending = screenshotTarget(url ? { ...target, webSocketDebuggerUrl: url } : target);
+    during?.(session);
+    assert.equal(await pending, 'iVBORw0KGgo=', name);
+    const capture = f.only('Page.captureScreenshot');
+    assert.ok(capture !== session && capture.readyState === 3, `${name}: a transient socket`);
+    assert.equal(session.readyState, 3, `${name}: the old session is closed`);
+    await persist(target, 'Emulation.setTouchEmulationEnabled', { enabled: true });
+    assert.notEqual(f.only('Emulation.setTouchEmulationEnabled'), session, `${name}: the dead entry was evicted`);
+    closeDownloadSubscriptions();
+    t.mock.restoreAll();
+  }
+});
+
+test('0.1.10: Page.printToPDF and Page.getLayoutMetrics borrow an open session, else use a transient socket', async t => {
+  const f = fixture(t), target = page('PRINT'), tool = toolbox(target);
+  for (const method of ['Page.printToPDF', 'Page.getLayoutMetrics']) await tool('dia_cdp', { method, params: {} });
+  await tool('dia_cdp', { method: 'Emulation.setDeviceMetricsOverride', params: PHONE });
+  const session = f.only('Emulation.setDeviceMetricsOverride');
+  for (const method of ['Page.printToPDF', 'Page.getLayoutMetrics']) {
+    await tool('dia_cdp', { method, params: {} });
+    const sent = f.requests.filter(request => request.method === method).map(({ socket }) => socket);
+    assert.equal(sent.length, 2);
+    assert.ok(sent[0] !== session && sent[0] !== f.only('Page.enable'), `${method}: transient without a session`);
+    assert.equal(sent[1], session, `${method}: borrowed once one is open`);
+  }
+  assert.equal(session.readyState, 1);
 });
