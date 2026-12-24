@@ -10,7 +10,7 @@ export const CAPTURE_PREFIX = 'pill-dia-';
 export const CAPTURE_MAX_AGE_MS = Number(process.env.DIA_CAPTURE_MAX_AGE_MS) || 60 * 60 * 1000;
 export const CAPTURE_MAX_FILES = 50;
 // In every capture folder. A name alone cannot tell one from a user's own folder
-// beside it, such as pill-dia-backup, so pruning needs this file too.
+// beside it, such as pill-dia-backup, so pruning in DIA_CAPTURE_DIR needs this file too.
 export const CAPTURE_MARKER = '.pill-dia-capture';
 // What mkdtemp and writeCapture name things.
 const CAPTURE_FOLDER = /^pill-dia-[A-Za-z0-9]{6}$/;
@@ -94,8 +94,10 @@ export function captureDir() {
   ensureBaseDir(found);
   currentBase = found;
   const now = Date.now();
-  pruneSiblings(base, now);
-  // Versions up to 0.1.11 kept captures under TMPDIR on macOS too, and wrote no marker.
+  // Versions up to 0.1.12 wrote no marker. Only a folder the user chose is likely
+  // to hold their own look-alikes, so only there must a folder have one.
+  pruneSiblings(base, now, { unmarked: !found.chosen });
+  // Versions up to 0.1.11 kept captures under TMPDIR on macOS too.
   if (process.platform === 'darwin' && !sameFolder(tmpdir(), base)) pruneSiblings(tmpdir(), now, { unmarked: true });
   current = mkdtempSync(join(base, CAPTURE_PREFIX));
   chmodSync(current, 0o700);

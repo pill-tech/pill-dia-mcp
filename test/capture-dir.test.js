@@ -251,6 +251,23 @@ test('pruning leaves a folder that only looks like a capture folder, unless it h
   assert.ok(existsSync(elsewhere));
 });
 
+test('an old folder without a marker, as 0.1.12 left them, is pruned from the default folder only', t => {
+  for (const [platform, where, pruned] of [['darwin', 'Library/Caches/pill-dia-mcp/captures', true], ['linux', 'tmp', true], ['darwin', 'shots', false], ['linux', 'shots', false]]) {
+    const temp = sandbox(t), base = join(temp, where), TMPDIR = join(temp, 'tmp'), label = `${platform} ${where}`;
+    mkdirSync(TMPDIR);
+    const [orphan, recent, mixed, named] = ['pill-dia-Orphan', 'pill-dia-Recent', 'pill-dia-Mixed1', 'pill-dia-backup-2026'].map(name => join(base, name));
+    for (const dir of [orphan, recent, mixed, named]) { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, CAPTURE), 'png'); }
+    writeFileSync(join(mixed, 'notes.txt'), 'x');
+    age(orphan, mixed, named);
+    const env = { TMPDIR, ...(pruned ? {} : { DIA_CAPTURE_DIR: '~/shots' }) };
+    assert.equal(run(temp, `console.log(JSON.stringify(await attempt()));`, { env, platform }), null, label);
+    assert.equal(existsSync(orphan), !pruned, label);
+    assert.deepEqual(readdirSync(recent), [CAPTURE], label);
+    assert.deepEqual(readdirSync(mixed), pruned ? ['notes.txt'] : [CAPTURE, 'notes.txt'], label);
+    assert.deepEqual(readdirSync(named), [CAPTURE], label);
+  }
+});
+
 test('another user\'s marker does not count', { skip: process.getuid() !== 0 && 'needs root to give a file away' }, t => {
   const temp = sandbox(t), base = join(temp, 'shots'), dir = join(base, 'pill-dia-Theirs');
   mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, CAPTURE), 'png'); mark(dir);
