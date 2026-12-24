@@ -476,7 +476,8 @@ function ensureCdpSession(target) {
     if (socket) {
       socket.removeEventListener('close', onClose); socket.removeEventListener('error', onClose);
       const drop = () => destroySocket(socket);
-      if (entry.mouse.down && entry.mouse.moved && socket.readyState === SOCKET_OPEN) void leaveDrag(socket, entry.mouse.at).then(drop);
+      const { down, moved, at, guard } = entry.mouse; // a guard still up may cover a drag the page has not ended
+      if (((down && moved) || guard) && socket.readyState === SOCKET_OPEN) void leaveDrag(socket, at || guard?.at).then(drop);
       else drop();
     }
   };
@@ -525,7 +526,10 @@ function amendSessionError(entry, error) {
 // session, setInterceptDrags catches the late drag and dragCancel ends it in the page.
 // Chromium tells only the frame under the pointer that a drag ended. When that is another
 // process than the frame it started in, the latter keeps ignoring all input, so every
-// release after a move also ends the drag where it began; with no drag there, that does nothing.
+// release after a move also ends the drag where it began. dragCancel is not free: Chromium
+// tells every DevTools session on the page that its drag ended (DragEnded), another owner's
+// included, and runs the hover hit test again at the press point. So two drags at once in
+// different frames of one tab are not supported.
 const DRAG_STEP_TIMEOUT_MS = 2000;
 const dragCancel = at => ['Input.dispatchDragEvent', { type: 'dragCancel', ...at, data: { items: [], dragOperationsMask: 0 } }];
 
@@ -548,13 +552,14 @@ async function sendMouseEvent(entry, socket, params, timeoutMs, send) {
   const step = (name, args) => send(name, args, DRAG_STEP_TIMEOUT_MS, { diagnoseFailure: false });
   // Replies and StartDragging share the frame's IPC channel, so once this answers, a drag
   // the page has started is known to the session. False when the page does not answer.
-  const flush = () => step('Runtime.evaluate', { expression: '0' }).then(() => true, () => { throwIfCancelled(); return false; });
+  const flush = () => gotReply(step('Runtime.evaluate', { expression: '0' }));
   try {
     if (previous) await withinCall(previous);
     const held = (params?.button && params.button !== 'none') || params?.buttons > 0;
     if (params?.type === 'mousePressed') {
+      mouse.at = { x: params.x, y: params.y }; // before the send: a press whose reply is lost may still have landed
       const result = await send(method, params, timeoutMs);
-      Object.assign(mouse, { down: true, at: { x: params.x, y: params.y } });
+      mouse.down = true;
       await mouse.guard?.release();
       return result;
     }
@@ -565,17 +570,27 @@ async function sendMouseEvent(entry, socket, params, timeoutMs, send) {
     }
     if (params?.type !== 'mouseReleased' || (mouse.down && !mouse.moved && !mouse.guard)) {
       const result = await send(method, params, timeoutMs);
-      if (params?.type === 'mouseReleased') mouse.down = false;
+      if (params?.type === 'mouseReleased') Object.assign(mouse, { down: false, at: null });
       return result;
     }
     if (mouse.down) await flush(); // so that the release drops what was dragged
     const guard = await guardDrags(entry, socket, params, step);
     const result = await send(method, params, timeoutMs);
     Object.assign(mouse, { down: false, moved: false });
-    // A page that does not answer may still start its drag: stay guarded until the next press.
-    if (await flush()) { await guard.endDrag(); await guard.release(); }
+    // A page that does not answer may still start its drag, or still be in it: stay guarded
+    // until the next press. The button is up, so a caller that gives up now must not leave
+    // the page half-way: these steps have their own timeouts and ignore its signal.
+    await inventoryCall.run({ ...inventoryCall.getStore(), signal: undefined }, async () => {
+      if (await flush() && await guard.endDrag()) await guard.release();
+    });
     return guard.cancelled ? { ...result, dragCancelled: true } : result;
   } finally { release(); }
+}
+
+// Whether Chromium replied to a step at all: a refusal is a reply, a timeout or a lost socket is not.
+async function gotReply(step) {
+  try { await step; return true; }
+  catch (error) { throwIfCancelled(); return error?.cdpProtocolError === true; }
 }
 
 // One place in a queue: the tail settles once everything before it and this place did.
@@ -590,7 +605,18 @@ async function guardDrags(entry, socket, { x, y }, step) {
   if (mouse.guard) return mouse.guard;
   // dragCancel is routed by position: the press is inside the frame that drags.
   const at = mouse.at || { x, y };
-  const guard = { cancelled: false, ending: null, endDrag: () => (guard.ending ||= step(...dragCancel(at)).catch(() => {})), release: async () => {
+  // Resolves to whether the newest cancel was answered; an unanswered one is sent again next
+  // time. A drag can also be caught after the caller gave up, so its signal never applies.
+  const endDrag = () => {
+    if (guard.ending) return guard.ending;
+    const ending = inventoryCall.run({ ...inventoryCall.getStore(), signal: undefined }, () => gotReply(step(...dragCancel(at)))).then(ok => {
+      if (guard.ending !== ending) return guard.ending ?? false;
+      if (!ok) guard.ending = null;
+      return ok;
+    });
+    return guard.ending = ending;
+  };
+  const guard = { at, cancelled: false, ending: null, endDrag, release: async () => {
     await guard.ending;
     try { await step('Input.setInterceptDrags', { enabled: false }); } catch { return; } // still guarded
     socket.removeEventListener('message', onMessage);

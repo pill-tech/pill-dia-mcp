@@ -878,6 +878,114 @@ test('0.1.11: a session that closes mid-drag ends the drag before its socket goe
   assert.ok(silent.every(({ readyState }) => readyState === 3));
 });
 
+const cancelsAt = f => f.requests.filter(({ method }) => method === 'Input.dispatchDragEvent').map(({ params }) => [params.x, params.y]);
+const startDrag = async target => { await persist(target, ...mouse('mousePressed', 60, 60)); await persist(target, ...mouse('mouseMoved', 90, 65)); };
+const expire = async (t, pending) => {
+  let done = false; const finished = pending.finally(() => { done = true; });
+  for (let turn = 0; turn < 8 && !done; turn++) { await settle(); t.mock.timers.tick(2000); }
+  return finished;
+};
+
+test('0.1.12 M1: a cancel the page never answers keeps the guard up; the next release sends it again', async t => {
+  const hang = new Set(['Input.dispatchDragEvent']), f = fixture(t, { hang }), target = page();
+  await startDrag(target);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await expire(t, persist(target, ...mouse('mouseReleased', 400, 120)));
+  assert.deepEqual(input(f).slice(-3), ['mouseReleased', 'Runtime.evaluate', 'Input.dispatchDragEvent'], 'interception stays on');
+  hang.clear(); const mark = f.requests.length;
+  await persist(target, ...mouse('mouseReleased', 400, 120));
+  assert.deepEqual(input(f, mark), ['mouseReleased', 'Runtime.evaluate', 'Input.dispatchDragEvent', 'intercept false']);
+  assert.deepEqual(cancelsAt(f), [[60, 60], [60, 60]]);
+});
+
+test('0.1.12 M1: the next press still takes over from a guard whose cancel was never answered', async t => {
+  const hang = new Set(['Input.dispatchDragEvent']), f = fixture(t, { hang }), target = page();
+  await startDrag(target);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await expire(t, persist(target, ...mouse('mouseReleased', 400, 120)));
+  hang.clear();
+  await persist(target, ...mouse('mousePressed', 5, 5));
+  assert.deepEqual(input(f).slice(-2), ['mousePressed', 'intercept false']);
+});
+
+test('0.1.12 M1: a drag caught while an earlier cancel is pending must be answered too before the guard comes down', async t => {
+  const hang = new Set(), held = new Set(['Input.dispatchDragEvent']), releases = [];
+  const f = fixture(t, { hang, held, releases }), target = page();
+  await startDrag(target);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = persist(target, ...mouse('mouseReleased', 400, 120));
+  await settle();
+  hang.add('Input.dispatchDragEvent'); intercepted(f.only('Input.dispatchMouseEvent'));
+  releases.shift()(); // only the first cancel is answered
+  assert.deepEqual(await expire(t, pending), { dragCancelled: true });
+  assert.equal(cancelsAt(f).length, 2);
+  assert.equal(input(f).includes('intercept false'), false);
+  hang.clear(); held.clear(); // closing the guarded session sends one more cancel, and the fake clock has stopped
+});
+
+for (const refused of ['Runtime.evaluate', 'Input.dispatchDragEvent']) test(`0.1.12 M2: an error reply to ${refused} is an answer, and the guard comes down`, async t => {
+  const failing = new Set([refused]), f = fixture(t, { failing }), target = page();
+  await startDrag(target);
+  await persist(target, ...mouse('mouseReleased', 400, 120));
+  assert.deepEqual(input(f).slice(-4), ['mouseReleased', 'Runtime.evaluate', 'Input.dispatchDragEvent', 'intercept false']);
+});
+
+test('0.1.12 M2: a caller that gives up after the release reply does not stop the clean-up, nor a drag caught later', async t => {
+  const held = new Set(), releases = [], f = fixture(t, { held, releases }), target = page();
+  await startDrag(target);
+  held.add('Runtime.evaluate');
+  const controller = new AbortController();
+  const pending = inventoryCall.run({ signal: controller.signal }, () => persist(target, ...mouse('mouseReleased', 400, 120)));
+  await settle(); releases.shift()(); await settle();
+  assert.deepEqual(input(f).slice(-2), ['mouseReleased', 'Runtime.evaluate']);
+  controller.abort(new Error('tool deadline'));
+  inventoryCall.run({ signal: controller.signal }, () => intercepted(f.only('Input.dispatchMouseEvent')));
+  releases.shift()();
+  assert.deepEqual(await pending, { dragCancelled: true });
+  assert.deepEqual(input(f).slice(-2), ['Input.dispatchDragEvent', 'intercept false']);
+});
+
+for (const pressed of [true, false]) test(`0.1.12 M3: a session closing with its guard up ends the drag before its socket goes (${pressed ? 'between the release and its cancel' : 'held without a press'})`, async t => {
+  const held = new Set(), releases = [], f = fixture(t, { held, releases }), target = page();
+  const as = event => ownerContext.run(ownerA, () => persist(target, ...event));
+  let pending;
+  if (pressed) {
+    await as(mouse('mousePressed', 60, 60)); await as(mouse('mouseMoved', 90, 65));
+    held.add('Runtime.evaluate');
+    pending = as(mouse('mouseReleased', 400, 120));
+    await settle(); releases.shift()(); await settle();
+    assert.equal(input(f).at(-1), 'Runtime.evaluate');
+  } else await as(mouse('mouseMoved', 90, 65));
+  const session = f.only('Input.dispatchMouseEvent');
+  assert.deepEqual(cancelsAt(f), []);
+  held.add('Input.cancelDragging');
+  releaseDownloadSubscriptions(ownerA);
+  assert.deepEqual(input(f).slice(-2), ['Input.cancelDragging', 'Input.dispatchDragEvent']);
+  assert.deepEqual(cancelsAt(f), [pressed ? [60, 60] : [90, 65]]);
+  assert.equal(session.readyState, 1);
+  held.clear(); releases.splice(0).forEach(release => release());
+  await settle(); await pending;
+  assert.equal(session.readyState, 3);
+});
+
+test('0.1.12 M4: a press whose reply is lost still says where the drag began', async t => {
+  const hang = new Set(['Input.dispatchMouseEvent']), f = fixture(t, { hang }), target = page();
+  const controller = new AbortController();
+  const pending = inventoryCall.run({ signal: controller.signal }, () => persist(target, ...mouse('mousePressed', 60, 60)));
+  await settle(); controller.abort(new Error('tool deadline'));
+  await assert.rejects(pending, /tool deadline/);
+  hang.clear();
+  await persist(target, ...mouse('mouseMoved', 90, 65)); await persist(target, ...mouse('mouseReleased', 400, 120));
+  assert.deepEqual(cancelsAt(f), [[60, 60]]);
+});
+
+test('0.1.12 M4: a plain click leaves no position behind for a later held move', async t => {
+  const f = fixture(t), target = page();
+  await persist(target, ...mouse('mousePressed', 5, 5)); await persist(target, ...mouse('mouseReleased', 5, 5));
+  await persist(target, ...mouse('mouseMoved', 90, 65)); await persist(target, ...mouse('mouseReleased', 400, 120));
+  assert.deepEqual(cancelsAt(f), [[90, 65]]);
+});
+
 test('0.1.11: dia_cdp refuses drag interception and mouse-emulated touch', async t => {
   assert.match(refusedCdpMethodError('Input.setInterceptDrags').message, /mousePressed, mouseMoved and mouseReleased/);
   assert.match(refusedCdpMethodError('Input.emulateTouchFromMouseEvent').message, /Input\.dispatchTouchEvent/);

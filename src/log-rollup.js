@@ -16,7 +16,7 @@ import { createBridgeSummary } from './bridge-summary.js';
 import { createDaemonSummary } from './daemon-summary.js';
 import { createToolOptionSummary } from './tool-option-summary.js';
 
-export const ROLLUP_VERSION = 55; // 55: inventory.read shared "page" (listing cursor pages reuse their first page's read).
+export const ROLLUP_VERSION = 56; // 56: inventoryRecovery counts stale answers given during a timeout cooldown.
 const kib = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 function rolledBuckets(buckets, ts) {
   const row = value => ({ renderers: kib(value?.renderers) ?? 0, footprintKiB: kib(value?.footprintKiB) });
@@ -622,7 +622,7 @@ export async function summarizeDay(day, dir = getLogDir(), { now = new Date(), t
       if (line.name === 'tab.navigation_baseline' && line.props?.recovered === true) recoveredErrors.event(line);
       if (line.name === 'tool.call' && line.ok === true && line.ids?.callId) okCalls.add(callKey(line));
       if (line.name === 'inventory.recovery') {
-        const key = line.props?.recovery === 'stale' && line.props.recovered ? line.props.source :
+        const key = ['stale', 'stale_cooldown'].includes(line.props?.recovery) && line.props.recovered ? line.props.source :
           line.props?.recovery === 'none' ? line.props.reason : null;
         if (Object.hasOwn(inventoryRecovery, key)) inventoryRecovery[key]++;
       }

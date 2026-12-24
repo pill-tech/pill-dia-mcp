@@ -48,7 +48,8 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
   // osascript deadline and queue one more event, so for timeoutCooldownMs
   // (DIA_INVENTORY_TIMEOUT_COOLDOWN_MS, 0 disables) a shareable read answers with
   // the stale fallback at once. The next read after that probes Dia again, and so does
-  // the first one after a window or tab change here, which the snapshot cannot show.
+  // the first one after a window or tab change here, which the snapshot cannot show, or
+  // after another process's newer snapshot, which proves that Dia answers again.
   let lastTimeoutAt, lastTimeoutEpoch;
   const coolingDown = () => {
     if (lastTimeoutAt === undefined || lastTimeoutEpoch !== inventoryEpoch() || !Number.isFinite(timeoutCooldownMs) || timeoutCooldownMs <= 0) return false;
@@ -150,7 +151,8 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
         // The failed read's start, so a slow failure never marks a scan that began
         // after it stale, and never moves lastFailed back past a newer failure.
         if (isScriptError(error) && !(lastFailed?.at > readStarted)) lastFailed = { at: readStarted, timeout: isScriptTimeout(error) };
-        if (isScriptTimeout(error) && !(lastFresh?.readAt > readStarted)) { lastTimeoutAt = now(); lastTimeoutEpoch = inventoryEpoch(); }
+        // lastGood, not lastFresh: a read that just succeeded sets that only once its snapshot is saved.
+        if (isScriptTimeout(error) && !(lastGood?.readAt > readStarted)) { lastTimeoutAt = now(); lastTimeoutEpoch = inventoryEpoch(); }
         if (error.bulkFallback || /bulk_to_walk/.test(error.message)) logFailure({ tool, durationMs: now() - started, event: "bulk_to_walk", recovered: false }, error);
         return { error, durationMs: now() - started };
       }
@@ -158,7 +160,8 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
     if (shareable && reuse && coolingDown()) {
       throwIfCancelled();
       const { reason, source, ageMs } = usableSnapshot();
-      if (!reason) {
+      if (!reason && lastGood.readAt > lastTimeoutAt) lastTimeoutAt = undefined;
+      else if (!reason) {
         log({ tool, durationMs: 0, event: 'timeout', recovered: true, recovery: 'stale_cooldown', source, ageMs });
         const cooled = { inventory: lastGood.inventory, inventoryStale: true, inventoryAgeMs: ageMs, inventoryTimeout: true };
         if (call) call.stale = cooled;

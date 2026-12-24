@@ -1,10 +1,14 @@
 import { logContext, safeLine } from "../src/toollog.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { zipInventory, JXA_INVENTORY, JXA_INVENTORY_WALK, BULK_RETRY_MAX_FIRST_MS } from "../src/dia.js";
 import { createInventoryReader, createMappedStateReader, inventoryCall, inventoryNote } from "../src/inventory.js";
 import { logInventory, markInventoryChanged } from "../src/inventory-context.js";
+import { inventorySnapshot } from "../src/inventory-snapshot.js";
 
 const inventory = [{ id: "w", name: "window", activeProfile: "Alpha", activeTabId: "native", profiles: [{ name: "Alpha", index: 1, tabs: [{ id: "native", title: "page", url: "https://example.test/", loading: false }] }] }];
 const target = { type: "page", targetId: "live", browserContextId: "alpha", url: "https://example.test/" };
@@ -551,4 +555,40 @@ test("a read that succeeded while another was timing out proves Dia answers: no 
   const fail = hang; hang = undefined; time = 5000; await read();
   time = 26_000; fail(timeout()); await slow;
   await read(shared); assert.deepEqual(reads, [1000, 1000, 5000, 26_000]);
+});
+
+function snapshotPath(t) {
+  const dir = mkdtempSync(join(tmpdir(), "dia-cooldown-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return join(dir, "inventory-last-good.json");
+}
+
+test("0.1.12 M6: a timeout that lands while a sibling's successful read is still saving its snapshot starts no cooldown", async t => {
+  let time = 1000; const file = snapshotPath(t), reads = [];
+  const read = createInventoryReader({ hotMs: 0, file, now: () => time, log() {}, read: () => { const call = Promise.withResolvers(); reads.push(call); return call.promise; } });
+  const slow = read(shared);
+  time = 5000; const sibling = read();
+  time = 26_000; reads[1].resolve(inventory);
+  for (let turn = 0; turn < 10; turn++) await null;
+  reads[0].reject(timeout());
+  assert.deepEqual((await slow).inventory, inventory);
+  assert.equal(existsSync(file), false, "the snapshot was not saved yet");
+  await sibling;
+  const next = read(shared); assert.equal(reads.length, 3, "Dia just answered: read natively");
+  reads[2].resolve(inventory); assert.equal((await next).inventoryStale, false);
+});
+
+test("0.1.12 M6: another process's snapshot newer than the timeout ends the cooldown; an older one does not", async t => {
+  const file = snapshotPath(t), f = cooldownFixture({ file });
+  const put = (readAt, id) => writeFileSync(file, JSON.stringify(inventorySnapshot([{ ...inventory[0], id }], readAt)), { mode: 0o600 });
+  await f.read(); f.at(31_000); f.fail(timeout()); await f.read(shared); assert.equal(f.reads(), 2);
+  put(30_500, "older"); f.at(32_000);
+  assert.equal((await f.read(shared)).inventory[0].id, "older");
+  assert.equal(f.reads(), 2); assert.equal(f.logs.at(-1).recovery, "stale_cooldown"); assert.equal(f.logs.at(-1).source, "shared_file");
+  put(31_500, "newer");
+  const probed = await f.read(shared);
+  assert.equal(f.reads(), 3, "probed natively"); assert.equal(probed.inventory[0].id, "newer"); assert.equal(f.logs.at(-1).recovery, "stale");
+  await f.read(shared); assert.equal(f.reads(), 3, "that probe timed out: cooling down again");
+  put(32_500, "newest"); f.at(33_000); f.fail(undefined);
+  assert.equal((await f.read(shared)).inventoryStale, false); assert.equal(f.reads(), 4);
 });

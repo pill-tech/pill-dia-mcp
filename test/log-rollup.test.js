@@ -296,3 +296,13 @@ test('stale frozen-mark clears are counted apart from real wakes and frozen-age 
   assert.deepEqual(result.resources.freezeWake.workedSteps, { page_session: 1 });
   assert.match(formatReport(result), /wakes ok\/failed 1\/1; stale marks cleared 2;/);
 });
+
+test('stale answers given during a timeout cooldown count as inventory recoveries, and older caches are rebuilt', async t => {
+  const recovery = props => ({ ...event, component: 'inventory', name: 'inventory.recovery', props: { tool: 'dia_cdp', event: 'timeout', recovered: true, ageMs: 5, ...props } });
+  const f = fixture(t, [recovery({ recovery: 'stale', source: 'memory' }), recovery({ recovery: 'stale_cooldown', source: 'memory' }),
+    recovery({ recovery: 'stale_cooldown', source: 'shared_file' }), recovery({ recovery: 'stale_cooldown', source: 'memory', recovered: false })]);
+  const result = await rollupDay(day, f.dir, { now }), expected = { memory: 2, shared_file: 1, no_snapshot: 0, too_old: 0 };
+  assert.deepEqual(result.inventoryRecovery, expected);
+  fs.writeFileSync(join(f.dir, `rollup-${day}.json`), JSON.stringify({ ...result, version: 55, inventoryRecovery: { ...expected, memory: 1, shared_file: 0 } }));
+  assert.deepEqual((await rollupPending(day, f.dir, { now }))[0].inventoryRecovery, expected);
+});
