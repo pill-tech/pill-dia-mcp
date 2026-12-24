@@ -277,11 +277,13 @@ async function ensureDownloadSubscription(target) {
 }
 
 // Process shutdown: every observer and retained evaluate. Takes no argument, so it
-// stays safe as a bare callback (node:test passes its context to after hooks).
+// stays safe as a bare callback (node:test passes its context to after hooks). Settles
+// once no page is left mid-drag (see leaveDrag), within 500 ms.
 export function closeDownloadSubscriptions() {
   for (const entry of downloadSubscriptions.values()) entry.close();
   for (const entry of retainedEvaluates.values()) entry.close();
   closeCdpSessions(() => true);
+  return Promise.all(leaving);
 }
 
 // HTTP session close: an observer outlives the session while a peer still uses it.
@@ -293,6 +295,7 @@ export function releaseDownloadSubscriptions(owner) {
     if (!entry.owners.size) entry.close();
   }
   closeCdpSessions(entry => entry.ownerKey === downloadOwnerKey(owner));
+  return Promise.all(leaving);
 }
 
 // Chromium keeps emulation and network overrides, injected scripts, granted
@@ -309,6 +312,9 @@ const SESSION_METHODS = new Set([
   'Page.setDownloadBehavior', 'Page.setFontFamilies', 'Page.setFontSizes', 'Page.setWebLifecycleState', 'Page.setInterceptFileChooserDialog',
   'Browser.grantPermissions', 'Browser.setPermission', 'Browser.resetPermissions', 'Browser.setDownloadBehavior',
   'Security.setIgnoreCertificateErrors', 'Input.setIgnoreInputEvents',
+  // A press, its moves and its release, or a touch sequence, is state of one session
+  // (see sendMouseEvent). Key and text input is not, so it stays on transient sockets.
+  'Input.dispatchMouseEvent', 'Input.dispatchDragEvent', 'Input.cancelDragging', 'Input.dispatchTouchEvent',
   'Runtime.addBinding', 'Runtime.removeBinding', 'Storage.overrideQuotaForOrigin'
 ]);
 export function isSessionScopedCdpMethod(method) {
@@ -317,10 +323,11 @@ export function isSessionScopedCdpMethod(method) {
   return SESSION_METHODS.has(method) || (dot > 0 && SESSION_DOMAINS.has(method.slice(0, dot)));
 }
 
-// Commands that read emulation from the DevTools session they arrive on: a capture on
-// another connection ignores this owner's device metrics and, with a clip, lays the
-// page out without them. They borrow the owner's session when one is open and never
-// open one, so they stay out of isSessionScopedCdpMethod.
+// captureScreenshot reads emulation from the DevTools session it arrives on: on another
+// connection it ignores this owner's device metrics and, with a clip, lays the page out
+// without them. printToPDF and getLayoutMetrics see page-wide state; on the session they
+// spare the page a detach (see trackVolatile). All borrow the owner's session when one is
+// open and never open one, so they stay out of isSessionScopedCdpMethod.
 const OWNER_SESSION_METHODS = new Set(['Page.captureScreenshot', 'Page.printToPDF', 'Page.getLayoutMetrics']);
 export function usesOwnerCdpSession(method) {
   return OWNER_SESSION_METHODS.has(method);
@@ -328,12 +335,18 @@ export function usesOwnerCdpSession(method) {
 
 // dia_cdp answers one command at a time and never reads events. Request interception
 // and certificate-error overrides pause the page until an event is answered, which
-// would leave the tab stuck, so they are refused before any connection opens.
+// would leave the tab stuck, so they are refused before any connection opens. So does
+// Input.setInterceptDrags: Chromium reports the page's drag only as an event, and the page
+// ignores all input until that drag is ended (cancelDragging does not end one it did not
+// start). Input.emulateTouchFromMouseEvent sends the page mouse events that Chromium's own
+// drag handling never sees, so a drag they start would become a macOS one (see sendMouseEvent).
 export function refusedCdpMethodError(method) {
   if (typeof method !== 'string') return null;
+  const refused = message => Object.assign(new Error(`dia_cdp refuses ${method}: ${message}`), { tag: 'cdp_method_refused', errorClass: 'cdp_method_refused' });
+  if (method === 'Input.setInterceptDrags') return refused('there is no event stream to answer an intercepted drag, so the tab would ignore all input. To drag, send Input.dispatchMouseEvent mousePressed, mouseMoved and mouseReleased: the drag stays inside the page.');
+  if (method === 'Input.emulateTouchFromMouseEvent') return refused('a drag it starts would become a macOS drag and block Dia. Use Input.dispatchTouchEvent for touch or Input.dispatchMouseEvent for the mouse.');
   if (!method.startsWith('Fetch.') && method !== 'Network.setRequestInterception' && method !== 'Security.setOverrideCertificateErrors') return null;
-  return Object.assign(new Error(`dia_cdp refuses ${method}: it sends one command and returns its reply, with no event stream to answer paused requests or certificate errors, so the tab would stall. To block requests use Network.setBlockedURLs, to add headers Network.setExtraHTTPHeaders, and to accept bad certificates Security.setIgnoreCertificateErrors.`),
-    { tag: 'cdp_method_refused', errorClass: 'cdp_method_refused' });
+  return refused('it sends one command and returns its reply, with no event stream to answer paused requests or certificate errors, so the tab would stall. To block requests use Network.setBlockedURLs, to add headers Network.setExtraHTTPHeaders, and to accept bad certificates Security.setIgnoreCertificateErrors.');
 }
 
 const cdpSessions = new Map();
@@ -349,8 +362,8 @@ function closeCdpSessions(match, { explicit = true } = {}) {
 // set them: the transient sockets dia_evaluate and others use. They are the emulated
 // media type, the default background color, the OS text scale, ad highlighting (the
 // overlay agent's disable()) and the navigator platform (disable() resets the user
-// agent and navigator overrides). The session remembers the ones it set and sends them again after such a detach and before the
-// next command that uses another socket.
+// agent and navigator overrides). The session remembers the ones it set and sends them
+// again after such a detach and before the next command that uses another socket.
 // setEmulatedMedia replaces both the media type (missing means none) and the
 // session's media features on every call, so a media type is re-sent together with
 // the features of the same call; a call without one leaves nothing to restore,
@@ -438,16 +451,21 @@ function pageSocketTargetId(socket) {
   return match ? decodeURIComponent(match[1]) : null;
 }
 
+// A recreated target, or a socket that dropped without its close event. A listing that
+// omits the address proves neither.
+const sessionReplaced = (entry, target) => Boolean((target.webSocketDebuggerUrl && entry.endpoint !== target.webSocketDebuggerUrl) ||
+  (entry.socket && entry.socket.readyState !== SOCKET_OPEN));
+
 function ensureCdpSession(target) {
   const owner = currentOwner(), key = cdpSessionKey(owner, target.targetId);
   let entry = cdpSessions.get(key);
-  // A recreated target or a socket that dropped without its close event: start over.
-  if (entry && (entry.endpoint !== target.webSocketDebuggerUrl || (entry.socket && entry.socket.readyState !== SOCKET_OPEN))) entry.close();
+  if (entry && sessionReplaced(entry, target)) entry.close();
   entry = cdpSessions.get(key);
   if (entry) return entry;
   let socket;
   entry = { ownerKey: downloadOwnerKey(owner), targetId: target.targetId, endpoint: target.webSocketDebuggerUrl, socket: null, ready: null,
-    closed: false, explicitlyClosed: false, volatile: new Map(), volatileDirty: false, reapplying: null };
+    closed: false, explicitlyClosed: false, volatile: new Map(), volatileDirty: false, reapplying: null,
+    mouse: { down: false, moved: false, at: null, guard: null, queue: undefined } };
   const onClose = () => entry.close();
   entry.close = ({ explicit = false } = {}) => {
     if (entry.closed) return;
@@ -455,7 +473,12 @@ function ensureCdpSession(target) {
     entry.explicitlyClosed = explicit;
     entry.volatile.clear();
     if (cdpSessions.get(key) === entry) cdpSessions.delete(key);
-    if (socket) { socket.removeEventListener('close', onClose); socket.removeEventListener('error', onClose); destroySocket(socket); }
+    if (socket) {
+      socket.removeEventListener('close', onClose); socket.removeEventListener('error', onClose);
+      const drop = () => destroySocket(socket);
+      if (entry.mouse.down && entry.mouse.moved && socket.readyState === SOCKET_OPEN) void leaveDrag(socket, entry.mouse.at).then(drop);
+      else drop();
+    }
   };
   cdpSessions.set(key, entry);
   // Concurrent callers share one open. It runs outside the first caller's signal, so
@@ -492,21 +515,123 @@ function amendSessionError(entry, error) {
   return error;
 }
 
+// Chromium keeps a drag that Input.dispatchMouseEvent starts inside the page only while the
+// session that sent mousePressed is attached and has not sent mouseReleased (DragController
+// in content/browser/devtools/protocol/input_handler.cc). Any other drag goes to macOS, whose
+// modal drag loop waits for a real mouse button: it blocks Dia's main thread, and with it
+// every Apple Event, until someone presses Escape. The page starts a drag over its own IPC,
+// which can arrive after the reply to the move that caused it, so a release sent at once
+// would let it through. Around such a release, and for a drag without a press on this
+// session, setInterceptDrags catches the late drag and dragCancel ends it in the page.
+// Chromium tells only the frame under the pointer that a drag ended. When that is another
+// process than the frame it started in, the latter keeps ignoring all input, so every
+// release after a move also ends the drag where it began; with no drag there, that does nothing.
+const DRAG_STEP_TIMEOUT_MS = 2000;
+const dragCancel = at => ['Input.dispatchDragEvent', { type: 'dragCancel', ...at, data: { items: [], dragOperationsMask: 0 } }];
+
+// A session closing mid-drag: a page left there ignores all input, the user's too, until
+// it is reloaded. Chromium drops commands still unanswered when the socket goes.
+const leaving = new Set();
+function leaveDrag(socket, at) {
+  const options = { closeOnAbort: false, diagnoseFailure: false };
+  const left = inventoryCall.run({ ...inventoryCall.getStore(), signal: undefined }, () => Promise.allSettled([
+    cdpCall(socket, 'Input.cancelDragging', {}, 500, options), cdpCall(socket, ...dragCancel(at), 500, options)])).finally(() => leaving.delete(left));
+  leaving.add(left);
+  return left;
+}
+
+async function sendMouseEvent(entry, socket, params, timeoutMs, send) {
+  const { mouse } = entry, method = 'Input.dispatchMouseEvent';
+  // In call order: a release must not overtake the reply to a move.
+  const previous = mouse.queue, { tail, release } = queueBehind(previous);
+  mouse.queue = tail;
+  const step = (name, args) => send(name, args, DRAG_STEP_TIMEOUT_MS, { diagnoseFailure: false });
+  // Replies and StartDragging share the frame's IPC channel, so once this answers, a drag
+  // the page has started is known to the session. False when the page does not answer.
+  const flush = () => step('Runtime.evaluate', { expression: '0' }).then(() => true, () => { throwIfCancelled(); return false; });
+  try {
+    if (previous) await withinCall(previous);
+    const held = (params?.button && params.button !== 'none') || params?.buttons > 0;
+    if (params?.type === 'mousePressed') {
+      const result = await send(method, params, timeoutMs);
+      Object.assign(mouse, { down: true, at: { x: params.x, y: params.y } });
+      await mouse.guard?.release();
+      return result;
+    }
+    if (params?.type === 'mouseMoved') {
+      if (mouse.down) mouse.moved = true;
+      else if (held) await guardDrags(entry, socket, params, step);
+      return await send(method, params, timeoutMs);
+    }
+    if (params?.type !== 'mouseReleased' || (mouse.down && !mouse.moved && !mouse.guard)) {
+      const result = await send(method, params, timeoutMs);
+      if (params?.type === 'mouseReleased') mouse.down = false;
+      return result;
+    }
+    if (mouse.down) await flush(); // so that the release drops what was dragged
+    const guard = await guardDrags(entry, socket, params, step);
+    const result = await send(method, params, timeoutMs);
+    Object.assign(mouse, { down: false, moved: false });
+    // A page that does not answer may still start its drag: stay guarded until the next press.
+    if (await flush()) { await guard.endDrag(); await guard.release(); }
+    return guard.cancelled ? { ...result, dragCancelled: true } : result;
+  } finally { release(); }
+}
+
+// One place in a queue: the tail settles once everything before it and this place did.
+function queueBehind(previous) {
+  let release;
+  const turn = new Promise(resolve => { release = resolve; });
+  return { tail: Promise.all([previous, turn]).then(() => {}), release };
+}
+
+async function guardDrags(entry, socket, { x, y }, step) {
+  const { mouse } = entry;
+  if (mouse.guard) return mouse.guard;
+  // dragCancel is routed by position: the press is inside the frame that drags.
+  const at = mouse.at || { x, y };
+  const guard = { cancelled: false, ending: null, endDrag: () => (guard.ending ||= step(...dragCancel(at)).catch(() => {})), release: async () => {
+    await guard.ending;
+    try { await step('Input.setInterceptDrags', { enabled: false }); } catch { return; } // still guarded
+    socket.removeEventListener('message', onMessage);
+    if (mouse.guard === guard) Object.assign(mouse, { guard: null, at: mouse.down ? mouse.at : null });
+  } };
+  const onMessage = event => {
+    try { if (JSON.parse(event.data).method !== 'Input.dragIntercepted') return; } catch { return; }
+    guard.cancelled = true;
+    guard.ending = null; // a new drag, whatever was ended before
+    void guard.endDrag();
+  };
+  socket.addEventListener('message', onMessage);
+  mouse.guard = guard;
+  try { await step('Input.setInterceptDrags', { enabled: true }); }
+  catch (error) { socket.removeEventListener('message', onMessage); mouse.guard = null; throw error; }
+  return guard;
+}
+
 async function callCdpSession(target, method, params, timeoutMs) {
   setLogTarget(target);
   for (let attempt = 0; ; attempt++) {
     const entry = ensureCdpSession(target);
-    const socket = await withinCall(entry.ready);
+    let socket;
     try {
+      socket = await withinCall(entry.ready);
+      pageSockets.set(socket, target); // a timeout reports the page the tab shows now
+      if (method.startsWith('Input.dispatch')) {
+        // As on a transient socket: a click may start a download, or run under emulation.
+        await ensureDownloadSubscription(target);
+        await restoreVolatile(target);
+      }
       // One aborted or expired command must not drop the session's other overrides.
-      const result = await cdpCall(socket, method, params, timeoutMs, { closeOnAbort: false });
+      const send = (name, args, ms, options) => cdpCall(socket, name, args, ms, { closeOnAbort: false, ...options });
+      const result = method === 'Input.dispatchMouseEvent' ? await sendMouseEvent(entry, socket, params, timeoutMs, send) : await send(method, params, timeoutMs);
       if (!entry.closed) trackVolatile(entry, method, params);
       return result;
     } catch (error) {
       throwIfCancelled();
       // A socket that dropped before the command went out never sent it: evict it and
       // retry once. A tab or MCP session closed on purpose meanwhile stays closed.
-      if (error instanceof CdpCommandNotSentError && socket.readyState !== SOCKET_OPEN && !entry.explicitlyClosed) {
+      if (error instanceof CdpCommandNotSentError && socket && socket.readyState !== SOCKET_OPEN && !entry.explicitlyClosed) {
         closeCdpSessions(candidate => candidate === entry, { explicit: false });
         if (attempt === 0) continue;
       }
@@ -518,21 +643,22 @@ async function callCdpSession(target, method, params, timeoutMs) {
 // Runs one command on the session this owner already has on the tab, open or still
 // connecting. Returns null, with nothing sent, when there is none or it dropped: its
 // overrides went with it, so the caller's transient socket sees the same page.
-async function callOwnerSession(target, method, params, timeoutMs) {
+async function callOwnerSession(target, method, params, timeoutMs, track) {
   const entry = cdpSessions.get(cdpSessionKey(currentOwner(), target.targetId));
   if (!entry || entry.closed) return null;
-  if (entry.endpoint !== target.webSocketDebuggerUrl || (entry.socket && entry.socket.readyState !== SOCKET_OPEN)) { entry.close(); return null; }
+  if (sessionReplaced(entry, target)) { entry.close(); return null; }
   setLogTarget(target);
   let socket;
   try {
     socket = await withinCall(entry.ready);
+    pageSockets.set(socket, target);
     await restoreVolatile(target);
     if (entry.closed) {
       if (!entry.explicitlyClosed) return null;
       throw new CdpCommandNotSentError(method, new Error('Target closed (session closed before the command)'));
     }
     // One aborted or expired capture must not drop the session's overrides.
-    return { result: await cdpCall(socket, method, params, timeoutMs, { closeOnAbort: false }) };
+    return { result: await cdpCall(socket, method, params, timeoutMs, { closeOnAbort: false, track }) };
   } catch (error) {
     throwIfCancelled();
     if (error instanceof CdpCommandNotSentError && socket?.readyState !== SOCKET_OPEN && !entry.explicitlyClosed) {
@@ -623,18 +749,34 @@ async function openBrowserSocket() {
   return openSocket(version.webSocketDebuggerUrl, "Dia CDP WebSocket");
 }
 
-export async function cdpCall(socket, method, params = {}, timeoutMs = CALL_TIMEOUT_MS, { closeOnAbort = true, diagnoseFailure = true, evaluateCapture } = {}) {
+// A command given up on still runs in Chromium until its late reply or the socket's end.
+function whenAnswered(socket, id, answered) {
+  const stop = () => {
+    socket.removeEventListener('message', receive);
+    socket.removeEventListener('close', stop);
+    socket.removeEventListener('error', stop);
+    answered();
+  };
+  const receive = event => { try { if (JSON.parse(event.data).id === id) stop(); } catch { /* Not a reply. */ } };
+  socket.addEventListener('message', receive);
+  socket.addEventListener('close', stop);
+  socket.addEventListener('error', stop);
+}
+
+export async function cdpCall(socket, method, params = {}, timeoutMs = CALL_TIMEOUT_MS, { closeOnAbort = true, diagnoseFailure = true, evaluateCapture, track } = {}) {
   const signal = inventoryCall.getStore()?.signal;
   if (signal?.aborted) { if (closeOnAbort) await closeSocket(socket); throw signal.reason; }
   const id = (cdpCall.nextId = (cdpCall.nextId || 0) + 1);
   const target = pageSockets.get(socket);
-  let scriptDispatched = false;
+  let scriptDispatched = false, answered = () => {};
+  if (track) track.answered = new Promise(resolve => { answered = resolve; });
   pendingCommands.set(socket, (pendingCommands.get(socket) || 0) + 1);
   return new Promise((resolve, reject) => {
     let settled = false;
-    const finish = (fn, value) => {
+    const finish = (fn, value, { unanswered = false } = {}) => {
       if (settled) return;
       settled = true;
+      if (track && unanswered) whenAnswered(socket, id, answered); else answered();
       pendingCommands.set(socket, pendingCommands.get(socket) - 1);
       clearTimeout(timeout);
       signal?.removeEventListener("abort", onAbort);
@@ -653,12 +795,12 @@ export async function cdpCall(socket, method, params = {}, timeoutMs = CALL_TIME
         if (target && diagnoseFailure) void diagnoseCdpFailure(value, 'command', socket.url || DEFAULT_CDP_ENDPOINT, timeoutMs, { classify: false })
           .then(error => classifyPageTimeout(target, error)).then(reject, reject);
         else reject(value);
-      }, error);
+      }, error, { unanswered: true });
     }, timeoutMs);
     const onClose = () => finish(reject, new Error(`CDP ${method}: Target closed (socket closed before a response)`));
     const onError = (event) => finish(reject, new Error(`CDP ${method}: Target closed (socket error${event?.error?.message ? `: ${event.error.message}` : ""})`));
     const onAbort = () => {
-      finish(reject, signal.reason);
+      finish(reject, signal.reason, { unanswered: true });
       if (closeOnAbort) void closeSocket(socket);
     };
     const onMessage = (event) => {
@@ -1171,10 +1313,46 @@ export async function callBrowser(method, params = {}, timeoutMs = 2000) {
 // on the tab's long-lived socket so their effect outlives the call.
 // useOwnerSession: captures (usesOwnerCdpSession) that must see this owner's emulation.
 // They borrow its session only, never the download observer, which has no overrides.
-export async function callTarget(target, method, params = {}, timeoutMs = CALL_TIMEOUT_MS, { measurePhases = false, reuseSession = false, persistSession = false, useOwnerSession = false, evaluateCapture } = {}) {
+export function callTarget(target, method, params = {}, timeoutMs = CALL_TIMEOUT_MS, options = {}) {
+  if (method !== 'Page.captureScreenshot') return sendToTarget(target, method, params, timeoutMs, options);
+  return queueCapture(target.targetId, timeoutMs, (remainingMs, track) => sendToTarget(target, method, params, remainingMs, { ...options, track }));
+}
+
+// Chromium applies a capture's clip and scale as temporary emulation and view size, and
+// puts back what it found when the capture ends. One that starts meanwhile, clipped or not,
+// finds the temporary values and leaves the page with them, so a tab takes one at a time.
+// A capture given up on holds its place until Chromium answers it, its socket closes or
+// CAPTURE_HOLD_MS pass.
+const CAPTURE_HOLD_MS = 30_000;
+const captureQueues = new Map();
+async function queueCapture(targetId, timeoutMs, run) {
+  const previous = captureQueues.get(targetId), started = performance.now(), track = {};
+  const { tail, release } = queueBehind(previous);
+  captureQueues.set(targetId, tail);
+  void tail.then(() => { if (captureQueues.get(targetId) === tail) captureQueues.delete(targetId); });
+  try {
+    if (previous) {
+      let timer;
+      const expired = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timed out after ${timeoutMs}ms waiting for an earlier capture of this tab to finish; CDP Page.captureScreenshot was not sent`)), timeoutMs);
+      });
+      try { await withinCall(Promise.race([previous, expired])); } finally { clearTimeout(timer); }
+    }
+    return await run(Math.max(1, timeoutMs - (previous ? performance.now() - started : 0)), track);
+  } finally {
+    if (!track.answered) release();
+    else {
+      const timer = setTimeout(release, CAPTURE_HOLD_MS);
+      timer.unref?.();
+      void track.answered.then(() => { clearTimeout(timer); release(); });
+    }
+  }
+}
+
+async function sendToTarget(target, method, params, timeoutMs, { measurePhases = false, reuseSession = false, persistSession = false, useOwnerSession = false, evaluateCapture, track } = {}) {
   if (persistSession) return callCdpSession(target, method, params, timeoutMs);
   if (useOwnerSession) {
-    const borrowed = await callOwnerSession(target, method, params, timeoutMs);
+    const borrowed = await callOwnerSession(target, method, params, timeoutMs, track);
     if (borrowed) return borrowed.result;
   }
   // A wake or a navigation-history read borrows an already attached socket, the
@@ -1184,7 +1362,10 @@ export async function callTarget(target, method, params = {}, timeoutMs = CALL_T
   if (reuseSession) {
     const observer = downloadSubscriptions.get(target.targetId)?.socket;
     const attached = observer?.readyState === SOCKET_OPEN ? observer : cdpSessions.get(cdpSessionKey(currentOwner(), target.targetId))?.socket;
-    if (attached?.readyState === SOCKET_OPEN) return cdpCall(attached, method, params, timeoutMs, { closeOnAbort: false });
+    if (attached?.readyState === SOCKET_OPEN) {
+      pageSockets.set(attached, target);
+      return cdpCall(attached, method, params, timeoutMs, { closeOnAbort: false });
+    }
   }
   let download;
   const call = async () => {
@@ -1209,7 +1390,7 @@ export async function callTarget(target, method, params = {}, timeoutMs = CALL_T
       }
       // Timeout classification stays in scriptRun, alongside the expired round trip.
       endScript = measurePhases ? startEvaluatePhase('scriptRun') : () => {};
-      const result = await cdpCall(socket, method, params, timeoutMs, { evaluateCapture });
+      const result = await cdpCall(socket, method, params, timeoutMs, { evaluateCapture, track });
       endScript();
       if (evaluateCapture?.available) await writeEvaluateResult(socket, evaluateCapture, result);
       const abortedNavigation = result.errorText?.replace(/^Navigation failed:\s*/, '') === 'net::ERR_ABORTED';

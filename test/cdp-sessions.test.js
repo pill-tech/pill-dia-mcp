@@ -8,6 +8,7 @@ import { callTarget, evaluateTarget, screenshotTarget, closeTarget, closeTargetV
   releaseDownloadSubscriptions, isSessionScopedCdpMethod, refusedCdpMethodError, usesOwnerCdpSession, socketTransport, isStaleCdpError, withStaleRetry } from '../src/cdp.js';
 import { ownerContext } from '../src/session-owner.js';
 import { inventoryCall } from '../src/inventory-context.js';
+import { logContext } from '../src/toollog.js';
 import { createBridge } from '../src/server.js';
 
 const page = (id = 'T1') => ({ targetId: id, type: 'page', url: 'https://example.test/', webSocketDebuggerUrl: `ws://mock.test/devtools/page/${id}` });
@@ -65,12 +66,13 @@ test('session-scoped methods are the stateful CDP domains and per-session Page, 
     'Page.setDownloadBehavior', 'Page.setFontFamilies', 'Page.setFontSizes', 'Page.setWebLifecycleState', 'Page.setInterceptFileChooserDialog',
     'Browser.grantPermissions', 'Browser.setPermission', 'Browser.resetPermissions', 'Browser.setDownloadBehavior',
     'Security.setIgnoreCertificateErrors', 'Input.setIgnoreInputEvents', 'Runtime.addBinding', 'Runtime.removeBinding',
-    'Storage.overrideQuotaForOrigin']) assert.equal(isSessionScopedCdpMethod(method), true, method);
+    'Storage.overrideQuotaForOrigin', 'Input.dispatchMouseEvent', 'Input.dispatchDragEvent', 'Input.cancelDragging', 'Input.dispatchTouchEvent']) assert.equal(isSessionScopedCdpMethod(method), true, method);
   // Event-driven interception is refused by dia_cdp, never kept on a session.
-  for (const method of ['Fetch.enable', 'Fetch.continueRequest', 'Security.setOverrideCertificateErrors', 'Input.dispatchKeyEvent'])
+  for (const method of ['Fetch.enable', 'Fetch.continueRequest', 'Security.setOverrideCertificateErrors', 'Input.dispatchKeyEvent', 'Input.insertText',
+    'Input.setInterceptDrags', 'Input.emulateTouchFromMouseEvent'])
     assert.equal(isSessionScopedCdpMethod(method), false, method);
   for (const method of ['Page.navigate', 'Page.captureScreenshot', 'Page.getNavigationHistory', 'Page.reload', 'Runtime.evaluate',
-    'Input.dispatchMouseEvent', 'Target.closeTarget', 'Browser.getVersion', 'DOMStorage.getDOMStorageItems', 'DOMSnapshot.captureSnapshot',
+    'Target.closeTarget', 'Browser.getVersion', 'DOMStorage.getDOMStorageItems', 'DOMSnapshot.captureSnapshot',
     'Emulation', '.Emulation', 'emulation.setDeviceMetricsOverride', '', undefined, null, 42]) assert.equal(isSessionScopedCdpMethod(method), false, String(method));
 });
 
@@ -231,14 +233,14 @@ test('8b: dia_cdp sends session-scoped methods with persistSession, captures wit
     cdp: { getBrowserTargets: async () => [target], getBrowserContexts: async () => [], getVersion: async () => ({}),
       callTarget: async (_target, method, params, timeoutMs, options) => { sent.push([method, options?.persistSession === true ? 'persist' : options?.useOwnerSession === true ? 'borrow' : 'usual', timeoutMs]); return method === 'Page.captureScreenshot' ? { data: '' } : {}; } } });
   for (const method of ['Emulation.setDeviceMetricsOverride', 'Page.addScriptToEvaluateOnNewDocument', 'Browser.grantPermissions',
-    'Page.navigate', 'Page.captureScreenshot', 'Page.printToPDF', 'Page.getLayoutMetrics', 'Runtime.evaluate', 'Input.dispatchMouseEvent']) {
+    'Page.navigate', 'Page.captureScreenshot', 'Page.printToPDF', 'Page.getLayoutMetrics', 'Runtime.evaluate', 'Input.dispatchMouseEvent', 'Input.dispatchKeyEvent']) {
     const result = await handlers.get('dia_cdp')({ profileName: 'Alpha', tabId: '101', method, params: method === 'Page.navigate' ? { url: 'https://example.com/b' } : {} });
     assert.ok(!result.isError, `${method}: ${JSON.stringify(result)}`);
   }
   assert.deepEqual(sent.filter(([method]) => method !== 'Page.getNavigationHistory').map(([method, route]) => [method, route]), [
     ['Emulation.setDeviceMetricsOverride', 'persist'], ['Page.addScriptToEvaluateOnNewDocument', 'persist'], ['Browser.grantPermissions', 'persist'],
     ['Page.navigate', 'usual'], ['Page.captureScreenshot', 'borrow'], ['Page.printToPDF', 'borrow'], ['Page.getLayoutMetrics', 'borrow'],
-    ['Runtime.evaluate', 'usual'], ['Input.dispatchMouseEvent', 'usual']]);
+    ['Runtime.evaluate', 'usual'], ['Input.dispatchMouseEvent', 'persist'], ['Input.dispatchKeyEvent', 'usual']]);
   assert.ok(sent.filter(([method]) => method !== 'Page.getNavigationHistory').every(([, , timeoutMs]) => timeoutMs === undefined), 'the default CDP timeout applies');
 });
 
@@ -641,19 +643,33 @@ test('0.1.10: an aborted or expired capture keeps the session and its overrides'
 });
 
 test('0.1.10: a session closed on purpose fails a waiting capture with session_closed and is never retried', async t => {
+  // closeTarget closes the session a few turns later, once the browser answered, so
+  // "before send" holds the capture on a restore in flight until the close is done.
   const closers = { session: () => releaseDownloadSubscriptions(ownerA), tab: () => closeTarget('CLOSED') };
   for (const [name, close] of Object.entries(closers)) for (const phase of ['before send', 'in flight']) {
-    const f = fixture(t, { hang: new Set(['Page.captureScreenshot']) }), target = page('CLOSED');
-    await ownerContext.run(ownerA, () => persist(target, 'Emulation.setDeviceMetricsOverride', PHONE));
+    const held = new Set(), releases = [];
+    const f = fixture(t, { hang: new Set(['Page.captureScreenshot']), held, releases }), target = page('CLOSED');
+    await ownerContext.run(ownerA, () => persist(target, 'Emulation.setEmulatedMedia', { media: 'print' }));
+    if (phase === 'before send') {
+      held.add('Emulation.setEmulatedMedia');
+      // Another owner's session leaving the tab makes this one restore its media type.
+      await callTarget(target, 'Runtime.evaluate', { expression: '1' });
+      await settle();
+      assert.equal(releases.length, 1, `${name}: the restore is in flight`);
+    }
+    const opened = f.sockets.length;
     let attempts = 0;
     const pending = ownerContext.run(ownerA, () => withStaleRetry(() => { attempts++; return screenshotTarget(target); }));
     const rejected = assert.rejects(pending, error => error.tag === 'session_closed' && error.errorClass === 'target_closed'
       && error.step === 'tab_lookup' && !isStaleCdpError(error), `${name}, ${phase}`);
     if (phase === 'in flight') await settle();
+    const sent = () => f.requests.filter(({ method }) => method === 'Page.captureScreenshot').length;
+    assert.equal(sent(), phase === 'in flight' ? 1 : 0, `${name}, ${phase}`);
     await close();
     await rejected;
+    assert.equal(sent(), phase === 'in flight' ? 1 : 0, `${name}, ${phase}: nothing sent after the close`);
     assert.equal(attempts, 1, `${name}, ${phase}: not retried`);
-    assert.equal(f.sockets.length, 1, `${name}, ${phase}: no other socket opened`);
+    assert.equal(f.sockets.length, opened, `${name}, ${phase}: no other socket opened`);
     closeDownloadSubscriptions();
     t.mock.restoreAll();
   }
@@ -712,4 +728,244 @@ test('0.1.10: Page.printToPDF and Page.getLayoutMetrics borrow an open session, 
     assert.equal(sent[1], session, `${method}: borrowed once one is open`);
   }
   assert.equal(session.readyState, 1);
+});
+
+// 0.1.11: a drag Input.dispatchMouseEvent starts must never reach macOS, whose modal drag
+// loop blocks Dia. Chromium keeps it in the page only on the session that pressed, until
+// that session releases, and the page's drag can arrive after the reply to its move.
+const mouse = (type, x, y, extra = {}) => ['Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1, ...extra }];
+const input = (f, from = 0) => f.requests.slice(from).filter(({ method }) => method !== 'Page.enable')
+  .map(({ method, params }) => method === 'Input.dispatchMouseEvent' ? params.type : method === 'Input.setInterceptDrags' ? `intercept ${params.enabled}` : method);
+const intercepted = socket => socket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ method: 'Input.dragIntercepted', params: { data: { items: [], dragOperationsMask: 1 } } }) }));
+
+test('0.1.11 regression: a press, its moves and its release over dia_cdp share one session that stays open, and the release is guarded', async t => {
+  const f = fixture(t), target = page('DRAG'), tool = toolbox(target);
+  for (const [method, params] of [mouse('mousePressed', 60, 60), mouse('mouseMoved', 90, 65), mouse('mouseMoved', 350, 100), mouse('mouseReleased', 400, 120)])
+    await tool('dia_cdp', { method, params });
+  const session = f.only('Input.dispatchMouseEvent');
+  assert.equal(session.readyState, 1);
+  assert.notEqual(session, f.only('Page.enable'), 'a click can still start a download the observer sees');
+  assert.deepEqual(input(f), ['mousePressed', 'mouseMoved', 'mouseMoved',
+    'Runtime.evaluate', 'intercept true', 'mouseReleased', 'Runtime.evaluate', 'Input.dispatchDragEvent', 'intercept false']);
+  assert.deepEqual(f.requests.find(({ method }) => method === 'Input.dispatchDragEvent').params, { type: 'dragCancel', x: 60, y: 60, data: { items: [], dragOperationsMask: 0 } },
+    'the frame the drag began in is told it ended, wherever it was dropped');
+  assert.ok(f.requests.filter(({ method }) => method !== 'Page.enable').every(({ socket }) => socket === session), 'every step on the pressing session');
+});
+
+test('0.1.11: a plain click and a hover send nothing but themselves', async t => {
+  const f = fixture(t), target = page();
+  for (const event of [mouse('mouseMoved', 5, 5, { button: 'none', buttons: 0 }), mouse('mousePressed', 5, 5), mouse('mouseReleased', 5, 5), mouse('mouseWheel', 5, 5, { button: 'none', buttons: 0, deltaX: 0, deltaY: 9 })])
+    await persist(target, ...event);
+  assert.deepEqual(input(f), ['mouseMoved', 'mousePressed', 'mouseReleased', 'mouseWheel']);
+});
+
+test('0.1.11: mouse events sent at once run in order, the release only after the replies to its moves', async t => {
+  const held = new Set(['Input.dispatchMouseEvent']), releases = [];
+  const f = fixture(t, { held, releases }), target = page();
+  const all = Promise.all([mouse('mousePressed', 60, 60), mouse('mouseMoved', 90, 65), mouse('mouseReleased', 400, 120)].map(event => persist(target, ...event)));
+  await settle();
+  assert.deepEqual(input(f), ['mousePressed']);
+  releases.shift()(); await settle();
+  assert.deepEqual(input(f), ['mousePressed', 'mouseMoved']);
+  releases.shift()(); await settle();
+  assert.deepEqual(input(f), ['mousePressed', 'mouseMoved', 'Runtime.evaluate', 'intercept true', 'mouseReleased']);
+  releases.shift()(); await all;
+  assert.equal(input(f).at(-1), 'intercept false');
+});
+
+test('0.1.11: a drag that arrives after the release is cancelled in the page and reported', async t => {
+  const held = new Set(), releases = [];
+  const f = fixture(t, { held, releases }), target = page();
+  await persist(target, ...mouse('mousePressed', 60, 70)); await persist(target, ...mouse('mouseMoved', 90, 75));
+  const session = f.only('Input.dispatchMouseEvent');
+  intercepted(session); // nothing listens before the guard is up
+  assert.equal(f.socketsFor('Input.dispatchDragEvent').length, 0);
+  held.add('Input.dispatchMouseEvent');
+  const pending = persist(target, ...mouse('mouseReleased', 400, 120));
+  await settle();
+  intercepted(session);
+  held.clear(); releases.shift()();
+  assert.deepEqual(await pending, { dragCancelled: true });
+  const [cancel, ...more] = f.requests.filter(({ method }) => method === 'Input.dispatchDragEvent');
+  assert.deepEqual(more, [], 'ended once');
+  assert.deepEqual(cancel.params, { type: 'dragCancel', x: 60, y: 70, data: { items: [], dragOperationsMask: 0 } }, 'at the press, inside the frame that drags');
+  assert.equal(cancel.socket, session);
+  assert.equal(input(f).at(-1), 'intercept false', 'the guard comes down after the cancel');
+  // The next, undisturbed drag is not reported as cancelled.
+  for (const event of [mouse('mousePressed', 1, 1), mouse('mouseMoved', 9, 9)]) await persist(target, ...event);
+  assert.deepEqual(await persist(target, ...mouse('mouseReleased', 9, 9)), {});
+});
+
+test('0.1.11: a button held without a press on this session is guarded until the next press', async t => {
+  const f = fixture(t), target = page();
+  await persist(target, ...mouse('mousePressed', 60, 60));
+  f.only('Input.dispatchMouseEvent').drop(); // Dia dropped the socket mid-drag
+  const mark = f.requests.length;
+  await persist(target, ...mouse('mouseMoved', 90, 65)); await persist(target, ...mouse('mouseMoved', 95, 65));
+  assert.deepEqual(input(f, mark), ['intercept true', 'mouseMoved', 'mouseMoved']);
+  await persist(target, ...mouse('mousePressed', 60, 60));
+  assert.deepEqual(input(f, mark).slice(3), ['mousePressed', 'intercept false'], 'the press owns the drag before the guard comes down');
+});
+
+test('0.1.11: a page that does not answer after the release stays guarded', async t => {
+  const hang = new Set(), f = fixture(t, { hang }), target = page();
+  await persist(target, ...mouse('mousePressed', 60, 60)); await persist(target, ...mouse('mouseMoved', 90, 65));
+  hang.add('Runtime.evaluate');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = persist(target, ...mouse('mouseReleased', 400, 120));
+  for (let turn = 0; turn < 4; turn++) { await settle(); t.mock.timers.tick(2000); }
+  await pending;
+  assert.deepEqual(input(f).slice(2), ['Runtime.evaluate', 'intercept true', 'mouseReleased', 'Runtime.evaluate'], 'the release still goes out, the guard stays up');
+});
+
+test('0.1.11: an aborted release leaves the guard up, and a refused guard sends no release', async t => {
+  const hang = new Set(), failing = new Set(), f = fixture(t, { hang, failing }), target = page();
+  await persist(target, ...mouse('mousePressed', 60, 60)); await persist(target, ...mouse('mouseMoved', 90, 65));
+  failing.add('Input.setInterceptDrags');
+  await assert.rejects(persist(target, ...mouse('mouseReleased', 400, 120)), /setInterceptDrags refused/);
+  assert.equal(input(f).filter(step => step === 'mouseReleased').length, 0);
+  failing.clear(); hang.add('Input.dispatchMouseEvent');
+  const controller = new AbortController();
+  const pending = inventoryCall.run({ signal: controller.signal }, () => persist(target, ...mouse('mouseReleased', 400, 120)));
+  await settle();
+  controller.abort(new Error('tool deadline'));
+  await assert.rejects(pending, /tool deadline/);
+  assert.equal(input(f).at(-1), 'mouseReleased');
+  assert.equal(f.only('Input.dispatchMouseEvent').readyState, 1);
+  hang.clear();
+  await persist(target, ...mouse('mousePressed', 5, 5));
+  assert.deepEqual(input(f).slice(-2), ['mousePressed', 'intercept false'], 'the queue moves on');
+});
+
+test('0.1.11: input sessions are per owner and close with the tab, the MCP session and the server', async t => {
+  const f = fixture(t);
+  const press = (owner, id) => ownerContext.run(owner, () => persist(page(id), ...mouse('mousePressed', 60, 60)));
+  await press(ownerA, 'I1'); await press(ownerB, 'I1'); await press(ownerB, 'I2'); await press(ownerB, 'I3');
+  const [a, b1, b2, b3] = f.socketsFor('Input.dispatchMouseEvent');
+  assert.equal(new Set([a, b1, b2, b3]).size, 4);
+  const states = () => [a, b1, b2, b3].map(socket => socket.readyState);
+  releaseDownloadSubscriptions(ownerA); assert.deepEqual(states(), [3, 1, 1, 1]);
+  await closeTarget('I1'); assert.deepEqual(states(), [3, 3, 1, 1]);
+  await closeTargetViaBrowser('I2'); assert.deepEqual(states(), [3, 3, 3, 1]);
+  closeDownloadSubscriptions(); assert.deepEqual(states(), [3, 3, 3, 3]);
+});
+
+test('0.1.11: a session that closes mid-drag ends the drag before its socket goes, and waits for nothing else', async t => {
+  const held = new Set(), releases = [];
+  const f = fixture(t, { held, releases }), cancels = id => f.requests.filter(({ method, socket }) => method === 'Input.cancelDragging' && socket.url.endsWith(id)).length;
+  const steps = [mouse('mousePressed', 60, 60), mouse('mouseMoved', 90, 65), mouse('mouseReleased', 90, 65)];
+  for (const [id, count, expected] of [['PRESSED', 1, 0], ['DRAGGING', 2, 1], ['RELEASED', 3, 0]]) {
+    for (const event of steps.slice(0, count)) await ownerContext.run(ownerA, () => persist(page(id), ...event));
+    const session = f.requests.find(({ method, socket }) => method === 'Input.dispatchMouseEvent' && socket.url.endsWith(id)).socket;
+    held.add('Input.cancelDragging');
+    releaseDownloadSubscriptions(ownerA);
+    assert.equal(cancels(id), expected, id); assert.equal(session.readyState, expected ? 1 : 3, id);
+    held.clear(); releases.splice(0).forEach(release => release());
+    await settle();
+    assert.equal(session.readyState, 3, id);
+  }
+  // Chromium never answers: the socket still goes.
+  held.add('Input.cancelDragging');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const event of steps.slice(0, 2)) await ownerContext.run(ownerA, () => persist(page('SILENT'), ...event));
+  const silent = f.sockets.filter(({ url }) => url.endsWith('SILENT'));
+  let closed = false;
+  void closeDownloadSubscriptions().then(() => { closed = true; }); await settle();
+  assert.equal(closed, false, 'server exit waits for it');
+  assert.ok(silent.some(({ readyState }) => readyState === 1));
+  t.mock.timers.tick(500); await settle();
+  assert.equal(closed, true);
+  assert.ok(silent.every(({ readyState }) => readyState === 3));
+});
+
+test('0.1.11: dia_cdp refuses drag interception and mouse-emulated touch', async t => {
+  assert.match(refusedCdpMethodError('Input.setInterceptDrags').message, /mousePressed, mouseMoved and mouseReleased/);
+  assert.match(refusedCdpMethodError('Input.emulateTouchFromMouseEvent').message, /Input\.dispatchTouchEvent/);
+  for (const method of ['Input.dispatchMouseEvent', 'Input.dispatchDragEvent', 'Input.cancelDragging', 'Input.dispatchTouchEvent', 'Input.dispatchKeyEvent'])
+    assert.equal(refusedCdpMethodError(method), null, method);
+});
+
+const CLIP = { clip: { x: 0, y: 0, width: 10, height: 10, scale: 1 } };
+const captures = f => f.requests.filter(({ method }) => method === 'Page.captureScreenshot');
+
+test('M1: captures of one tab run one at a time, on the session and on transient sockets, and other tabs do not wait', async t => {
+  for (const owned of [true, false]) {
+    const held = new Set(['Page.captureScreenshot']), releases = [], f = fixture(t, { held, releases }), target = page();
+    if (owned) await persist(target, 'Emulation.setDeviceMetricsOverride', PHONE);
+    const first = borrow(target, 'Page.captureScreenshot', CLIP), second = borrow(target, 'Page.captureScreenshot', {}), third = borrow(target, 'Page.captureScreenshot', CLIP);
+    const other = borrow(page('T2'), 'Page.captureScreenshot', CLIP);
+    await settle(); await settle();
+    assert.deepEqual(captures(f).map(({ socket }) => socket.url.at(-1)).sort(), ['1', '2'], 'one per tab');
+    for (const pending of [first, second, third]) {
+      const index = captures(f).filter(({ socket }) => socket.url.endsWith('T1')).length;
+      releases.splice(0).forEach(release => release());
+      await pending; await settle(); await settle();
+      assert.equal(captures(f).filter(({ socket }) => socket.url.endsWith('T1')).length, Math.min(3, index + 1));
+    }
+    await other;
+    closeDownloadSubscriptions(); t.mock.restoreAll();
+  }
+});
+
+test('M1: a capture given up on holds the next one until Chromium answers it or its socket closes', async t => {
+  for (const end of ['late reply', 'socket closed']) {
+    const held = new Set(['Page.captureScreenshot']), releases = [], f = fixture(t, { held, releases }), target = page();
+    await persist(target, 'Emulation.setDeviceMetricsOverride', PHONE);
+    await assert.rejects(borrow(target, 'Page.captureScreenshot', CLIP, 20), /Timed out after 20ms/);
+    await assert.rejects(borrow(target, 'Page.captureScreenshot', CLIP, 20), /earlier capture of this tab.*was not sent/);
+    const retry = borrow(target, 'Page.captureScreenshot', CLIP);
+    await settle();
+    assert.equal(captures(f).length, 1, 'the retry waits');
+    held.clear();
+    if (end === 'late reply') releases.shift()(); else f.only('Page.captureScreenshot').drop();
+    await retry;
+    assert.equal(captures(f).length, 2, end);
+    closeDownloadSubscriptions(); t.mock.restoreAll();
+  }
+});
+
+test('M1: a capture Chromium never answers holds the tab for 30 seconds at most', async t => {
+  const hang = new Set(['Page.captureScreenshot']), f = fixture(t, { hang }), target = page();
+  await persist(target, 'Emulation.setDeviceMetricsOverride', PHONE);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const expired = assert.rejects(borrow(target, 'Page.captureScreenshot', CLIP, 20), /Timed out/);
+  await settle(); t.mock.timers.tick(20); await expired;
+  hang.clear();
+  const next = borrow(target, 'Page.captureScreenshot', CLIP, 60_000);
+  await settle();
+  const before = captures(f).length;
+  t.mock.timers.tick(29_999); await settle(); assert.equal(captures(f).length, before);
+  t.mock.timers.tick(1); await next; assert.equal(captures(f).length, before + 1);
+});
+
+test('M2: a target listed without its debugger address keeps the open session', async t => {
+  const f = fixture(t), target = page();
+  await persist(target, 'Emulation.setDeviceMetricsOverride', PHONE);
+  const session = f.only('Emulation.setDeviceMetricsOverride'), unlisted = { ...target, webSocketDebuggerUrl: undefined };
+  await screenshotTarget(unlisted);
+  await persist(unlisted, 'Emulation.setTouchEmulationEnabled', { enabled: true });
+  assert.equal(f.only('Page.captureScreenshot'), session); assert.equal(f.only('Emulation.setTouchEmulationEnabled'), session);
+  assert.equal(session.readyState, 1); assert.equal(f.sockets.length, 1);
+});
+
+test('M3: a tab closed while its session connects is not retried, even if the connection then fails', async t => {
+  const f = fixture(t, { holdOpen: true });
+  let attempts = 0;
+  const late = withStaleRetry(() => { attempts++; return persist(page('T9'), 'Emulation.setEmulatedMedia', { media: 'screen' }); });
+  await settle();
+  await closeTarget('T9');
+  f.sockets[0].drop();
+  await assert.rejects(late, error => error.tag === 'session_closed' && !isStaleCdpError(error));
+  assert.equal(attempts, 1); assert.equal(f.sockets.length, 1, 'no fresh session');
+});
+
+test('M5: a timeout on a borrowed session reports the host the tab shows now', async t => {
+  const f = fixture(t, { hang: new Set(['Page.captureScreenshot', 'Overlay.setShowFPSCounter', 'Page.getNavigationHistory']) }), target = page('MOVED');
+  await persist(target, 'Emulation.setDeviceMetricsOverride', PHONE);
+  const lines = [];
+  for (const [host, method, options] of [['one.example', 'Page.captureScreenshot', { useOwnerSession: true }], ['two.example', 'Overlay.setShowFPSCounter', { persistSession: true }], ['three.example', 'Page.getNavigationHistory', { reuseSession: true }]])
+    await logContext.run({ write: line => lines.push(line) }, () => assert.rejects(callTarget({ ...target, url: `https://${host}/` }, method, {}, 20, options), /Timed out/));
+  assert.equal(f.sockets.length, 1, 'all three on the session');
+  const hosts = lines.filter(line => line.name === 'cdp.command' && line.props?.cdpMethod).map(line => [line.props.cdpMethod, line.props.host]);
+  assert.deepEqual(hosts, [['Page.captureScreenshot', 'one.example'], ['Overlay.setShowFPSCounter', 'two.example'], ['Page.getNavigationHistory', 'three.example']]);
 });
