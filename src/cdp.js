@@ -563,12 +563,12 @@ async function sendMouseEvent(entry, socket, params, timeoutMs, send) {
       try { result = await send(method, params, timeoutMs); }
       catch (error) {
         if (error?.cdpProtocolError === true) mouse.at = previousAt; // refused: it never landed
+        else guardNewPress(mouse);
         throw error;
       }
       mouse.down = true;
       await mouse.guard?.release();
-      // Still up, as Chromium did not confirm: from here on it guards this press's drag.
-      if (mouse.guard) Object.assign(mouse.guard, { at: mouse.at, cancelled: false, ending: null });
+      guardNewPress(mouse); // still up, as Chromium did not confirm
       return result;
     }
     if (params?.type === 'mouseMoved') {
@@ -595,6 +595,12 @@ async function sendMouseEvent(entry, socket, params, timeoutMs, send) {
     guard.cancelled = false; // reported once: a guard still up may serve another release
     return cancelled ? { ...result, dragCancelled: true } : result;
   } finally { release(); }
+}
+
+// A guard still up from an earlier gesture guards this press's drag from here on: what it
+// ended, and where, was the earlier one's.
+function guardNewPress({ guard, at }) {
+  if (guard) Object.assign(guard, { at, cancelled: false, ending: null });
 }
 
 // Whether Chromium replied to a step at all: a refusal is a reply, a timeout or a lost socket is not.

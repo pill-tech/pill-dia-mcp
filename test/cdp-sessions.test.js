@@ -1035,6 +1035,31 @@ test('a guard that outlives the next press ends that press\'s drag, at its posit
   assert.equal(input(f).at(-1), 'intercept false');
 });
 
+// A press whose reply is lost may have landed, so its release ends its own drag; a refused
+// one never did, so the guard still stands for the first drag, ended but not yet reported.
+for (const [name, set, position, ended, reported] of [['whose reply is lost', 'hang', [5, 7], [[5, 7]], {}],
+  ['Chromium refused', 'failing', [60, 60], [], { dragCancelled: true }]]) test(`a guard still up after a press ${name} ends the right drag`, async t => {
+  const sets = { hang: new Set(['Input.setInterceptDrags false']), failing: new Set() }, f = fixture(t, sets), target = page();
+  await startDrag(target);
+  const session = f.only('Input.dispatchMouseEvent');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await expire(t, persist(target, ...mouse('mouseReleased', 400, 120)));
+  intercepted(session); await settle(); // the first drag, late
+  assert.deepEqual(cancelsAt(f), [[60, 60], [60, 60]]);
+  sets[set].add('Input.dispatchMouseEvent');
+  await expire(t, assert.rejects(callTarget(target, ...mouse('mousePressed', 5, 7), 20, { persistSession: true }),
+    error => (error.cdpProtocolError === true) === (set === 'failing')));
+  sets[set].delete('Input.dispatchMouseEvent');
+  await persist(target, ...mouse('mouseMoved', 30, 30));
+  assert.deepEqual(await expire(t, persist(target, ...mouse('mouseReleased', 40, 40))), reported);
+  assert.deepEqual(cancelsAt(f).slice(2), ended);
+  const mark = cancelsAt(f).length;
+  intercepted(session); await settle();
+  assert.deepEqual(cancelsAt(f).slice(mark), [position], 'a drag caught late');
+  assert.equal(input(f).filter(step => step === 'intercept true').length, 1, 'one guard throughout');
+  sets.hang.clear(); // closing the guarded session must not wait on a stopped clock
+});
+
 test('a guard still up reports a cancelled drag once', async t => {
   const hang = new Set(['Input.setInterceptDrags false']), held = new Set(), releases = [];
   const f = fixture(t, { hang, held, releases }), target = page();
