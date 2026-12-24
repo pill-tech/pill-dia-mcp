@@ -5,7 +5,7 @@
 //      (a recorder stands in for it); a Standard tool still does (control).
 //   2. Dia closed: read-only tools refuse without sending a single Apple Event.
 //   3. a stand-in DevTools endpoint: dia_screenshot writes a 0600 file in a 0700
-//      folder under TMPDIR.
+//      folder under DIA_CAPTURE_DIR, never in the real macOS cache folder.
 // A stand-in osascript serves a one-tab inventory. Run from a checkout (uses ws and src/).
 // Usage: node scripts/probe-read-only.mjs <path to bin/pill-dia-mcp>
 import { createServer as createNetServer } from 'node:net';
@@ -82,7 +82,7 @@ esac
   if (pending) registerPendingWindow('about:blank#dia-agent-window-probe', {
     dir: windows, pid: 2147483646, seedTargetId: 'seed-target', profileName: 'Alpha', createdAt: new Date(Date.now() - 60_000).toISOString() });
   const env = { PATH: `${stubs}:${process.env.PATH}`, HOME: process.env.HOME || root, DIA_AUTO_HEAL: '1', DIA_ENSURE_SCRIPT: recorder,
-    DIA_CDP_ENDPOINT: endpoint, DIA_STATE_DIR: state, DIA_AGENT_WINDOW_DIR: windows, DIA_TOOL_LOG_DIR: 'off', DIA_ASSUME_RUNNING: running, TMPDIR: temp };
+    DIA_CDP_ENDPOINT: endpoint, DIA_STATE_DIR: state, DIA_AGENT_WINDOW_DIR: windows, DIA_TOOL_LOG_DIR: 'off', DIA_ASSUME_RUNNING: running, TMPDIR: temp, DIA_CAPTURE_DIR: temp };
   const client = new Client({ name: 'probe-read-only', version: '0.0.0' });
   await client.connect(new StdioClientTransport({ command: bin, args: [], env, stderr: 'ignore' }));
   const call = async (name, args = {}) => {

@@ -82,7 +82,9 @@ test('a symlink planted while the capture folder is recreated is refused, never 
 });
 
 const PILL_TMPDIR = join(homedir(), '.pill/node/integrations/profiles/dia/personal/tmp');
+const CAPTURE = '0b0e7a52-3c1d-4f6a-9b8e-5d2c7f1a6e43.png';
 const mode = path => statSync(path).mode & 0o777;
+const age = (...paths) => { const old = Date.now() / 1000 - 7200; for (const path of paths) utimesSync(path, old, old); };
 
 function sandbox(t) {
   const temp = mkdtempSync(join(tmpdir(), 'dia-capture-test-'));
@@ -97,7 +99,7 @@ function run(temp, body, { env = {}, platform } = {}) {
   if (!('DIA_CAPTURE_DIR' in env)) delete childEnv.DIA_CAPTURE_DIR;
   return JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', `
     import fs from 'node:fs';
-    import { dirname, join } from 'node:path';
+    import { basename, dirname, join } from 'node:path';
     ${platform ? `Object.defineProperty(process, 'platform', { value: ${JSON.stringify(platform)} });` : ''}
     const { writeCapture } = await import(${JSON.stringify(module)});
     const mode = path => fs.statSync(path).mode & 0o777;
@@ -220,14 +222,99 @@ test('a symlink planted at a cleared base folder is refused, never followed or c
 
 test('pruning folders of killed servers removes an old one but never follows a planted symlink', t => {
   const temp = sandbox(t), base = join(temp, 'base'), target = join(temp, 'target');
-  const stale = join(base, 'pill-dia-stale'), fresh = join(base, 'pill-dia-fresh'), link = join(base, 'pill-dia-link');
+  const stale = join(base, 'pill-dia-Stale1'), fresh = join(base, 'pill-dia-Fresh1'), link = join(base, 'pill-dia-Link01');
   for (const dir of [base, target, stale, fresh]) mkdirSync(dir);
-  writeFileSync(join(target, 'keep.txt'), 'keep');
+  for (const dir of [target, stale, fresh]) writeFileSync(join(dir, CAPTURE), 'png');
   symlinkSync(target, link);
-  const old = Date.now() / 1000 - 7200;
-  for (const dir of [target, stale]) utimesSync(dir, old, old);
+  age(target, stale);
   run(temp, `console.log(JSON.stringify({ error: await attempt() }));`, { env: { DIA_CAPTURE_DIR: base } });
-  assert.deepEqual(readdirSync(base).sort(), ['pill-dia-fresh', 'pill-dia-link']);
+  assert.deepEqual(readdirSync(base).sort(), ['pill-dia-Fresh1', 'pill-dia-Link01']);
   assert.ok(lstatSync(link).isSymbolicLink());
-  assert.deepEqual(readdirSync(target), ['keep.txt']);
+  assert.deepEqual(readdirSync(target), [CAPTURE]);
+  assert.deepEqual(readdirSync(fresh), [CAPTURE]);
+});
+
+test('pruning never deletes a neighbouring folder or anything that is not a capture', t => {
+  const temp = sandbox(t), base = join(temp, 'src'), checkout = join(base, 'pill-dia-mcp'), mixed = join(base, 'pill-dia-AbCd12');
+  const named = join(base, 'pill-dia-backup-2026'), nested = join(base, 'pill-dia-Nested'), outside = join(temp, 'outside.png');
+  for (const dir of [checkout, mixed, named, join(nested, 'inner')]) mkdirSync(dir, { recursive: true });
+  for (const path of [join(checkout, 'package.json'), join(checkout, CAPTURE), join(named, CAPTURE), join(mixed, CAPTURE), join(mixed, 'notes.txt'), join(nested, 'inner', CAPTURE), outside]) writeFileSync(path, 'x');
+  const linked = '1b0e7a52-3c1d-4f6a-9b8e-5d2c7f1a6e43.png';
+  symlinkSync(outside, join(mixed, linked));
+  age(checkout, mixed, named, nested);
+  assert.equal(run(temp, `console.log(JSON.stringify(await attempt()));`, { env: { DIA_CAPTURE_DIR: '~/src' } }), null);
+  assert.deepEqual(readdirSync(base).sort(), ['pill-dia-AbCd12', 'pill-dia-Nested', 'pill-dia-backup-2026', 'pill-dia-mcp']);
+  assert.deepEqual(readdirSync(checkout).sort(), [CAPTURE, 'package.json']);
+  assert.deepEqual(readdirSync(named), [CAPTURE]);
+  assert.deepEqual(readdirSync(mixed).sort(), [linked, 'notes.txt'], 'only the old capture goes');
+  assert.deepEqual(readdirSync(join(nested, 'inner')), [CAPTURE]);
+  assert.ok(existsSync(outside));
+});
+
+test('the home folder keeps its mode however its path is spelled', t => {
+  const temp = sandbox(t), home = join(temp, 'home'), alias = join(temp, 'alias'), caches = join(home, 'Library', 'Caches');
+  mkdirSync(caches, { recursive: true }); symlinkSync(home, alias);
+  chmodSync(home, 0o755); chmodSync(caches, 0o755);
+  for (const [HOME, DIA_CAPTURE_DIR, dir] of [[`${home}/`, '~', home], [alias, home, home], [alias, caches, caches], [`${home}/`, '~/Library/Caches/', caches]]) {
+    assert.equal(run(temp, `console.log(JSON.stringify(await attempt()));`, { env: { HOME, DIA_CAPTURE_DIR } }), null, DIA_CAPTURE_DIR);
+    assert.equal(mode(dir), 0o755, `${HOME} ${DIA_CAPTURE_DIR}`);
+  }
+});
+
+test('a sticky or world-writable DIA_CAPTURE_DIR is refused and keeps its mode', t => {
+  const temp = sandbox(t), shared = join(temp, 'shared');
+  mkdirSync(shared);
+  for (const bits of [0o1777, 0o1700, 0o777, 0o702]) {
+    chmodSync(shared, bits);
+    assert.match(run(temp, `console.log(JSON.stringify(await attempt()));`, { env: { DIA_CAPTURE_DIR: shared } }) ?? '', /shared folder/, bits.toString(8));
+    assert.equal(statSync(shared).mode & 0o7777, bits);
+    assert.deepEqual(readdirSync(shared), []);
+  }
+});
+
+test('a symlink that replaces a folder in use is refused before anything is pruned or written', t => {
+  for (const which of ['current', 'base']) {
+    const temp = sandbox(t), target = join(temp, 'target');
+    mkdirSync(target);
+    const out = run(temp, `
+      const dir = dirname(await writeCapture(Buffer.from('one'), 'png')), swapped = ${which === 'base' ? 'dirname(dir)' : 'dir'};
+      // For the base, the target holds a real folder of the same name.
+      const victim = ${which === 'base'} ? join(${JSON.stringify(target)}, basename(dir)) : ${JSON.stringify(target)};
+      fs.mkdirSync(victim, { recursive: true }); fs.chmodSync(victim, 0o755);
+      fs.writeFileSync(join(victim, 'old.png'), 'old'); fs.utimesSync(join(victim, 'old.png'), 1, 1);
+      fs.renameSync(swapped, swapped + '-moved'); fs.symlinkSync(${JSON.stringify(target)}, swapped);
+      const error = await attempt();
+      console.log(JSON.stringify({ error, files: fs.readdirSync(victim), mode: mode(victim), linkKept: fs.lstatSync(swapped).isSymbolicLink() }));
+    `, { env: { DIA_CAPTURE_DIR: '~/captures' } });
+    assert.match(out.error ?? '', /not a directory owned by this user/, which);
+    assert.deepEqual([out.files, out.mode, out.linkKept], [['old.png'], 0o755, true], which);
+  }
+});
+
+test('on macOS captures an older version left under TMPDIR are pruned, and nothing else there', t => {
+  const temp = sandbox(t), old = join(temp, 'old-tmp'), legacy = join(old, 'pill-dia-Ab12Cd'), other = join(old, 'pill-dia-mcp'), mixed = join(old, 'pill-dia-Mixed1');
+  const seed = () => {
+    for (const dir of [legacy, other, mixed]) mkdirSync(dir, { recursive: true });
+    for (const path of [join(legacy, CAPTURE), join(other, 'package.json'), join(mixed, 'notes.txt'), join(old, 'pill-dia-Plain1')]) writeFileSync(path, 'x');
+    age(legacy, other, mixed, join(old, 'pill-dia-Plain1'));
+  };
+  const others = ['pill-dia-Mixed1', 'pill-dia-Plain1', 'pill-dia-mcp'];
+  for (const [env, platform, left] of [[{}, 'darwin', others], [{ DIA_CAPTURE_DIR: '~/captures' }, 'darwin', others],
+    [{ DIA_CAPTURE_DIR: '~/captures' }, 'linux', ['pill-dia-Ab12Cd', ...others]]]) {
+    seed();
+    assert.equal(run(temp, `console.log(JSON.stringify(await attempt()));`, { env: { TMPDIR: old, ...env }, platform }), null);
+    assert.deepEqual(readdirSync(old).sort(), left, `${platform} ${JSON.stringify(env)}`);
+    assert.deepEqual([readdirSync(other), readdirSync(mixed)], [['package.json'], ['notes.txt']]);
+  }
+});
+
+test('the suite preload keeps captures out of the real cache folder and removes its own', t => {
+  const temp = sandbox(t), preload = new URL('./setup-log-dir.js', import.meta.url).href;
+  const show = env => execFileSync(process.execPath, ['--import', preload, '-p', 'process.env.DIA_CAPTURE_DIR'],
+    { env: { ...process.env, TMPDIR: temp, ...env }, encoding: 'utf8' }).trim();
+  const made = show({ DIA_CAPTURE_DIR: '' });
+  assert.ok(made.startsWith(join(temp, 'dia-suite-captures-')), made);
+  assert.equal(existsSync(made), false, 'removed on exit');
+  assert.equal(show({ DIA_CAPTURE_DIR: temp }), temp);
+  assert.ok(existsSync(temp), 'an inherited folder is left alone');
 });
