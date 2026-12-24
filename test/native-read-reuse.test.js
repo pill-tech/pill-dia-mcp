@@ -144,9 +144,9 @@ test('dia_page_state with breakHang keeps a fresh native read even with a fresh 
 const nativeWindow = (id, url) => ({ id, activeProfile: 'Alpha', activeTabId: `${id}-tab`, profiles: [{ name: 'Alpha', index: 1, tabs: [{ id: `${id}-tab`, url }] }] });
 const CHROMIUM_IDS = { user: 1, agent: 2, sibling: 3, orphan: 4, created: 5 };
 
-function createFixture(t, { agents = [], sweep = async () => [] } = {}) {
+function createFixture(t, { agents = [], sweep = async () => [], snapshots = false } = {}) {
   const sweepOptions = isolatedSweep(), { dir } = sweepOptions;
-  const handlers = new Map(), rows = [], events = [], baselines = [];
+  const handlers = new Map(), rows = [], events = [], baselines = [], bindings = new Map();
   let inventory = [nativeWindow('user', 'https://user.test/')], leaseFd, leaseHeld = false;
   let targets = [{ type: 'page', targetId: 'user-target', url: 'https://user.test/', browserContextId: 'context', window: 'user' }];
   const addWindow = (id, url) => {
@@ -165,10 +165,17 @@ function createFixture(t, { agents = [], sweep = async () => [] } = {}) {
     windows.updateWindowLifecycle(registry.registerWindow(id, { profileName: 'Alpha' }), { lastUsedAt: Date.now(), lifecycleTargets: [{ tabId: `${id}-tab`, targetId: `${id}-target` }] }, dir);
   }
   const closeWindow = async id => { inventory = inventory.filter(window => window.id !== id); targets = targets.filter(target => target.window !== id); };
+  // snapshots: the real reader, whose fresh snapshot the bound-tab lookups may reuse.
+  const readInventory = snapshots ? createInventoryReader({ hotMs: 0, file: null, log() {}, read: async () => { events.push('read'); return structuredClone(inventory); } })
+    : async () => { events.push('read'); return { inventory: structuredClone(inventory) }; };
+  const call = async (name, args) => {
+    const result = await handlers.get(name)(args);
+    return { result, props: rows.findLast(row => row.name === 'tool.call' && row.props.tool === name).props };
+  };
   const bridge = createBridge({ server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) }, logger: row => rows.push(safeLine(row)),
-    sweepOptions, tabs: { tabBindings: new Map() }, windows: { ...registry, sweepAgentWindows: sweep },
+    sweepOptions, tabs: { tabBindings: bindings }, windows: { ...registry, sweepAgentWindows: sweep },
     lifecycleOptions: { acquire: async () => { events.push('lease'); return leaseFd = openSync('/dev/null', 'r'); } },
-    readInventory: async () => { events.push('read'); return { inventory: structuredClone(inventory) }; },
+    readInventory,
     dia: { frontmostApp: async () => null, closeDiaWindow: closeWindow,
       findDiaSeedWindows: async () => ({ stable: true, windows: structuredClone(inventory) }),
       createDiaTab: async (_profile, seed, windowId) => {
@@ -186,6 +193,7 @@ function createFixture(t, { agents = [], sweep = async () => [] } = {}) {
         for (const window of inventory) for (const profile of window.profiles) profile.tabs = profile.tabs.filter(tab => `${tab.id.replace(/-tab$/, '')}-target` !== id);
         return { success: true };
       },
+      evaluateTarget: async target => { events.push(`evaluate ${target.targetId}`); return { result: { value: 2 } }; },
       navigateTarget: async (target, url) => { targets.find(row => row.targetId === target.targetId).url = url; return {}; },
       callBrowser: async (_method, { targetId }) => ({ targetInfo: { type: 'page', attached: true, url: targets.find(target => target.targetId === targetId).url } }),
       callTarget: async (target, method, params) => {
@@ -198,11 +206,17 @@ function createFixture(t, { agents = [], sweep = async () => [] } = {}) {
   return { events, baselines, reads: () => events.filter(event => event === 'read').length, leaseHeld: () => leaseHeld,
     freeze: id => windows.updateWindowLifecycle(registry.readRegistry().find(entry => entry.windowId === id),
       { frozen: { at: Date.now(), windowId: CHROMIUM_IDS[id], targetIds: [`${id}-target`] } }, dir),
-    addWindow, entry: id => registry.readRegistry().find(entry => !entry.pending && entry.windowId === id),
+    addWindow, bindings, call, readNative: () => readInventory(),
+    closeNativeTab: tabId => { for (const window of inventory) for (const profile of window.profiles) profile.tabs = profile.tabs.filter(tab => tab.id !== tabId); },
+    moveNativeTab: (tabId, id) => { const tabs = inventory.flatMap(window => window.profiles.flatMap(profile => profile.tabs)); const tab = tabs.find(tab => tab.id === tabId);
+      for (const window of inventory) window.profiles[0].tabs = [...window.profiles[0].tabs.filter(tab => tab.id !== tabId), ...(window.id === id ? [tab] : [])]; },
+    closeTarget: targetId => { targets = targets.filter(target => target.targetId !== targetId); },
+    forget: (id, tabId) => { const entry = registry.readRegistry().find(entry => entry.windowId === id); windows.updateWindowLifecycle(entry, { lifecycleTargets: entry.lifecycleTargets.filter(ref => ref.tabId !== tabId) }, dir); },
+    entry: id => registry.readRegistry().find(entry => !entry.pending && entry.windowId === id),
     run: async (name, args) => {
-      const result = await handlers.get(name)(args);
+      const { result, props } = await call(name, args);
       assert.equal(result.isError, undefined, result.content[0].text);
-      return { ...JSON.parse(result.content[0].text), props: rows.find(row => row.name === 'tool.call' && row.props.tool === name).props };
+      return { ...JSON.parse(result.content[0].text), props };
     } };
 }
 const NEW_TAB = { tabId: 'new-tab', targetId: 'new-target' };
@@ -277,6 +291,64 @@ test('dia_tab_recreate in a new agent window reads only to resolve the old tab a
   assert.equal(result.newWindowId, 'created');
   assert.deepEqual(f.events, ['read', 'read', 'seed', 'tab', 'lease']);
   assert.deepEqual(recorded(f, 'created'), [NEW_TAB]);
+});
+
+// The snapshot the create tools decided with is older than the tab they made. It still
+// serves the first bound-tab call: the binding proves the tab, the snapshot its window.
+const EVALUATE = { profileName: 'Alpha', expression: '1+1' };
+const createTab = f => f.run('dia_tab_create', { profileName: 'Alpha', url: URL_A, target: 'agent' });
+for (const [tool, window, make] of [['dia_tab_create', 'agent', createTab],
+  ['dia_tab_recreate', 'sibling', f => f.run('dia_tab_recreate', { targetId: 'agent-target', closeOld: false })]])
+  for (const [label, ids] of [['tabId', { tabId: 'new-tab' }], ['targetId', { targetId: 'new-target' }]])
+    test(`dia_evaluate by ${label} right after ${tool} in an existing window needs no native read`, async t => {
+      const f = createFixture(t, { agents: window === 'sibling' ? ['agent', 'sibling'] : ['agent'], snapshots: true });
+      await make(f);
+      f.forget(window, 'new-tab'); assert.deepEqual(recorded(f, window), []);
+      const { props } = await f.run('dia_evaluate', { ...EVALUATE, ...ids });
+      assert.equal(props.inventoryReuse, 'reused');
+      assert.equal(f.events.at(-1), 'evaluate new-target');
+      assert.equal(f.reads(), 1, 'only the read of the create');
+      assert.deepEqual(recorded(f, window), [NEW_TAB], 'the call records the tab it used');
+    });
+
+test('a native read made after dia_tab_create that lacks the tab forces a fresh read and prunes the binding', async t => {
+  const f = createFixture(t, { agents: ['agent'], snapshots: true });
+  await createTab(f);
+  assert.equal(f.bindings.has('new-tab'), true);
+  f.closeNativeTab('new-tab'); await f.readNative();
+  const { result, props } = await f.call('dia_evaluate', { ...EVALUATE, tabId: 'new-tab' });
+  assert.equal(result.isError, true); assert.match(result.content[0].text, /Unknown tab new-tab/);
+  assert.equal(props.inventoryReuse, 'not_in_snapshot');
+  assert.equal(f.reads(), 3); assert.equal(f.bindings.has('new-tab'), false);
+  assert.equal(f.events.includes('evaluate new-target'), false);
+});
+
+test('a snapshot that lists the tab in another window never records it in the window it was made in', async t => {
+  const f = createFixture(t, { agents: ['agent', 'sibling'], snapshots: true });
+  await f.run('dia_tab_create', { profileName: 'Alpha', url: URL_A, target: 'agent', windowId: 'agent' });
+  f.moveNativeTab('new-tab', 'sibling'); await f.readNative(); f.forget('agent', 'new-tab');
+  assert.equal((await f.run('dia_evaluate', { ...EVALUATE, targetId: 'new-target' })).props.inventoryReuse, 'reused');
+  assert.deepEqual(recorded(f, 'agent'), []);
+});
+
+test('the first dia_evaluate in a new agent window reads natively once', async t => {
+  const f = createFixture(t, { snapshots: true });
+  assert.equal((await createTab(f)).newWindow, true);
+  assert.equal(f.reads(), 1);
+  assert.equal((await f.run('dia_evaluate', { ...EVALUATE, tabId: 'new-tab' })).props.inventoryReuse, 'not_in_snapshot');
+  assert.equal(f.reads(), 2);
+  assert.equal((await f.run('dia_evaluate', { ...EVALUATE, tabId: 'new-tab' })).props.inventoryReuse, 'reused');
+  assert.equal(f.reads(), 2);
+});
+
+for (const ids of [{ tabId: 'new-tab' }, { targetId: 'new-target' }]) test(`a just-created tab whose target closed fails at once: ${JSON.stringify(ids)}`, async t => {
+  const f = createFixture(t, { agents: ['agent'], snapshots: true });
+  await createTab(f);
+  f.closeTarget('new-target'); f.addWindow('other', URL_A); // the same page elsewhere is no substitute
+  const { result, props } = await f.call('dia_evaluate', { ...EVALUATE, ...ids });
+  assert.equal(result.isError, true); assert.match(result.content[0].text, /Bound CDP target .*is gone/);
+  assert.equal(props.errorClass, 'target_closed'); assert.equal(props.inventoryReuse, 'reused');
+  assert.equal(f.reads(), 1); assert.equal(f.events.some(event => event.startsWith('evaluate')), false);
 });
 
 test('a lost seed retries from a fresh read, never from the inventory the caller passed', async t => {

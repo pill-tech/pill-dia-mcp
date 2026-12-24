@@ -557,10 +557,18 @@ async function sendMouseEvent(entry, socket, params, timeoutMs, send) {
     if (previous) await withinCall(previous);
     const held = (params?.button && params.button !== 'none') || params?.buttons > 0;
     if (params?.type === 'mousePressed') {
+      const previousAt = mouse.at;
       mouse.at = { x: params.x, y: params.y }; // before the send: a press whose reply is lost may still have landed
-      const result = await send(method, params, timeoutMs);
+      let result;
+      try { result = await send(method, params, timeoutMs); }
+      catch (error) {
+        if (error?.cdpProtocolError === true) mouse.at = previousAt; // refused: it never landed
+        throw error;
+      }
       mouse.down = true;
       await mouse.guard?.release();
+      // Still up, as Chromium did not confirm: from here on it guards this press's drag.
+      if (mouse.guard) Object.assign(mouse.guard, { at: mouse.at, cancelled: false, ending: null });
       return result;
     }
     if (params?.type === 'mouseMoved') {
@@ -583,7 +591,9 @@ async function sendMouseEvent(entry, socket, params, timeoutMs, send) {
     await inventoryCall.run({ ...inventoryCall.getStore(), signal: undefined }, async () => {
       if (await flush() && await guard.endDrag()) await guard.release();
     });
-    return guard.cancelled ? { ...result, dragCancelled: true } : result;
+    const { cancelled } = guard;
+    guard.cancelled = false; // reported once: a guard still up may serve another release
+    return cancelled ? { ...result, dragCancelled: true } : result;
   } finally { release(); }
 }
 
@@ -609,7 +619,7 @@ async function guardDrags(entry, socket, { x, y }, step) {
   // time. A drag can also be caught after the caller gave up, so its signal never applies.
   const endDrag = () => {
     if (guard.ending) return guard.ending;
-    const ending = inventoryCall.run({ ...inventoryCall.getStore(), signal: undefined }, () => gotReply(step(...dragCancel(at)))).then(ok => {
+    const ending = inventoryCall.run({ ...inventoryCall.getStore(), signal: undefined }, () => gotReply(step(...dragCancel(guard.at)))).then(ok => {
       if (guard.ending !== ending) return guard.ending ?? false;
       if (!ok) guard.ending = null;
       return ok;

@@ -28,7 +28,7 @@ function fixture(t, { holdOpen = false, hang = new Set(), failing = new Set(), h
     send(text) {
       const { id, method, params } = JSON.parse(text);
       requests.push({ method, params, socket: this });
-      if (hang.has(method)) return;
+      if (hang.has(method) || hang.has(`${method} ${params?.enabled}`)) return;
       if (held.has(method)) { releases.push(() => this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id, result: {} }) }))); return; }
       if (failing.has(method)) { queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id, error: { code: -32000, message: `${method} refused` } }) }))); return; }
       let result = {};
@@ -984,6 +984,72 @@ test('0.1.12 M4: a plain click leaves no position behind for a later held move',
   await persist(target, ...mouse('mousePressed', 5, 5)); await persist(target, ...mouse('mouseReleased', 5, 5));
   await persist(target, ...mouse('mouseMoved', 90, 65)); await persist(target, ...mouse('mouseReleased', 400, 120));
   assert.deepEqual(cancelsAt(f), [[90, 65]]);
+});
+
+test('a press Chromium refused leaves the earlier press position in place', async t => {
+  const failing = new Set(), hang = new Set(), f = fixture(t, { failing, hang });
+  const refusedPress = async target => {
+    failing.add('Input.dispatchMouseEvent');
+    await assert.rejects(persist(target, ...mouse('mousePressed', 60, 60)), error => error.cdpProtocolError === true);
+    failing.clear();
+  };
+  const heldDrag = async target => { await persist(target, ...mouse('mouseMoved', 90, 65)); await persist(target, ...mouse('mouseReleased', 400, 120)); };
+  await refusedPress(page('NONE')); await heldDrag(page('NONE'));
+  assert.deepEqual(cancelsAt(f), [[90, 65]], 'nothing was pressed: the drag is ended where the held move was seen');
+  // A press whose reply was lost may have landed, so its position outlives a refused one.
+  hang.add('Input.dispatchMouseEvent');
+  const controller = new AbortController();
+  const lost = inventoryCall.run({ signal: controller.signal }, () => persist(page('LOST'), ...mouse('mousePressed', 10, 20)));
+  await settle(); controller.abort(new Error('tool deadline'));
+  await assert.rejects(lost, /tool deadline/);
+  hang.clear();
+  await refusedPress(page('LOST')); await heldDrag(page('LOST'));
+  assert.deepEqual(cancelsAt(f).slice(1), [[10, 20]]);
+});
+
+test('a press that timed out keeps its own position', async t => {
+  const hang = new Set(['Input.dispatchMouseEvent']), f = fixture(t, { hang }), target = page();
+  await assert.rejects(callTarget(target, ...mouse('mousePressed', 60, 60), 20, { persistSession: true }), error => error.cdpProtocolError !== true);
+  hang.clear();
+  await persist(target, ...mouse('mouseMoved', 90, 65)); await persist(target, ...mouse('mouseReleased', 400, 120));
+  assert.deepEqual(cancelsAt(f), [[60, 60]]);
+});
+
+test('a guard that outlives the next press ends that press\'s drag, at its position', async t => {
+  const hang = new Set(['Input.setInterceptDrags false']), f = fixture(t, { hang }), target = page();
+  await startDrag(target);
+  const session = f.only('Input.dispatchMouseEvent');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await expire(t, persist(target, ...mouse('mouseReleased', 400, 120)));
+  intercepted(session); await settle(); // the first drag, late: ended where it began
+  assert.deepEqual(cancelsAt(f), [[60, 60], [60, 60]]);
+  await expire(t, persist(target, ...mouse('mousePressed', 5, 7)));
+  await persist(target, ...mouse('mouseMoved', 30, 30));
+  assert.deepEqual(await expire(t, persist(target, ...mouse('mouseReleased', 40, 40))), {}, 'the first drag is not reported on the second');
+  assert.deepEqual(cancelsAt(f).slice(2), [[5, 7]]);
+  intercepted(session); await settle();
+  assert.deepEqual(cancelsAt(f).slice(3), [[5, 7]], 'a drag caught late too');
+  assert.equal(input(f).filter(step => step === 'intercept true').length, 1, 'one guard throughout');
+  hang.clear();
+  await persist(target, ...mouse('mousePressed', 1, 1));
+  assert.equal(input(f).at(-1), 'intercept false');
+});
+
+test('a guard still up reports a cancelled drag once', async t => {
+  const hang = new Set(['Input.setInterceptDrags false']), held = new Set(), releases = [];
+  const f = fixture(t, { hang, held, releases }), target = page();
+  await startDrag(target);
+  held.add('Input.dispatchMouseEvent');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = persist(target, ...mouse('mouseReleased', 400, 120));
+  await settle();
+  intercepted(f.only('Input.dispatchMouseEvent'));
+  held.clear(); releases.shift()();
+  assert.deepEqual(await expire(t, pending), { dragCancelled: true });
+  assert.deepEqual(await expire(t, persist(target, ...mouse('mouseReleased', 400, 120))), {});
+  hang.clear();
+  assert.deepEqual(await persist(target, ...mouse('mouseReleased', 400, 120)), {});
+  assert.equal(input(f).at(-1), 'intercept false');
 });
 
 test('0.1.11: dia_cdp refuses drag interception and mouse-emulated touch', async t => {

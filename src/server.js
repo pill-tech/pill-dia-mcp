@@ -302,7 +302,8 @@ async function tabTarget(args, options) {
       return ref || entries.some(entry => entry.windowId === window.id && entry.frozen?.targetIds?.includes(state.target.targetId));
     });
     if (proven.length === 1) matches = proven;
-    else provenTab = undefined;
+    // A snapshot older than the tab lists it nowhere: its binding still proves it.
+    else if (proven.length || state.inventory.some(window => window.profiles.some(profile => profile.tabs.some(tab => tab.id === provenTab)))) provenTab = undefined;
   }
   // Revalidate cached native identity before waking a frozen renderer.
   if ((state.inventoryShared || state.inventoryReused) && !options?.mutation && readRegistry().some(entry => entry.frozen &&

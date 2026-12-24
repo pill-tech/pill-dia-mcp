@@ -2,7 +2,7 @@ import { checkTargetNavigation } from "./navguard.js";
 import { navigationMetadata, failureMetadata } from './error-metadata.js';
 import { observed, emit, windowPhase, startWindowPhase, createFailureHold, recordNavigationOutcome } from "./toollog.js";
 import { trackCreation } from "./creation.js";
-import { throwIfCancelled, withinCall } from "./inventory-context.js";
+import { inventoryEpoch, markInventoryChanged, throwIfCancelled, withinCall } from "./inventory-context.js";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { closeDiaTab, createDiaTab } from "./dia.js";
@@ -43,7 +43,7 @@ export async function createMappedTab(profileName, url, {
   const seed = `about:blank#dia-bridge-${randomUUID()}`;
   throwIfCancelled();
   const endProfile = startWindowPhase('profileTab');
-  let created, target, browserContextId;
+  let created, createdEpoch, target, browserContextId;
   try {
     const creation = trackCreation(() => observed("tabs", "tab.create", () => create(profileName, seed), { props: { profile: profileName }, ids: { windowId } }), {
       kind: "tab", identity: windowId ? { windowId } : {},
@@ -51,6 +51,10 @@ export async function createMappedTab(profileName, url, {
       cleanup: async identity => { await observed("tabs", "tab.close", () => close(identity.tabId), { ids: { tabId: identity.tabId } }); bindings.delete(identity.tabId); }
     });
     created = await creation.result;
+    // Dated here, not when the target resolves below: a native read that begins in
+    // between already sees this tab, so its snapshot must not count as older.
+    markInventoryChanged();
+    createdEpoch = inventoryEpoch();
     // The native create is the only step here that can bring Dia forward.
     onNativeCreated?.();
     history?.record(created.tabId);
@@ -64,7 +68,7 @@ export async function createMappedTab(profileName, url, {
     if (!target) throw new Error(`Created Dia tab ${created.tabId} in profile ${profileName}, but its CDP target did not become unique. The blank tab remains open; do not repeat tab creation blindly.`);
     Object.assign(creation.resource.identity, { targetId: target.targetId });
     browserContextId = target.browserContextId || "default";
-    bindings.set(created.tabId, { profileName, targetId: target.targetId, browserContextId, windowId, tabId: created.tabId });
+    bindings.set(created.tabId, { profileName, targetId: target.targetId, browserContextId, windowId, tabId: created.tabId, createdEpoch });
   } finally { endProfile(); }
   let downloadStarted = false;
   try {

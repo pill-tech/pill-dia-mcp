@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { createInventoryReader, createMappedStateReader } from '../src/inventory.js';
 import { inventorySnapshot, saveInventorySnapshot } from '../src/inventory-snapshot.js';
 import { logContext, safeLine } from '../src/toollog.js';
+import { inventoryEpoch, markInventoryChanged } from '../src/inventory-context.js';
+import { createMappedTab } from '../src/tabs.js';
 import { createEvaluatePhases } from '../src/evaluate-phases.js';
 import { createBridge } from '../src/server.js';
 import { summarizeDay, rollupDay, rollupPending, ROLLUP_VERSION } from '../src/log-rollup.js';
@@ -65,6 +67,44 @@ for (const [name, setup, reason, input = args] of [
   assert.equal(f.context.inventoryReuse.inventoryReuse, reason);
   assert.equal(f.stats().reads, 2); assert.equal(f.stats().targetReads, 1);
   assert.equal(f.stats().observes, 1); assert.equal(f.stats().prunes, 1);
+});
+
+// A tab this process created after the snapshot cannot be listed in it.
+const withoutTab = () => [{ id: '123', profiles: [{ name: 'Alpha', index: 1, tabs: [] }] }];
+const created = f => { markInventoryChanged(); f.bindings.get('456').createdEpoch = inventoryEpoch(); };
+for (const input of [args, { profileName: 'Alpha', targetId: 'abc' }]) test(`a snapshot older than the bound tab covers it through its window and profile: ${JSON.stringify(input)}`, async () => {
+  const f = fixture(); f.inventory(withoutTab()); await f.read(); created(f);
+  assert.equal((await f.lookup(input)).target, target);
+  assert.equal(f.context.inventoryReuse.inventoryReuse, 'reused');
+  assert.deepEqual(f.stats(), { reads: 1, targetReads: 1, observes: 0, prunes: 0 });
+  f.pages([{ ...target, targetId: 'same-url' }]);
+  await assert.rejects(f.lookup(input), error => error.errorClass === 'target_closed');
+  assert.equal(f.stats().reads, 1);
+});
+
+for (const [name, setup] of [
+  ['read after the tab was created', async f => { created(f); await f.read(); }],
+  ['without the tab\'s window', async f => { f.inventory([{ ...withoutTab()[0], id: '789' }]); await f.read(); created(f); }],
+  ['without the tab\'s profile in its window', async f => { f.inventory([{ id: '123', profiles: [{ name: 'Charlie', tabs: [] }] }, { ...withoutTab()[0], id: '789' }]); await f.read(); created(f); }],
+  ['of a binding with no creation date', async f => { await f.read(); markInventoryChanged(); }]
+]) test(`a snapshot ${name} does not cover a tab it lacks`, async () => {
+  const f = fixture(); f.inventory(withoutTab()); await setup(f);
+  await f.lookup().catch(() => {});
+  assert.equal(f.context.inventoryReuse.inventoryReuse, 'not_in_snapshot');
+  assert.equal(f.stats().reads, 2); assert.equal(f.stats().prunes, 1);
+});
+
+test('createMappedTab dates its binding from the native create, before its target resolves', async () => {
+  const f = fixture(); f.bindings.clear(); f.inventory(withoutTab());
+  let seed, lookups = 0;
+  const before = inventoryEpoch();
+  await createMappedTab('Alpha', target.url, { bindings: f.bindings, windowId: '123', wait: async () => {}, navigate: async () => ({}), checkNavigation: async () => ({}),
+    create: async (_profile, url) => { seed = url; return { tabId: '456' }; },
+    targets: async () => { if (++lookups === 1) { await f.read(); return []; } return [{ ...target, url: seed }]; } });
+  assert.ok(f.bindings.get('456').createdEpoch > before, 'even when create itself marks no change');
+  assert.equal(f.read.freshSnapshot().inventoryEpoch, f.bindings.get('456').createdEpoch);
+  await f.lookup().catch(() => {});
+  assert.equal(f.context.inventoryReuse.inventoryReuse, 'not_in_snapshot', 'the read made meanwhile began after the tab existed');
 });
 
 test('no fresh snapshot does a full read and logs fresh', async () => {

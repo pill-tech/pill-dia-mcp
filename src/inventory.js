@@ -212,12 +212,21 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
     throw first.error;
   }
   // Shared-file recovery must never qualify as a native read by this process.
-  readInventory.freshSnapshot = () => lastFresh && ({ inventory: lastFresh.inventory, inventoryAgeMs: now() - lastFresh.readAt });
+  readInventory.freshSnapshot = () => lastFresh && ({ inventory: lastFresh.inventory, inventoryAgeMs: now() - lastFresh.readAt, inventoryEpoch: lastFreshEpoch });
   return readInventory;
 }
 
 // Keep a fast in-memory snapshot and share a private last-good file with new bridges.
 export const readInventory = createInventoryReader();
+
+// Whether a snapshot can stand in for a native read of this bound tab: it lists the
+// tab, or it began before this process created the tab and lists the window and
+// profile the tab went into. A later snapshot without the tab means it closed or moved.
+function snapshotCoversTab({ inventory, inventoryEpoch: epoch }, tabId, { profileName, windowId, createdEpoch }) {
+  if (inventory.some(window => window.profiles.some(profile => profile.name === profileName && profile.tabs.some(tab => tab.id === tabId)))) return true;
+  return Number.isInteger(createdEpoch) && Number.isInteger(epoch) && epoch < createdEpoch &&
+    inventory.some(window => (!windowId || window.id === windowId) && window.profiles.some(profile => profile.name === profileName));
+}
 
 export function createMappedStateReader({ inventory = readInventory, targets = getBrowserTargets, bindings = tabBindings, prune = pruneTabBindings, observe = () => {}, memoryStore, history = createTabHistory(),
   freshSnapshot = () => inventory.freshSnapshot?.(),
@@ -331,7 +340,7 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
           const snapshot = freshSnapshot();
           if (snapshot) {
             if (!Number.isFinite(snapshot.inventoryAgeMs) || snapshot.inventoryAgeMs < 0 || snapshot.inventoryAgeMs > reuseMs) reason = 'too_old';
-            else if (!snapshot.inventory.some(window => window.profiles.some(profile => profile.name === profileName && profile.tabs.some(tab => tab.id === boundTabId)))) reason = 'not_in_snapshot';
+            else if (!snapshotCoversTab(snapshot, boundTabId, binding)) reason = 'not_in_snapshot';
             else {
               reusedInventory = { ...snapshot, inventoryStale: false, inventoryReused: true };
               reusedBinding = { ...binding };

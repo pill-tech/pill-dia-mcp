@@ -138,7 +138,9 @@ for (const [tool, existing, windowId] of routes) for (const [name, errorText, th
     assert.equal(f.navigations, 1);
     assert.equal(f.inventoryReads, existing ? 1 : 2);
     assert.equal(f.targetReads, existing ? 1 : 4);
-    assert.deepEqual(f.bindings.get("created"), { tabId: "created", profileName: "Charlie", targetId: "created-target", browserContextId: "default", windowId: "agent" });
+    const { createdEpoch, ...binding } = f.bindings.get("created");
+    assert.ok(Number.isInteger(createdEpoch));
+    assert.deepEqual(binding, { tabId: "created", profileName: "Charlie", targetId: "created-target", browserContextId: "default", windowId: "agent" });
     const [entry] = f.readRegistry();
     assert.equal(entry.windowId, "agent"); assert.equal(entry.pending, undefined); assert.equal(entry.pid, process.pid);
     assert.equal(windows.classifyWindows(f.inventory, f.readRegistry())[0].owner, "this_session");
