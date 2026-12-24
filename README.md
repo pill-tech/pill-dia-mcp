@@ -18,7 +18,7 @@ Download `pill-dia-mcp-vX.Y.Z.tar.gz` from [Releases](https://github.com/pill-te
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
-tar -xzf pill-dia-mcp-v0.1.10.tar.gz
+tar -xzf pill-dia-mcp-v0.1.11.tar.gz
 pill-dia-mcp/bin/pill-dia-mcp --version
 ```
 

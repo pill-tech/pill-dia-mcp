@@ -1185,7 +1185,7 @@ function deferOwnWindows() {
 return { server, closeOwnWindows: () => ownerContext.run({ ...owner, closing: true }, closeOwnWindows), deferOwnWindows: () => ownerContext.run({ ...owner, closing: true }, deferOwnWindows), startSweeps: sweeper.start, stopSweeps, armSweeps };
 }
 
-export const VERSION = "0.1.10";
+export const VERSION = "0.1.11";
 
 // Runs the stdio MCP server until stdin closes or a signal arrives.
 export async function main() {
