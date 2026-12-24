@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { runInNewContext } from "node:vm";
 import { zipInventory, JXA_INVENTORY, JXA_INVENTORY_WALK, BULK_RETRY_MAX_FIRST_MS } from "../src/dia.js";
 import { createInventoryReader, createMappedStateReader, inventoryCall, inventoryNote } from "../src/inventory.js";
-import { logInventory } from "../src/inventory-context.js";
+import { logInventory, markInventoryChanged } from "../src/inventory-context.js";
 
 const inventory = [{ id: "w", name: "window", activeProfile: "Alpha", activeTabId: "native", profiles: [{ name: "Alpha", index: 1, tabs: [{ id: "native", title: "page", url: "https://example.test/", loading: false }] }] }];
 const target = { type: "page", targetId: "live", browserContextId: "alpha", url: "https://example.test/" };
@@ -462,4 +462,93 @@ test("mapped mutation lookups retry a skipped bulk identity change; read-only lo
   f.fail(skippedIdentity());
   const cached = await state.readMappedState();
   assert.equal(cached.inventoryStale, true); assert.deepEqual(f.waits, [100]); assert.equal(f.reads(), 4);
+});
+
+// 0.1.11: while Dia does not answer Apple Events, one doomed read per cooldown is enough.
+function cooldownFixture(options = {}) {
+  let time = 1000, error, reads = 0; const logs = [];
+  const read = createInventoryReader({ hotMs: 0, file: null, now: () => time, wait: async () => {}, log: line => logs.push(line),
+    read: async () => { reads++; if (error) throw error; return inventory; }, ...options });
+  return { read, logs, reads: () => reads, at: value => time = value, fail: value => error = value };
+}
+const shared = { allowStale: true };
+
+test("a timeout answers shareable reads from the last good snapshot for 15 s, then probes Dia once", async () => {
+  const f = cooldownFixture();
+  await f.read(); f.at(31_000); f.fail(timeout());
+  assert.equal((await f.read(shared)).inventoryStale, true); assert.equal(f.reads(), 2);
+  f.at(45_999);
+  const call = { tool: "dia_cdp" };
+  const cooled = await inventoryCall.run(call, () => f.read(shared));
+  assert.deepEqual(cooled, { inventory, inventoryStale: true, inventoryAgeMs: 44_999, inventoryTimeout: true });
+  assert.equal(call.stale, cooled); assert.equal(f.reads(), 2, "no native read");
+  assert.deepEqual(f.logs.at(-1), { tool: "dia_cdp", durationMs: 0, event: "timeout", recovered: true, recovery: "stale_cooldown", source: "memory", ageMs: 44_999 });
+  f.at(46_000); await f.read(shared); assert.equal(f.reads(), 3, "expired: probed again");
+  await f.read(shared); assert.equal(f.reads(), 3, "the failed probe starts a new cooldown");
+  f.at(61_000); f.fail(undefined);
+  assert.equal((await f.read(shared)).inventoryStale, false); assert.equal(f.reads(), 4);
+});
+
+test("a cooldown read's structured log line keeps its recovery kind and is no error", () => {
+  const lines = [];
+  logContext.run({ write: value => lines.push(safeLine(value)) }, () => logInventory({ tool: "dia_cdp", durationMs: 0, event: "timeout", recovered: true, recovery: "stale_cooldown", source: "shared_file", ageMs: 5 }));
+  assert.equal(lines[0].ok, true); assert.equal(lines[0].error, undefined);
+  assert.equal(lines[0].props.recovery, "stale_cooldown"); assert.equal(lines[0].props.source, "shared_file"); assert.equal(lines[0].props.ageMs, 5);
+});
+
+test("mutations, retries, guarded calls and reuse: false always read natively during a cooldown", async () => {
+  const f = cooldownFixture();
+  await f.read(); f.fail(timeout()); await f.read(shared); assert.equal(f.reads(), 2);
+  await assert.rejects(f.read()); assert.equal(f.reads(), 3);
+  await assert.rejects(f.read({ retry: true })); assert.equal(f.reads(), 5);
+  await assert.rejects(f.read({ allowStale: true, retry: true })); assert.equal(f.reads(), 7);
+  for (const call of [{ trackMutation: () => {} }, { mutationGuardFd: 3 }]) {
+    const before = f.reads();
+    await assert.rejects(inventoryCall.run(call, () => f.read(shared))); assert.equal(f.reads(), before + 1);
+  }
+  const before = f.reads();
+  assert.equal((await f.read({ allowStale: true, reuse: false })).inventoryStale, true); assert.equal(f.reads(), before + 1);
+  // Any native success ends the cooldown at once.
+  f.fail(undefined); await f.read(); const after = f.reads();
+  assert.equal((await f.read(shared)).inventoryStale, false); assert.equal(f.reads(), after + 1);
+});
+
+test("a window or tab change ends the cooldown for one probe", async () => {
+  const f = cooldownFixture(); await f.read(); f.fail(timeout()); await f.read(shared);
+  await f.read(shared); assert.equal(f.reads(), 2);
+  markInventoryChanged();
+  await f.read(shared); assert.equal(f.reads(), 3, "the snapshot cannot show the change");
+  await f.read(shared); assert.equal(f.reads(), 3, "that probe timed out too: cooling down again");
+});
+
+test("no cooldown without a usable snapshot, after a backwards clock, for other script errors, or when disabled", async () => {
+  const none = cooldownFixture(); none.fail(timeout());
+  await assert.rejects(none.read(shared)); await assert.rejects(none.read(shared)); assert.equal(none.reads(), 2);
+  const old = cooldownFixture({ staleMs: 5000 }); await old.read(); old.at(5000); old.fail(timeout());
+  await old.read(shared); old.at(6000); await assert.rejects(old.read(shared), /timed out/); assert.equal(old.reads(), 3);
+  const back = cooldownFixture(); await back.read(); back.at(9000); back.fail(timeout()); await back.read(shared);
+  back.at(8000); await back.read(shared); assert.equal(back.reads(), 3);
+  const script = cooldownFixture(); await script.read(); script.fail(new Error("Unable to read profile inventory through Dia scripting: JXA error"));
+  await script.read(shared); await script.read(shared); assert.equal(script.reads(), 3);
+  for (const timeoutCooldownMs of [0, -1, NaN, Infinity]) {
+    const off = cooldownFixture({ timeoutCooldownMs }); await off.read(); off.fail(timeout());
+    await off.read(shared); await off.read(shared); assert.equal(off.reads(), 3, String(timeoutCooldownMs));
+  }
+});
+
+test("DIA_INVENTORY_TIMEOUT_COOLDOWN_MS=0 disables the cooldown", async () => {
+  const saved = process.env.DIA_INVENTORY_TIMEOUT_COOLDOWN_MS; process.env.DIA_INVENTORY_TIMEOUT_COOLDOWN_MS = "0";
+  try {
+    const f = cooldownFixture(); await f.read(); f.fail(timeout());
+    await f.read(shared); await f.read(shared); assert.equal(f.reads(), 3);
+  } finally { if (saved === undefined) delete process.env.DIA_INVENTORY_TIMEOUT_COOLDOWN_MS; else process.env.DIA_INVENTORY_TIMEOUT_COOLDOWN_MS = saved; }
+});
+
+test("a read that succeeded while another was timing out proves Dia answers: no cooldown", async () => {
+  let time = 1000, hang; const reads = [];
+  const read = createInventoryReader({ hotMs: 0, file: null, now: () => time, log() {}, read: () => { reads.push(time); return hang ? new Promise((_, reject) => { hang = reject; }) : Promise.resolve(inventory); } });
+  await read(); hang = true; const slow = read(shared); await new Promise(resolve => setImmediate(resolve));
+  const fail = hang; hang = undefined; time = 5000; await read();
+  time = 26_000; fail(timeout()); await slow;
+  await read(shared); assert.deepEqual(reads, [1000, 1000, 5000, 26_000]);
 });

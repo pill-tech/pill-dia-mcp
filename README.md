@@ -107,6 +107,7 @@ Every call settles. DevTools HTTP 5 s, socket open 5 s, each DevTools command 30
 | `DIA_ENSURE_LOG` | `~/Library/Logs/pill-dia-mcp-debug.log` | Debug-mode launcher log |
 | `DIA_TOOL_TIMEOUT_MS` | `90000` | Whole-tool deadline |
 | `DIA_OSASCRIPT_TIMEOUT_MS` | `25000` | Deadline for each AppleScript call (at most 600000); a slow start under heavy load, an unresponsive Dia or an open Automation prompt end there |
+| `DIA_INVENTORY_TIMEOUT_COOLDOWN_MS` | `15000` | After an AppleScript scan times out, read-only tools answer from the last good scan for this long instead of each waiting for another timeout (`0` scans every time). Tools that change windows or tabs always scan |
 | `DIA_LIST_PAGE_BYTES` | `24000` | Page size budget for `detail: "full"` listings (at least 1000) |
 | `DIA_LIST_PAGE_REUSE_MS` | `60000` | A `detail: "full"` page asked for with a `cursor` reuses this server's latest native read while it is younger than this, instead of another AppleScript scan of every window and tab (at most 600000; `0` reads afresh for every page) |
 | `DIA_OWNER_ID` | `PILL_THREAD_ID`, else none | Names the conversation that owns this server's agent windows across server restarts (up to 256 characters; a longer one is ignored). Set it per conversation: one value shared by every server makes all conversations one owner |

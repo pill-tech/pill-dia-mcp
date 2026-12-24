@@ -243,7 +243,7 @@ test("a reused page never hides a failed first read: stale pages stay marked sta
   assert.match(third.inventory, /^stale \(16s\), AppleScript timed out$/, "every later page keeps it too");
   assert.equal(reads, 2);
   // Once a native read succeeds again, reused pages are no longer stale.
-  fail = false; clock += 1_000;
+  fail = false; clock += 13_000; // past the timeout's 15 s cooldown
   const fresh = (await run("dia_windows", { detail: "full" })).value;
   assert.equal(fresh.inventory, undefined);
   assert.equal(reads, 3);

@@ -412,7 +412,7 @@ export function safeLine(input, now = new Date(), { stamp = true } = {}) {
   if (['argument', 'registry', 'inventory', 'binding', 'native', 'global', 'unresolved'].includes(input.props?.profileSource)) props.profileSource = input.props.profileSource;
   if (['timeout', 'script_error', 'bulk_to_walk', 'slow_read'].includes(input.props?.event)) props.event = input.props.event;
   if (input.name === 'inventory.recovery') {
-    if (['stale', 'none', 'retry', 'cancelled'].includes(input.props?.recovery)) props.recovery = input.props.recovery;
+    if (['stale', 'stale_cooldown', 'none', 'retry', 'cancelled'].includes(input.props?.recovery)) props.recovery = input.props.recovery;
     if (['memory', 'shared_file'].includes(input.props?.source)) props.source = input.props.source;
     if (['no_snapshot', 'too_old'].includes(input.props?.reason)) props.reason = input.props.reason;
   }

@@ -9,6 +9,7 @@ import { createBridge } from "../src/server.js";
 import { CdpCommandNotSentError } from "../src/cdp.js";
 import { createInventoryReader } from "../src/inventory.js";
 import { entryAlive } from "../src/session-owner.js";
+import { changesInventory } from "../src/inventory-context.js";
 
 const seed = "about:blank#dia-agent-window-test";
 const page = (id, url, profileName = "Alpha") => ({ id, name: id, activeProfile: profileName, profiles: [{ name: profileName, tabs: [{ id: `${id}-tab`, url }] }] });
@@ -57,8 +58,9 @@ function bridge(t, { hotMs = 0 } = {}) {
         return { targetId: "seed-target" };
       },
       getBrowserTargets: async () => [...f.targets, ...(f.tabSeed ? [{ type: "page", targetId: "new-target", url: f.tabSeed }] : [])],
-      closeTarget: async id => { f.closedTargets.push(id); if (f.failClose) throw new Error("close failed"); f.targets = f.targets.filter(target => target.targetId !== id); if (f.liveTabOnSeedClose) f.inventory[0].profiles[0].tabs = [{ id: "live", url: "https://bank.test/" }];
-        else f.inventory = f.inventory.filter(window => window.id !== "agent"); return { success: true }; },
+      // Like the real one, a close counts as a window change even when it fails.
+      closeTarget: id => changesInventory(async () => { f.closedTargets.push(id); if (f.failClose) throw new Error("close failed"); f.targets = f.targets.filter(target => target.targetId !== id); if (f.liveTabOnSeedClose) f.inventory[0].profiles[0].tabs = [{ id: "live", url: "https://bank.test/" }];
+        else f.inventory = f.inventory.filter(window => window.id !== "agent"); return { success: true }; }),
       callTarget: async () => ({ currentIndex: 0, entries: [{ id: 1, url: f.tabSeed }] }),
       navigateTarget: async () => ({}), getVersion: async () => ({}), getBrowserContexts: async () => []
     }

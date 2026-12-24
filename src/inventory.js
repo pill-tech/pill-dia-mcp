@@ -26,7 +26,8 @@ export function inventoryNote(state) {
 
 export function createInventoryReader({ read = getDiaInventory, now = Date.now, wait = delay, log = logInventory,
   staleMs = Number(process.env.DIA_INVENTORY_STALE_MS) || 1_800_000,
-  hotMs = Number(process.env.DIA_INVENTORY_HOT_MS ?? 2000), file = inventorySnapshotFile() } = {}) {
+  hotMs = Number(process.env.DIA_INVENTORY_HOT_MS ?? 2000), file = inventorySnapshotFile(),
+  timeoutCooldownMs = Number(process.env.DIA_INVENTORY_TIMEOUT_COOLDOWN_MS ?? 15_000) } = {}) {
   const logFailure = (fields, error) => log({ ...fields, step: error?.step || 'read_inventory',
     errorClass: error?.errorClass || (isScriptTimeout(error) ? 'apple_event_timeout' : 'other'),
     causeErrorClass: error?.errorClass || (isScriptTimeout(error) ? 'apple_event_timeout' : 'other'),
@@ -42,6 +43,26 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
   // succeeds again. Hot reuse and evaluate's freshSnapshot reuse never carry it:
   // their callers (CDP page tools) must not see a sibling's failure as stale.
   let lastFailed;
+  // When a native read last timed out with none succeeding since it began. While
+  // Dia does not answer Apple Events, another read would only block for the whole
+  // osascript deadline and queue one more event, so for timeoutCooldownMs
+  // (DIA_INVENTORY_TIMEOUT_COOLDOWN_MS, 0 disables) a shareable read answers with
+  // the stale fallback at once. The next read after that probes Dia again, and so does
+  // the first one after a window or tab change here, which the snapshot cannot show.
+  let lastTimeoutAt, lastTimeoutEpoch;
+  const coolingDown = () => {
+    if (lastTimeoutAt === undefined || lastTimeoutEpoch !== inventoryEpoch() || !Number.isFinite(timeoutCooldownMs) || timeoutCooldownMs <= 0) return false;
+    const since = now() - lastTimeoutAt;
+    return since >= 0 && since < timeoutCooldownMs;
+  };
+  // The newest last-good snapshot, this process's or the shared file's, if young enough.
+  const usableSnapshot = () => {
+    const shared = loadInventorySnapshot(file);
+    if (shared && (!lastGood || shared.readAt > lastGood.readAt)) { lastGood = shared; source = 'shared_file'; }
+    if (!lastGood) return { reason: 'no_snapshot' };
+    const age = now() - lastGood.readAt;
+    return age < 0 || age >= staleMs ? { reason: 'too_old', ageMs: Math.max(0, age) } : { source, ageMs: age };
+  };
   // pageReuseMs: a listing page asked for with a cursor continues the snapshot its
   // first page read, so it may reuse this process's last fresh native read up to
   // that age instead of running another AppleScript scan of every window and tab
@@ -69,6 +90,7 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
       const freshResult = { inventory, readAt: snapshot.readAt, ...inventoryFallbackMetadata(result) };
       lastGood = snapshot;
       source = 'memory';
+      lastTimeoutAt = undefined;
       await saveInventorySnapshot(snapshot, file, now);
       throwIfCancelled();
       lastFresh = freshResult;
@@ -128,10 +150,21 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
         // The failed read's start, so a slow failure never marks a scan that began
         // after it stale, and never moves lastFailed back past a newer failure.
         if (isScriptError(error) && !(lastFailed?.at > readStarted)) lastFailed = { at: readStarted, timeout: isScriptTimeout(error) };
+        if (isScriptTimeout(error) && !(lastFresh?.readAt > readStarted)) { lastTimeoutAt = now(); lastTimeoutEpoch = inventoryEpoch(); }
         if (error.bulkFallback || /bulk_to_walk/.test(error.message)) logFailure({ tool, durationMs: now() - started, event: "bulk_to_walk", recovered: false }, error);
         return { error, durationMs: now() - started };
       }
     };
+    if (shareable && reuse && coolingDown()) {
+      throwIfCancelled();
+      const { reason, source, ageMs } = usableSnapshot();
+      if (!reason) {
+        log({ tool, durationMs: 0, event: 'timeout', recovered: true, recovery: 'stale_cooldown', source, ageMs });
+        const cooled = { inventory: lastGood.inventory, inventoryStale: true, inventoryAgeMs: ageMs, inventoryTimeout: true };
+        if (call) call.stale = cooled;
+        return cooled;
+      }
+    }
     const first = await attempt();
     // A stale page reuse sets the call's stale note; a later fresh native read
     // in the same call clears it.
@@ -145,13 +178,10 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
     let recovery = { recovery: 'none' };
     const stale = () => {
       if (!shareable || !isScriptError(first.error)) return null;
-      const shared = loadInventorySnapshot(file);
-      if (shared && (!lastGood || shared.readAt > lastGood.readAt)) { lastGood = shared; source = 'shared_file'; }
-      const age = lastGood ? now() - lastGood.readAt : Infinity;
-      if (!lastGood) { recovery.reason = 'no_snapshot'; return null; }
-      if (age < 0 || age >= staleMs) { recovery = { ...recovery, reason: 'too_old', ageMs: Math.max(0, age) }; return null; }
-      recovery = { recovery: 'stale', source, ageMs: age };
-      return { inventory: lastGood.inventory, inventoryStale: true, inventoryAgeMs: age, inventoryTimeout: isScriptTimeout(first.error) };
+      const snapshot = usableSnapshot();
+      recovery = { recovery: snapshot.reason ? 'none' : 'stale', ...snapshot };
+      if (snapshot.reason) return null;
+      return { inventory: lastGood.inventory, inventoryStale: true, inventoryAgeMs: snapshot.ageMs, inventoryTimeout: isScriptTimeout(first.error) };
     };
     const fallback = stale();
     if (retry && (isScriptTimeout(first.error) || isSkippedBulkIdentityRetry(first.error))) {
