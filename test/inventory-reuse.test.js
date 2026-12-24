@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInventoryReader, createMappedStateReader } from '../src/inventory.js';
-import { inventorySnapshot, saveInventorySnapshot } from '../src/inventory-snapshot.js';
+import { inventorySnapshot, loadInventorySnapshot, saveInventorySnapshot } from '../src/inventory-snapshot.js';
 import { logContext, safeLine } from '../src/toollog.js';
 import { inventoryEpoch, markInventoryChanged } from '../src/inventory-context.js';
 import { createMappedTab } from '../src/tabs.js';
@@ -114,6 +114,47 @@ test('an older read that finishes last does not hide a newer one', async () => {
   replies[2](native()); await pending;
   assert.equal(f.context.inventoryReuse.inventoryReuse, 'not_in_snapshot');
   assert.equal(read.freshSnapshot().inventory[0].profiles[0].tabs.length, 1, 'a read of the same epoch still replaces it');
+});
+
+// Reads whose replies the test sends, on a clock it sets.
+function ordered(t, { shared = false } = {}) {
+  const dir = fs.mkdtempSync(join(tmpdir(), 'dia-read-order-')); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = shared ? join(dir, 'snapshot.json') : null, replies = [], clock = { now: 1000 };
+  const read = createInventoryReader({ hotMs: 0, timeoutCooldownMs: 15_000, file, now: () => clock.now, log() {},
+    read: () => new Promise((resolve, reject) => replies.push({ resolve, reject })) });
+  return { file, replies, clock, read, timeout: () => Error('osascript timed out after 15000ms') };
+}
+const windows = count => Array.from({ length: count }, (_, index) => ({ id: String(index), profiles: [] }));
+
+for (const shared of [false, true]) test(`an older read that finishes last does not become the stale fallback${shared ? ', in memory or in the shared file' : ''}`, async t => {
+  const { file, replies, clock, read, timeout } = ordered(t, { shared });
+  const older = read(); markInventoryChanged(); const newer = read();
+  replies[1].resolve(windows(1)); await newer;
+  clock.now = 7000; // past the shared file's 5 s write limit
+  replies[0].resolve(windows(2));
+  assert.equal((await older).inventory.length, 2, 'its own caller still gets what it read');
+  if (shared) assert.deepEqual(loadInventorySnapshot(file).inventory, windows(1));
+  clock.now = 8000;
+  const failed = read({ allowStale: true }); replies[2].reject(timeout());
+  const { inventory, inventoryStale, inventoryAgeMs } = await failed;
+  assert.deepEqual({ inventory, inventoryStale, inventoryAgeMs }, { inventory: windows(1), inventoryStale: true, inventoryAgeMs: 7000 });
+  // A read of the same epoch still replaces it.
+  const same = read(); replies[3].resolve(windows(3)); await same;
+  const again = read({ allowStale: true }); replies[4].reject(timeout());
+  assert.equal((await again).inventory.length, 3);
+});
+
+test('an older read that finishes during a timed-out one still shows that Dia answers', async t => {
+  const { replies, clock, read, timeout } = ordered(t);
+  const older = read(); markInventoryChanged(); const newer = read();
+  replies[1].resolve(windows(1)); await newer;
+  clock.now = 3000; const failed = read({ allowStale: true });
+  clock.now = 10_000; replies[0].resolve(windows(2)); await older;
+  clock.now = 18_000; replies[2].reject(timeout());
+  assert.equal((await failed).inventory.length, 1);
+  const next = read({ allowStale: true });
+  assert.equal(replies.length, 4, 'no cooldown: the next read asks Dia');
+  replies[3].resolve(windows(4)); assert.equal((await next).inventoryStale, false);
 });
 
 test('createMappedTab dates its binding from the native create, before its target resolves', async () => {

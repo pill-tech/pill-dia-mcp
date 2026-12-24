@@ -32,7 +32,9 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
     errorClass: error?.errorClass || (isScriptTimeout(error) ? 'apple_event_timeout' : 'other'),
     causeErrorClass: error?.errorClass || (isScriptTimeout(error) ? 'apple_event_timeout' : 'other'),
     errorName: error?.name ?? null, errorCode: error?.code ?? null });
-  let lastGood;
+  // lastGoodEpoch: when this process's newest successful read began. It stays when
+  // another process's shared snapshot replaces lastGood.
+  let lastGood, lastGoodEpoch;
   let source = 'memory';
   // inFlightStarted: when the published read began, so a joiner dates a failure
   // by the read it joined rather than by its own later start.
@@ -50,7 +52,8 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
   // the stale fallback at once. The next read after that probes Dia again, and so does
   // the first one after a window or tab change here, which the snapshot cannot show, or
   // after another process's newer snapshot, which proves that Dia answers again.
-  let lastTimeoutAt, lastTimeoutEpoch;
+  // lastAnswerAt: when a native read here last succeeded, even one too old for lastGood.
+  let lastTimeoutAt, lastTimeoutEpoch, lastAnswerAt;
   const coolingDown = () => {
     if (lastTimeoutAt === undefined || lastTimeoutEpoch !== inventoryEpoch() || !Number.isFinite(timeoutCooldownMs) || timeoutCooldownMs <= 0) return false;
     const since = now() - lastTimeoutAt;
@@ -89,13 +92,18 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
       const durationMs = now() - started;
       const snapshot = inventorySnapshot(inventory, now());
       const freshResult = { inventory, readAt: snapshot.readAt, ...inventoryFallbackMetadata(result) };
-      lastGood = snapshot;
-      source = 'memory';
       lastTimeoutAt = undefined;
-      await saveInventorySnapshot(snapshot, file, now);
-      throwIfCancelled();
+      lastAnswerAt = snapshot.readAt;
       // A read that began before a change may finish after one that began since: it is
-      // still this call's answer, but must not hide the newer evidence.
+      // still this call's answer, but must not hide the newer evidence. Nor may the
+      // shared file get it: its later readAt would bring it back over lastGood.
+      if (lastGoodEpoch === undefined || epoch >= lastGoodEpoch) {
+        lastGood = snapshot;
+        lastGoodEpoch = epoch;
+        source = 'memory';
+        await saveInventorySnapshot(snapshot, file, now);
+        throwIfCancelled();
+      }
       if (!lastFresh || epoch >= lastFreshEpoch) {
         lastFresh = freshResult;
         lastFreshEpoch = epoch;
@@ -155,8 +163,8 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
         // The failed read's start, so a slow failure never marks a scan that began
         // after it stale, and never moves lastFailed back past a newer failure.
         if (isScriptError(error) && !(lastFailed?.at > readStarted)) lastFailed = { at: readStarted, timeout: isScriptTimeout(error) };
-        // lastGood, not lastFresh: a read that just succeeded sets that only once its snapshot is saved.
-        if (isScriptTimeout(error) && !(lastGood?.readAt > readStarted)) { lastTimeoutAt = now(); lastTimeoutEpoch = inventoryEpoch(); }
+        // Not lastFresh: a read that just succeeded sets that only once its snapshot is saved.
+        if (isScriptTimeout(error) && !(lastGood?.readAt > readStarted || lastAnswerAt > readStarted)) { lastTimeoutAt = now(); lastTimeoutEpoch = inventoryEpoch(); }
         if (error.bulkFallback || /bulk_to_walk/.test(error.message)) logFailure({ tool, durationMs: now() - started, event: "bulk_to_walk", recovered: false }, error);
         return { error, durationMs: now() - started };
       }
