@@ -94,8 +94,12 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
       lastTimeoutAt = undefined;
       await saveInventorySnapshot(snapshot, file, now);
       throwIfCancelled();
-      lastFresh = freshResult;
-      lastFreshEpoch = epoch;
+      // A read that began before a change may finish after one that began since: it is
+      // still this call's answer, but must not hide the newer evidence.
+      if (!lastFresh || epoch >= lastFreshEpoch) {
+        lastFresh = freshResult;
+        lastFreshEpoch = epoch;
+      }
       recordInventoryCounts(inventory);
       if (result.bulkFallback) log({ tool, durationMs, event: "bulk_to_walk", recovered: true });
       if (durationMs > 5000) log({ tool, durationMs, event: "slow_read", recovered: true });

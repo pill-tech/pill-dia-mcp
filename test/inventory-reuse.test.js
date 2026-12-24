@@ -94,6 +94,28 @@ for (const [name, setup] of [
   assert.equal(f.stats().reads, 2); assert.equal(f.stats().prunes, 1);
 });
 
+test('an older read that finishes last does not hide a newer one', async () => {
+  const f = fixture(), replies = [], started = () => new Promise(resolve => replies.push(resolve));
+  const read = createInventoryReader({ hotMs: 0, read: started, file: null, log() {} });
+  const reader = createMappedStateReader({ inventory: read, targets: async () => [target], bindings: f.bindings, observe() {}, prune() {} });
+  const lookup = () => logContext.run(f.context, () => reader.tabTarget(args, reuse));
+  const older = read(); created(f);
+  const newer = read(), epoch = inventoryEpoch();
+  assert.equal(replies.length, 2);
+  replies[1](withoutTab()); await newer;
+  replies[0]([...withoutTab(), { id: '789', profiles: [] }]);
+  assert.equal((await older).inventory.length, 2, 'its own caller still gets what it read');
+  assert.equal(read.freshSnapshot().inventoryEpoch, epoch);
+  assert.equal(read.freshSnapshot().inventory.length, 1);
+  // The newer read shows the tab gone from its window, so the lookup reads again.
+  const pending = lookup();
+  for (let turn = 0; turn < 20 && replies.length < 3; turn++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(replies.length, 3);
+  replies[2](native()); await pending;
+  assert.equal(f.context.inventoryReuse.inventoryReuse, 'not_in_snapshot');
+  assert.equal(read.freshSnapshot().inventory[0].profiles[0].tabs.length, 1, 'a read of the same epoch still replaces it');
+});
+
 test('createMappedTab dates its binding from the native create, before its target resolves', async () => {
   const f = fixture(); f.bindings.clear(); f.inventory(withoutTab());
   let seed, lookups = 0;
