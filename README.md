@@ -68,7 +68,7 @@ Both listing tools answer compactly by default, so a Dia with many windows and t
 
 The four read-only tools never launch, quit or restart Dia. If Dia is closed they say so (`Dia Browser is not running`). If Dia runs without debug mode, `dia_profiles` and `dia_windows` still list profiles, windows and tabs through AppleScript, with `cdp.reachable: false` and no context mappings, and `dia_page_state` and `dia_screenshot` return an error pointing to a Standard call or `pill-dia-mcp --ensure-debug`.
 
-Screenshots are written to a private folder under the system temporary directory (`$TMPDIR/pill-dia-XXXXXX/`, `0700`), each file `0600`; captures older than an hour are removed, and the folder goes when the server exits.
+Screenshots are written to a private folder (`pill-dia-XXXXXX/`, `0700`), each file `0600`; captures older than an hour are removed, and the folder goes when the server exits. On macOS it is under `~/Library/Caches/pill-dia-mcp/captures/`, elsewhere under the system temporary directory (`$TMPDIR`). `DIA_CAPTURE_DIR` puts it under a folder you choose.
 
 ### `dia_cdp` state
 
@@ -104,6 +104,7 @@ Every call settles. DevTools HTTP 5 s, socket open 5 s, each DevTools command 30
 | `DIA_AUTO_HEAL` | on | `0` never restarts Dia automatically |
 | `DIA_STATE_DIR` | `$XDG_STATE_HOME/pill-dia-mcp`, else `~/.local/state/pill-dia-mcp` | Window ownership, profile context, and cross-server focus intent markers |
 | `DIA_TOOL_LOG_DIR` | `<state>/logs` | Local structured tool logs; `off` disables them |
+| `DIA_CAPTURE_DIR` | `~/Library/Caches/pill-dia-mcp/captures` on macOS, else `$TMPDIR` | Folder that holds each server's private screenshot folder; `~/` is expanded. It is created if missing and made `0700` (your home and `~/Library/Caches` keep their modes). A symlink, a folder you don't own, or a sticky or world-writable one is refused |
 | `DIA_LOG_PROFILES` | empty | Comma-separated profile names logs may record; others are logged as `other` |
 | `DIA_ENSURE_LOG` | `~/Library/Logs/pill-dia-mcp-debug.log` | Debug-mode launcher log |
 | `DIA_TOOL_TIMEOUT_MS` | `90000` | Whole-tool deadline |

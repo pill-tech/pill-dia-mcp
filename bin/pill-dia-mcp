@@ -26,6 +26,8 @@ Environment:
   DIA_AUTO_HEAL=0    Never restart Dia in debug mode automatically
   DIA_STATE_DIR      State directory (default $XDG_STATE_HOME/pill-dia-mcp)
   DIA_TOOL_LOG_DIR   Tool log directory (default <state>/logs; "off" disables)
+  DIA_CAPTURE_DIR    Screenshot directory (default ~/Library/Caches/pill-dia-mcp/captures
+                     on macOS, else $TMPDIR)
   DIA_ENSURE_LOG     Debug-mode launcher log (default ~/Library/Logs/pill-dia-mcp-debug.log)
 `;
 

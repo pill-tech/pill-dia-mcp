@@ -81,7 +81,7 @@ export function captureDir() {
   currentBase = found;
   const now = Date.now();
   pruneSiblings(base, now);
-  // Versions up to 0.1.10 kept captures under TMPDIR on macOS too.
+  // Versions up to 0.1.11 kept captures under TMPDIR on macOS too.
   if (process.platform === 'darwin' && !sameFolder(tmpdir(), base)) pruneSiblings(tmpdir(), now);
   current = mkdtempSync(join(base, CAPTURE_PREFIX));
   chmodSync(current, 0o700);
