@@ -498,9 +498,17 @@ const createAgentWindow = createAgentWindowFactory({ readInventory, readRegistry
   closeDiaWindow, createWindowTarget, closeTarget, getBrowserTargets, getWindowForTarget, resolvePendingWindows, registerWindow, registerPendingWindow, unregisterPendingWindow, unregisterWindow,
   findSeedWindows, observeTargets: cdp.observeWindowTargets || (cdp.createWindowTarget ? undefined : cdpDefaults.observeWindowTargets) });
 
-async function createAgentTab({ profileName, url, label, keepOpen, excludeWindowIds, onNativeCreated }) {
+// Records a tab this call just created in an agent window. The create itself proves
+// where the tab is, so this needs no native inventory read.
+async function recordCreatedTab(windowId, profileName, { tabId, targetId }) {
+  const endRegistry = startWindowPhase('registryWrite');
+  try { await touchWindow(windowId, [{ id: windowId, profiles: [{ name: profileName, tabs: [{ id: tabId }] }] }], { tabId, targetId }); }
+  finally { endRegistry(); }
+}
+
+async function createAgentTab({ profileName, url, label, keepOpen, excludeWindowIds, initialInventory, onNativeCreated }) {
   // newWindow is a dia_tab_create phase only; dia_window_create times these steps itself.
-  const window = await windowPhase('newWindow', () => createAgentWindow({ profileName, label, keepOpen, excludeWindowIds }));
+  const window = await windowPhase('newWindow', () => createAgentWindow({ profileName, label, keepOpen, excludeWindowIds, initialInventory }));
   let succeeded = false;
   try {
     throwIfCancelled();
@@ -508,9 +516,7 @@ async function createAgentTab({ profileName, url, label, keepOpen, excludeWindow
     const tab = await createMappedTab(profileName, url, { windowId: window.windowId, onNativeCreated, create: (profile, seed) => { assertWindowNotClosing(window.windowId, readRegistry()); return createDiaTab(profile, seed, window.windowId); } });
     throwIfCancelled();
     succeeded = true;
-    const endRegistry = startWindowPhase('registryWrite');
-    try { await touchWindow(window.windowId, [{ id: window.windowId, profiles: [{ name: profileName, tabs: [{ id: tab.tabId }] }] }], { tabId: tab.tabId, targetId: tab.targetId }); }
-    finally { endRegistry(); }
+    await recordCreatedTab(window.windowId, profileName, tab);
     return { window, tab };
   } catch (error) {
     if (error instanceof tabsDefaults.TabNavigationError) {
@@ -817,7 +823,8 @@ async function closeAgentWindow({ windowId, force = false, acknowledgeNavigation
 
 
 loggedServer.tool("dia_tab_create", "Create a new Dia tab in a selected profile. By default the tab goes into this session's agent window for that profile (created behind the user's windows if needed), never into the user's window. Pass windowId to target a specific agent window, or target:\"main\" only when the user explicitly wants the tab in their own window.", { profileName: z.string().min(1), url: z.string().url().default("about:blank"), windowId: z.string().min(1).optional(), target: z.enum(["agent", "main"]).default("agent").describe("agent (default): this session's agent window; main: the user's own window (foregrounds Dia and may change its selected profile)") }, async ({ profileName, url, windowId, target }) => safely(async () => {
-  const inventory = (await windowPhase('inventoryWait', () => readInventory({ retry: true }))).inventory;
+  const initialState = await windowPhase('inventoryWait', () => readInventory({ retry: true }));
+  const { inventory } = initialState;
   const endLookup = startWindowPhase('profileLookup');
   const { registry, targets } = await windowRegistry(inventory);
   let recovered;
@@ -828,7 +835,7 @@ loggedServer.tool("dia_tab_create", "Create a new Dia tab in a selected profile.
       endLookup();
       setLogTabRef({ tabSeen: false, tabAgeBucket: 'never_seen', tabAgeSource: 'new_window' });
       const { result: created, focusRestored } = await keepFocus(async onNativeCreated => {
-        return createAgentTab({ profileName, url, label: "", onNativeCreated });
+        return createAgentTab({ profileName, url, label: "", initialInventory: isPreparedInventory(initialState) ? inventory : undefined, onNativeCreated });
       });
       return { windowId: created.window.windowId, ...created.tab, agentWindow: true, newWindow: true, focusRestored };
     }
@@ -858,7 +865,8 @@ loggedServer.tool("dia_tab_create", "Create a new Dia tab in a selected profile.
     const entry = registry.find(entry => entry.windowId === windowId);
     recovered ||= windowPhase('profileLookup', () => claimRecoveredWindow(entry.profileName, inventory.filter(window => window.id === windowId), { read: readRegistry, register: registerWindow }));
     const { result, focusRestored } = await keepFocus(run);
-    await windowPhase('inventoryRefresh', async () => touchWindow(windowId, (await readInventory({ retry: true })).inventory, { tabId: result.tabId, targetId: result.targetId }));
+    // The wake above already holds this window's lease; only the new tab is left to record.
+    await recordCreatedTab(windowId, profileName, result);
     if (recovered) await windowPhase('seedClose', () => closeRecoveredSeed(recovered, { targets: getBrowserTargets, closeTarget }).catch(() => {}));
     return { windowId, ...result, agentWindow: true, newWindow: false, focusRestored };
   }
@@ -875,22 +883,29 @@ loggedServer.tool("dia_tab_recreate", "Explicitly replace a hung or unwakeable s
 }, async args => safely(() => recreateTab(args, {
   targets: getBrowserTargets, inventory: readInventorySource, readRegistry, classify: classifyWindows, bindings: tabBindings,
   getWindowForTarget, assertNotClosing: assertWindowNotClosing, closeTarget: (id, options) => closeTargetViaBrowser(id, { ...options, waitForDestroyed: true }),
-  create: async ({ profileName, url, keepOpen, label, oldWindowId }) => {
-    const inventory = (await withinCall(readInventorySource({ retry: true, allowStale: false }))).inventory;
+  create: async ({ profileName, url, keepOpen, label, oldWindowId, initialInventory }) => {
+    let inventory = initialInventory;
+    if (!Array.isArray(inventory)) {
+      const state = await withinCall(readInventorySource({ retry: true, allowStale: false }));
+      if (!isPreparedInventory(state)) throw new Error('Fresh inventory is required to place the replacement tab');
+      inventory = state.inventory;
+    }
     const registry = readRegistry();
     const own = classifyWindows(inventory, registry).filter(window => window.owner === 'this_session' && window.id !== oldWindowId);
     // A hung renderer can also wedge sibling tabs. Prefer another own window,
     // or create one, so the old window can be retired after verification.
     const existing = sessionWindowFor(profileName, own, registry, owner.pid, readRegistry, undefined, { alive: sweepOptions.alive || pidAlive, dir: sweepOptions.dir || windowsDefaults.WINDOW_STATE_DIR, now: (sweepOptions.now || Date.now)(), logicalGraceMs: sweepOptions.logicalGraceMs });
     if (!existing) {
-      const { result } = await keepFocus(onNativeCreated => createAgentTab({ profileName, url, keepOpen, label, excludeWindowIds: [oldWindowId], onNativeCreated }));
+      const { result } = await keepFocus(onNativeCreated => createAgentTab({ profileName, url, keepOpen, label, excludeWindowIds: [oldWindowId], initialInventory: inventory, onNativeCreated }));
       return { ...result.tab, windowId: result.window.windowId, keepOpen };
     }
     assertWindowNotClosing(existing.windowId, readRegistry());
     if (keepOpen && !existing.keepOpen) registerWindow(existing.windowId, { ...existing, keepOpen: true });
+    // Wake and lease an idle-frozen sibling window before the new tab goes into it.
+    await touchWindow(existing.windowId, inventory);
     const { result } = await keepFocus(onNativeCreated => createMappedTab(profileName, url, { windowId: existing.windowId, onNativeCreated,
       create: (profile, seed) => { assertWindowNotClosing(existing.windowId, readRegistry()); return createDiaTab(profile, seed, existing.windowId); } }));
-    await touchWindow(existing.windowId, (await readInventory({ retry: true })).inventory, { tabId: result.tabId, targetId: result.targetId });
+    await recordCreatedTab(existing.windowId, profileName, result);
     return { ...result, windowId: existing.windowId, keepOpen: keepOpen || Boolean(existing.keepOpen) };
   },
   check: async replacement => {

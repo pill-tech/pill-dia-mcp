@@ -96,7 +96,7 @@ export async function recreateTab(args, { targets, inventory, readRegistry, clas
     try {
       props.outcome = 'new_failed';
       replacement = await phase('create', () => create({ profileName: entry.profileName, url: old.url,
-        keepOpen: Boolean(entry.keepOpen), label: args.label || '', oldWindowId: entry.windowId }));
+        keepOpen: Boolean(entry.keepOpen), label: args.label || '', oldWindowId: entry.windowId, initialInventory: native }));
       Object.assign(ids, { targetId: replacement.targetId, tabId: replacement.tabId, windowId: replacement.windowId });
       setLogTarget({ targetId: replacement.targetId });
       await phase('check', () => check(replacement));

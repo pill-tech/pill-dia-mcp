@@ -1,11 +1,15 @@
 // Each native inventory read is a full AppleScript bulk_read (up to three with the
 // timeout retry). These tests count them per tool call: dia_tab_execute and
-// dia_tab_close read once, and bound-tab CDP tools reuse a fresh snapshot.
+// dia_tab_close read once, bound-tab CDP tools reuse a fresh snapshot, and the
+// create tools reuse the one they decided with.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { rmSync } from 'node:fs';
+import { fstatSync, openSync, rmSync } from 'node:fs';
+import { createAgentWindowFactory } from '../src/agent-window.js';
 import { createBridge } from '../src/server.js';
 import { createInventoryReader } from '../src/inventory.js';
+import { logContext, safeLine } from '../src/toollog.js';
+import * as windows from '../src/windows.js';
 import { isolatedSweep, isolatedLifecycle } from './sweep-fixture.js';
 
 const URL_A = 'https://example.test/a';
@@ -133,4 +137,172 @@ test('dia_page_state with breakHang keeps a fresh native read even with a fresh 
   await f.run('dia_page_state', { breakHang: true });
   assert.equal(f.reads(), 2);
   assert.ok(f.options.at(-1)?.retry === true && f.options.at(-1)?.allowStale === false, 'a mutation read');
+});
+
+// The create tools against a small stand-in Dia: native windows, CDP targets and a
+// real on-disk registry. events keeps the order of reads, leases, wakes and creates.
+const nativeWindow = (id, url) => ({ id, activeProfile: 'Alpha', activeTabId: `${id}-tab`, profiles: [{ name: 'Alpha', index: 1, tabs: [{ id: `${id}-tab`, url }] }] });
+const CHROMIUM_IDS = { user: 1, agent: 2, sibling: 3, orphan: 4, created: 5 };
+
+function createFixture(t, { agents = [], sweep = async () => [] } = {}) {
+  const sweepOptions = isolatedSweep(), { dir } = sweepOptions;
+  const handlers = new Map(), rows = [], events = [], baselines = [];
+  let inventory = [nativeWindow('user', 'https://user.test/')], leaseFd, leaseHeld = false;
+  let targets = [{ type: 'page', targetId: 'user-target', url: 'https://user.test/', browserContextId: 'context', window: 'user' }];
+  const addWindow = (id, url) => {
+    inventory.push(nativeWindow(id, url));
+    targets.push({ type: 'page', targetId: `${id}-target`, url, browserContextId: 'context', window: id });
+  };
+  const registry = {
+    readRegistry: () => windows.readRegistry(dir),
+    registerWindow: (id, value) => windows.registerWindow(id, { ...value, dir }),
+    registerPendingWindow: (seed, value) => { baselines.push(value.beforeWindowIds); return windows.registerPendingWindow(seed, { ...value, dir }); },
+    unregisterWindow: id => windows.unregisterWindow(id, dir),
+    unregisterPendingWindow: seed => windows.unregisterPendingWindow(seed, dir)
+  };
+  for (const id of agents) {
+    addWindow(id, `https://${id}.test/`);
+    windows.updateWindowLifecycle(registry.registerWindow(id, { profileName: 'Alpha' }), { lastUsedAt: Date.now(), lifecycleTargets: [{ tabId: `${id}-tab`, targetId: `${id}-target` }] }, dir);
+  }
+  const closeWindow = async id => { inventory = inventory.filter(window => window.id !== id); targets = targets.filter(target => target.window !== id); };
+  const bridge = createBridge({ server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) }, logger: row => rows.push(safeLine(row)),
+    sweepOptions, tabs: { tabBindings: new Map() }, windows: { ...registry, sweepAgentWindows: sweep },
+    lifecycleOptions: { acquire: async () => { events.push('lease'); return leaseFd = openSync('/dev/null', 'r'); } },
+    readInventory: async () => { events.push('read'); return { inventory: structuredClone(inventory) }; },
+    dia: { frontmostApp: async () => null, closeDiaWindow: closeWindow,
+      findDiaSeedWindows: async () => ({ stable: true, windows: structuredClone(inventory) }),
+      createDiaTab: async (_profile, seed, windowId) => {
+        events.push('tab');
+        try { leaseHeld = leaseFd !== undefined && fstatSync(leaseFd).isCharacterDevice(); } catch { leaseHeld = false; }
+        inventory.find(window => window.id === windowId).profiles[0].tabs.push({ id: 'new-tab', url: seed });
+        targets.push({ type: 'page', targetId: 'new-target', url: seed, browserContextId: 'context', window: windowId });
+        return { tabId: 'new-tab' };
+      } },
+    cdp: { getBrowserTargets: async () => structuredClone(targets), getTargets: async () => targets,
+      getWindowForTarget: async id => ({ windowId: CHROMIUM_IDS[targets.find(target => target.targetId === id).window], bounds: { windowState: 'normal' } }),
+      createWindowTarget: async seed => { events.push('seed'); addWindow('created', seed); return { targetId: 'created-target' }; },
+      closeTarget: async id => {
+        targets = targets.filter(target => target.targetId !== id);
+        for (const window of inventory) for (const profile of window.profiles) profile.tabs = profile.tabs.filter(tab => `${tab.id.replace(/-tab$/, '')}-target` !== id);
+        return { success: true };
+      },
+      navigateTarget: async (target, url) => { targets.find(row => row.targetId === target.targetId).url = url; return {}; },
+      callBrowser: async (_method, { targetId }) => ({ targetInfo: { type: 'page', attached: true, url: targets.find(target => target.targetId === targetId).url } }),
+      callTarget: async (target, method, params) => {
+        if (method === 'Page.getNavigationHistory') return { currentIndex: 0, entries: [{ id: 1, url: target.url, transitionType: 'typed' }] };
+        if (method === 'Page.setWebLifecycleState') { events.push(`wake ${target.targetId}`); return {}; }
+        assert.equal(method, 'Runtime.evaluate');
+        return { result: { value: params.expression === '1' ? 1 : params.expression === 'document.visibilityState' ? 'visible' : true } };
+      } } });
+  t.after(() => bridge.stopSweeps());
+  return { events, baselines, reads: () => events.filter(event => event === 'read').length, leaseHeld: () => leaseHeld,
+    freeze: id => windows.updateWindowLifecycle(registry.readRegistry().find(entry => entry.windowId === id),
+      { frozen: { at: Date.now(), windowId: CHROMIUM_IDS[id], targetIds: [`${id}-target`] } }, dir),
+    addWindow, entry: id => registry.readRegistry().find(entry => !entry.pending && entry.windowId === id),
+    run: async (name, args) => {
+      const result = await handlers.get(name)(args);
+      assert.equal(result.isError, undefined, result.content[0].text);
+      return { ...JSON.parse(result.content[0].text), props: rows.find(row => row.name === 'tool.call' && row.props.tool === name).props };
+    } };
+}
+const NEW_TAB = { tabId: 'new-tab', targetId: 'new-target' };
+const recorded = (f, id) => f.entry(id).lifecycleTargets.filter(ref => ref.tabId === 'new-tab');
+
+for (const explicit of [false, true]) test(`dia_tab_create in an existing agent window reads native inventory once (windowId ${explicit ? 'given' : 'left out'})`, async t => {
+  const f = createFixture(t, { agents: ['agent'] });
+  const result = await f.run('dia_tab_create', { profileName: 'Alpha', url: URL_A, target: 'agent', ...(explicit ? { windowId: 'agent' } : {}) });
+  assert.equal(result.windowId, 'agent'); assert.equal(result.newWindow, false);
+  assert.deepEqual(f.events, ['read', 'lease', 'tab']);
+  assert.equal(f.leaseHeld(), true);
+  assert.deepEqual(recorded(f, 'agent'), [NEW_TAB]);
+  assert.ok(f.entry('agent').lifecycleTargets.some(ref => ref.targetId === 'agent-target'), 'the older tab stays recorded');
+  assert.equal(result.props.phaseMs.inventoryRefresh, 0);
+  assert.ok(result.props.phaseMs.registryWrite >= 0);
+});
+
+test('dia_tab_create wakes a frozen agent window from its single read before adding the tab', async t => {
+  const f = createFixture(t, { agents: ['agent'] });
+  f.freeze('agent');
+  await f.run('dia_tab_create', { profileName: 'Alpha', url: URL_A, target: 'agent' });
+  assert.deepEqual(f.events, ['read', 'lease', 'wake agent-target', 'tab']);
+  assert.equal(f.entry('agent').frozen, null);
+  assert.deepEqual(recorded(f, 'agent'), [NEW_TAB]);
+});
+
+test('dia_tab_create in a new agent window makes the seed from its single read', async t => {
+  const f = createFixture(t);
+  const result = await f.run('dia_tab_create', { profileName: 'Alpha', url: URL_A, target: 'agent' });
+  assert.equal(result.windowId, 'created'); assert.equal(result.newWindow, true);
+  assert.deepEqual(f.events, ['read', 'seed', 'tab', 'lease']);
+  assert.deepEqual(f.baselines[0], ['user']);
+  assert.deepEqual(recorded(f, 'created'), [NEW_TAB]);
+});
+
+for (const outcome of ['closes a window', 'fails']) test(`dia_tab_create still reads again before the seed when the sweep ${outcome}`, async t => {
+  const f = createFixture(t, { sweep: async ({ close }) => {
+    if (outcome === 'fails') throw Error('sweep failed');
+    await close('orphan'); return ['orphan'];
+  } });
+  f.addWindow('orphan', 'https://orphan.test/');
+  await f.run('dia_tab_create', { profileName: 'Alpha', url: URL_A, target: 'agent' });
+  assert.deepEqual(f.events, ['read', 'read', 'seed', 'tab', 'lease']);
+  assert.deepEqual(f.baselines[0], outcome === 'fails' ? ['user', 'orphan'] : ['user'], 'the baseline is the read after the sweep');
+});
+
+test('dia_window_create still makes and counts its own read', async t => {
+  const f = createFixture(t);
+  const result = await f.run('dia_window_create', { profileName: 'Alpha', url: URL_A });
+  assert.equal(result.windowId, 'created');
+  assert.deepEqual(f.events, ['read', 'seed', 'tab', 'lease']);
+  assert.equal(result.props.inventoryReads, 1);
+  assert.equal(result.props.sweepChanged, false);
+});
+
+test('dia_tab_recreate wakes and leases a frozen sibling window from the read that resolved the old tab', async t => {
+  const f = createFixture(t, { agents: ['agent', 'sibling'] });
+  f.freeze('sibling');
+  const result = await f.run('dia_tab_recreate', { targetId: 'agent-target', closeOld: false });
+  assert.equal(result.newWindowId, 'sibling');
+  assert.deepEqual(f.events, ['read', 'lease', 'wake sibling-target', 'tab']);
+  assert.equal(f.leaseHeld(), true, 'the freezer cannot take the window while the tab is created');
+  assert.equal(f.entry('sibling').frozen, null);
+  assert.deepEqual(recorded(f, 'sibling'), [NEW_TAB]);
+});
+
+// This tool skips the sweep, so nothing proves the first read still holds: the
+// safety read before the seed stays, and is the only one besides the resolving read.
+test('dia_tab_recreate in a new agent window reads only to resolve the old tab and to confirm the baseline', async t => {
+  const f = createFixture(t, { agents: ['agent'] });
+  const result = await f.run('dia_tab_recreate', { targetId: 'agent-target', closeOld: false });
+  assert.equal(result.newWindowId, 'created');
+  assert.deepEqual(f.events, ['read', 'read', 'seed', 'tab', 'lease']);
+  assert.deepEqual(recorded(f, 'created'), [NEW_TAB]);
+});
+
+test('a lost seed retries from a fresh read, never from the inventory the caller passed', async t => {
+  const { dir } = isolatedSweep();
+  const user = nativeWindow('user', 'https://user.test/'), events = [], baselines = [];
+  let inventory = [user], targets = [{ type: 'page', targetId: 'user-target', url: 'https://user.test/', browserContextId: 'context' }], creates = 0;
+  const create = createAgentWindowFactory({ attempts: 1,
+    readInventory: async () => { events.push('read'); return { inventory: structuredClone(inventory) }; },
+    readRegistry: () => windows.readRegistry(dir), sweepAgentWindows: async () => ({ closed: [], changed: false, complete: true }),
+    registerWindow: (id, value) => windows.registerWindow(id, { ...value, dir }), unregisterWindow: id => windows.unregisterWindow(id, dir),
+    registerPendingWindow: (seed, value) => {
+      if (!baselines.some(row => row.seed === seed)) baselines.push({ seed, ids: value.beforeWindowIds });
+      return windows.registerPendingWindow(seed, { ...value, dir });
+    },
+    unregisterPendingWindow: seed => windows.unregisterPendingWindow(seed, dir),
+    getBrowserTargets: async () => targets, getWindowForTarget: async () => ({ windowId: 1 }), closeTarget: async () => ({ success: true }),
+    createWindowTarget: async seed => {
+      events.push('seed');
+      if (++creates === 1) inventory = [...inventory, { id: 'lost', profiles: [{ name: 'Alpha', tabs: [] }] }];
+      else { inventory = [...inventory, nativeWindow('created', seed)]; targets = [...targets, { type: 'page', targetId: 'seed-2', url: seed, browserContextId: 'context' }]; }
+      return { targetId: `seed-${creates}` };
+    },
+    // The user opens another window while the lost one is cleaned up.
+    closeDiaWindow: async id => { inventory = [...inventory.filter(window => window.id !== id), nativeWindow('opened-later', 'https://later.test/')]; } });
+  const result = await logContext.run({ write() {} }, () => create({ profileName: 'Alpha', initialInventory: [user] }));
+  assert.equal(result.windowId, 'created'); assert.equal(creates, 2);
+  assert.equal(events[0], 'seed', 'the first attempt used the inventory it was given');
+  assert.deepEqual(baselines.map(row => row.ids), [['user'], ['user', 'opened-later']]);
 });

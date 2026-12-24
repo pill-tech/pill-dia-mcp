@@ -25,7 +25,7 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
     return result;
   };
   const recover = entry => recoverPendingCreation(entry, { readInventory, readRegistry, getBrowserTargets, registerWindow: registerRecovered, registerPendingWindow, unregisterWindow, closeDiaWindow, closeTarget, getWindowForTarget });
-  return async function createAgentWindow({ profileName, label = "", keepOpen = false, retry = 0, excludeWindowIds = [] }) {
+  return async function createAgentWindow({ profileName, label = "", keepOpen = false, retry = 0, excludeWindowIds = [], initialInventory }) {
     const diagnostics = { profile: profileName, attempts: 0, pollMs: 0, inventoryReadMinMs: 0, inventoryReadMaxMs: 0, beforeWindows: 0, beforeTabs: 0, afterWindows: 0, afterTabs: 0, matchMethod: "none", cleanup: "not_needed", polls: [] };
     const ids = {};
     return observed("windows", "window.create", async () => {
@@ -33,8 +33,13 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
         const rows = inventory.flatMap(window => window.profiles.filter(profile => profile.name === profileName).map(profile => ({ window, profile })));
         return { windows: rows.length, tabs: new Set(rows.flatMap(row => row.profile.tabs.map(tab => tab.id))).size };
       };
-      countWindowInventoryRead();
-      let { inventory } = await windowPhase('inventoryWait', () => withinCall(readInventory({ retry: true })));
+      // initialInventory is the fresh native read this same tool call already made;
+      // the checks after the sweep below still decide whether it can be the baseline.
+      let inventory = initialInventory;
+      if (!Array.isArray(inventory)) {
+        countWindowInventoryRead();
+        ({ inventory } = await windowPhase('inventoryWait', () => withinCall(readInventory({ retry: true }))));
+      }
       throwIfCancelled();
       const before = counts(inventory);
       Object.assign(diagnostics, { beforeWindows: before.windows, beforeTabs: before.tabs, afterWindows: before.windows, afterTabs: before.tabs });
@@ -285,6 +290,7 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
               if (recovery.state === 'closed') {
                 creation.resource.disposed = true;
                 diagnostics.cleanup = 'closed';
+                // No initialInventory: that baseline predates the lost window.
                 if (retry === 0) return createAgentWindow({ profileName, label, keepOpen, retry: 1, excludeWindowIds });
                 throw new Error('Dia lost the seed twice. Both empty agent windows were closed; nothing was retained. The next create can start a fresh window.');
               }

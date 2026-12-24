@@ -136,7 +136,7 @@ for (const [tool, existing, windowId] of routes) for (const [name, errorText, th
     assert.deepEqual(f.closedTargets, existing ? [] : ["seed-target"]);
     assert.equal(f.windowCreates, existing ? 0 : 1);
     assert.equal(f.navigations, 1);
-    assert.equal(f.inventoryReads, tool === "dia_window_create" ? 2 : existing ? 1 : 3);
+    assert.equal(f.inventoryReads, existing ? 1 : 2);
     assert.equal(f.targetReads, existing ? 1 : 4);
     assert.deepEqual(f.bindings.get("created"), { tabId: "created", profileName: "Charlie", targetId: "created-target", browserContextId: "default", windowId: "agent" });
     const [entry] = f.readRegistry();
