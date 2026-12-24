@@ -1,6 +1,6 @@
 {
   "name": "pill-dia-mcp",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "description": "MCP server for Dia Browser: logged-in profiles, tabs and background agent windows on macOS",
   "license": "MIT",
   "type": "module",
