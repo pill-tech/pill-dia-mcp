@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, chownSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { captureBaseDir } from '../src/capture-dir.js';
+import { captureBaseDir, CAPTURE_MARKER } from '../src/capture-dir.js';
 
 const module = new URL('../src/capture-dir.js', import.meta.url).href;
 
@@ -14,7 +14,7 @@ test('captures go to a private folder under DIA_CAPTURE_DIR, 0700 with 0600 file
   const out = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', `
     import { statSync, existsSync, utimesSync, readdirSync } from 'node:fs';
     import { dirname } from 'node:path';
-    const { writeCapture, pruneCaptures, CAPTURE_MAX_FILES } = await import(${JSON.stringify(module)});
+    const { writeCapture, CAPTURE_MARKER, CAPTURE_MAX_FILES } = await import(${JSON.stringify(module)});
     const first = await writeCapture(Buffer.from('png'), 'png');
     const dir = dirname(first);
     const old = Date.now() / 1000 - 7200;
@@ -24,7 +24,7 @@ test('captures go to a private folder under DIA_CAPTURE_DIR, 0700 with 0600 file
     const paths = [];
     for (let i = 0; i < CAPTURE_MAX_FILES + 5; i++) paths.push(await writeCapture(Buffer.from('x'), 'jpeg'));
     console.log(JSON.stringify({ dir, dirMode: statSync(dir).mode & 0o777, fileMode,
-      firstGone, count: readdirSync(dir).length, max: CAPTURE_MAX_FILES }));
+      firstGone, count: readdirSync(dir).filter(name => name !== CAPTURE_MARKER).length, max: CAPTURE_MAX_FILES }));
   `], { env: { ...process.env, DIA_CAPTURE_DIR: temp }, encoding: 'utf8' }));
   assert.ok(out.dir.startsWith(join(temp, 'pill-dia-')), out.dir);
   assert.equal(out.dirMode, 0o700);
@@ -84,6 +84,7 @@ test('a symlink planted while the capture folder is recreated is refused, never 
 const PILL_TMPDIR = join(homedir(), '.pill/node/integrations/profiles/dia/personal/tmp');
 const CAPTURE = '0b0e7a52-3c1d-4f6a-9b8e-5d2c7f1a6e43.png';
 const mode = path => statSync(path).mode & 0o777;
+const mark = (...dirs) => { for (const dir of dirs) writeFileSync(join(dir, CAPTURE_MARKER), ''); };
 const age = (...paths) => { const old = Date.now() / 1000 - 7200; for (const path of paths) utimesSync(path, old, old); };
 
 function sandbox(t) {
@@ -225,13 +226,58 @@ test('pruning folders of killed servers removes an old one but never follows a p
   const stale = join(base, 'pill-dia-Stale1'), fresh = join(base, 'pill-dia-Fresh1'), link = join(base, 'pill-dia-Link01');
   for (const dir of [base, target, stale, fresh]) mkdirSync(dir);
   for (const dir of [target, stale, fresh]) writeFileSync(join(dir, CAPTURE), 'png');
+  mark(target, stale, fresh);
   symlinkSync(target, link);
   age(target, stale);
   run(temp, `console.log(JSON.stringify({ error: await attempt() }));`, { env: { DIA_CAPTURE_DIR: base } });
   assert.deepEqual(readdirSync(base).sort(), ['pill-dia-Fresh1', 'pill-dia-Link01']);
   assert.ok(lstatSync(link).isSymbolicLink());
-  assert.deepEqual(readdirSync(target), [CAPTURE]);
-  assert.deepEqual(readdirSync(fresh), [CAPTURE]);
+  assert.deepEqual(readdirSync(target).sort(), [CAPTURE_MARKER, CAPTURE]);
+  assert.deepEqual(readdirSync(fresh).sort(), [CAPTURE_MARKER, CAPTURE]);
+});
+
+test('pruning leaves a folder that only looks like a capture folder, unless it holds a real marker', t => {
+  const temp = sandbox(t), base = join(temp, 'shots'), elsewhere = join(temp, 'elsewhere');
+  const folders = Object.fromEntries(['backup', 'Linked', 'Folder', 'Marked'].map(name => [name, join(base, `pill-dia-${name}`)]));
+  for (const dir of Object.values(folders)) { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, CAPTURE), 'png'); }
+  writeFileSync(elsewhere, '');
+  symlinkSync(elsewhere, join(folders.Linked, CAPTURE_MARKER));
+  mkdirSync(join(folders.Folder, CAPTURE_MARKER));
+  mark(folders.Marked);
+  age(...Object.values(folders));
+  assert.equal(run(temp, `console.log(JSON.stringify(await attempt()));`, { env: { DIA_CAPTURE_DIR: '~/shots' } }), null);
+  assert.deepEqual(readdirSync(base).sort(), ['pill-dia-Folder', 'pill-dia-Linked', 'pill-dia-backup']);
+  for (const name of ['backup', 'Linked', 'Folder']) assert.ok(existsSync(join(folders[name], CAPTURE)), name);
+  assert.ok(existsSync(elsewhere));
+});
+
+test('another user\'s marker does not count', { skip: process.getuid() !== 0 && 'needs root to give a file away' }, t => {
+  const temp = sandbox(t), base = join(temp, 'shots'), dir = join(base, 'pill-dia-Theirs');
+  mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, CAPTURE), 'png'); mark(dir);
+  chownSync(join(dir, CAPTURE_MARKER), 12345, 12345);
+  age(dir);
+  assert.equal(run(temp, `console.log(JSON.stringify(await attempt()));`, { env: { DIA_CAPTURE_DIR: '~/shots' } }), null);
+  assert.deepEqual(readdirSync(dir).sort(), [CAPTURE_MARKER, CAPTURE]);
+});
+
+test('every capture folder is marked, keeps its marker, and is pruned after its server is killed', t => {
+  const temp = sandbox(t), base = join(temp, 'captures'), env = { DIA_CAPTURE_DIR: base };
+  const out = run(temp, `
+    const { CAPTURE_MARKER } = await import(${JSON.stringify(module)});
+    const dir = dirname(await writeCapture(Buffer.from('x'), 'png')), marker = join(dir, CAPTURE_MARKER), seen = [];
+    const look = () => { const st = fs.lstatSync(marker); seen.push([st.isFile(), st.mode & 0o777, st.size]); };
+    look();
+    fs.utimesSync(marker, 1, 1); await attempt(); look(); // older than any capture may get
+    fs.rmSync(marker); await attempt(); look(); // a temp cleaner took it
+    fs.rmSync(dir, { recursive: true }); await attempt(); look(); // a sibling pruned the idle folder
+    console.log(JSON.stringify({ dir, seen }));
+    process.reallyExit(0); // as if killed: no exit handler
+  `, { env });
+  assert.deepEqual(out.seen, Array(4).fill([true, 0o600, 0]));
+  assert.deepEqual(readdirSync(base).map(name => join(base, name)), [out.dir], 'no exit handler ran');
+  age(out.dir);
+  assert.equal(run(temp, `console.log(JSON.stringify(await attempt()));`, { env }), null);
+  assert.deepEqual(readdirSync(base), []);
 });
 
 test('pruning never deletes a neighbouring folder or anything that is not a capture', t => {
@@ -241,12 +287,13 @@ test('pruning never deletes a neighbouring folder or anything that is not a capt
   for (const path of [join(checkout, 'package.json'), join(checkout, CAPTURE), join(named, CAPTURE), join(mixed, CAPTURE), join(mixed, 'notes.txt'), join(nested, 'inner', CAPTURE), outside]) writeFileSync(path, 'x');
   const linked = '1b0e7a52-3c1d-4f6a-9b8e-5d2c7f1a6e43.png';
   symlinkSync(outside, join(mixed, linked));
+  mark(checkout, mixed, named, nested); // even with a marker
   age(checkout, mixed, named, nested);
   assert.equal(run(temp, `console.log(JSON.stringify(await attempt()));`, { env: { DIA_CAPTURE_DIR: '~/src' } }), null);
   assert.deepEqual(readdirSync(base).sort(), ['pill-dia-AbCd12', 'pill-dia-Nested', 'pill-dia-backup-2026', 'pill-dia-mcp']);
-  assert.deepEqual(readdirSync(checkout).sort(), [CAPTURE, 'package.json']);
-  assert.deepEqual(readdirSync(named), [CAPTURE]);
-  assert.deepEqual(readdirSync(mixed).sort(), [linked, 'notes.txt'], 'only the old capture goes');
+  assert.deepEqual(readdirSync(checkout).sort(), [CAPTURE_MARKER, CAPTURE, 'package.json']);
+  assert.deepEqual(readdirSync(named).sort(), [CAPTURE_MARKER, CAPTURE]);
+  assert.deepEqual(readdirSync(mixed).sort(), [CAPTURE_MARKER, linked, 'notes.txt'], 'only the old capture goes');
   assert.deepEqual(readdirSync(join(nested, 'inner')), [CAPTURE]);
   assert.ok(existsSync(outside));
 });
