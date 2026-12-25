@@ -1,0 +1,149 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { checkWorkflow, parseWorkflow } from '../scripts/check-workflows.mjs';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const read = name => readFileSync(path.join(root, '.github/workflows', name), 'utf8');
+const ci = read('ci.yml');
+const release = read('release.yml');
+const SHA = 'a'.repeat(40);
+
+/** `text` with one replacement, which must be there to replace. */
+function edit(text, from, to) {
+  assert.ok(text.includes(from), `fixture has ${from}`);
+  return text.replace(from, () => to);
+}
+
+function scratch(t) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'check-workflows-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test("this repository's workflows keep every rule", () => {
+  assert.deepEqual(checkWorkflow(ci, 'ci.yml'), []);
+  assert.deepEqual(checkWorkflow(release, 'release.yml'), []);
+});
+
+const breaks = [
+  ['a tag instead of a SHA', /not pinned to a commit SHA/, edit(ci, /actions\/checkout@\w+/.exec(ci)[0], 'actions/checkout@v7')],
+  ['a short SHA', /not pinned to a commit SHA/, edit(ci, /actions\/checkout@\w+/.exec(ci)[0], 'actions/checkout@3d3c42e')],
+  ['a local action', /not pinned to a commit SHA/, edit(ci, /actions\/upload-artifact@\w+/.exec(ci)[0], './.github/actions/up')],
+  ['a Docker action', /not pinned to a commit SHA/, edit(ci, /actions\/upload-artifact@\w+/.exec(ci)[0], 'docker://alpine:3')],
+  ['checkout with no inputs', /persist-credentials/, edit(ci, '        with:\n          persist-credentials: false\n', '')],
+  ['checkout keeping credentials', /persist-credentials/, edit(ci, 'persist-credentials: false', 'persist-credentials: true')],
+  ['checkout in other letter case', /persist-credentials/, edit(edit(ci, 'actions/checkout', 'Actions/Checkout'), 'persist-credentials: false', 'fetch-depth: 1')],
+  ['persist-credentials only in a comment', /persist-credentials/, edit(ci, 'persist-credentials: false', 'fetch-depth: 1 # persist-credentials: false')],
+  ['a job with no timeout', /job smoke: no literal `timeout-minutes`/, edit(ci, '    runs-on: ${{ matrix.os }}\n    timeout-minutes: 15\n', '    runs-on: ${{ matrix.os }}\n')],
+  ['a computed timeout', /timeout-minutes/, edit(ci, 'timeout-minutes: 15', 'timeout-minutes: ${{ matrix.node }}')],
+  ['no top-level permissions', /top-level `permissions`/, edit(ci, 'permissions:\n  contents: read\n', '')],
+  ['write-all', /top-level `permissions`/, edit(ci, 'permissions:\n  contents: read\n', 'permissions: write-all\n')],
+  ['a second top-level permission', /top-level `permissions`/, edit(ci, '  contents: read\n', '  contents: read\n  id-token: write\n')],
+  ['a job widening permissions in CI', /`permissions` wider/, edit(ci, '    timeout-minutes: 15\n', '    timeout-minutes: 15\n    permissions:\n      contents: write\n')],
+  ['pull_request_target', /trigger `pull_request_target`/, edit(ci, '  pull_request:\n', '  pull_request_target:\n')],
+  ['pull_request_target in a list', /trigger `pull_request_target`/, edit(ci, 'on:\n  push:\n    branches: [main]\n  pull_request:\n  workflow_dispatch:\n', 'on: [push, "pull_request_target"]\n')],
+  ['workflow_run', /trigger `workflow_run`/, edit(ci, '  workflow_dispatch:\n', '  workflow_run:\n    workflows: [Release]\n')],
+  ['an expression in a one-line run', /inside `run`/, edit(ci, 'run: npm test', 'run: echo ${{ github.head_ref }}')],
+  ['an expression in a block run', /inside `run`/, edit(ci, 'run: npm test', 'run: |\n          echo ok\n\n          echo "${{ github.head_ref }}"')],
+  ['a floating runner', /`ubuntu-latest` is not/, edit(ci, 'runs-on: ubuntu-24.04', 'runs-on: ubuntu-latest')],
+  ['a floating runner in the matrix', /`macos-latest` is not/, edit(ci, 'macos-15', 'macos-latest')],
+  ['a floating runner in a matrix include', /`macos-latest` is not/, edit(ci, '        node: [20, 22]\n', '        node: [20, 22]\n        include:\n          - os: macos-latest\n            node: 24\n')],
+  ['a runner from another expression', /is not a pinned/, edit(ci, 'runs-on: ${{ matrix.os }}', 'runs-on: ${{ vars.RUNNER }}')],
+  ['the cache action', /cache action/, edit(ci, /actions\/upload-artifact@\w+/.exec(ci)[0], `actions/cache/restore@${SHA}`)],
+  ['the npm cache', /cache input `cache`/, edit(ci, 'package-manager-cache: false', 'package-manager-cache: false\n          cache: npm')],
+  ["setup-node's own default cache", /package-manager-cache/, edit(ci, '          package-manager-cache: false\n', '')],
+  ['a key in other letter case', /not lower case/, edit(ci, '    timeout-minutes: 15\n', '    timeout-minutes: 15\n    Permissions: write-all\n')],
+  // Valid YAML the reader doesn't handle must fail, never pass unread.
+  ['a quoted key', /can't be read: line \d+/, edit(ci, '      - run: npm test', '      - "run": npm test')],
+  ['a flow map', /can't be read: line \d+/, edit(ci, 'permissions:\n  contents: read\n', 'permissions: {contents: read}\n')],
+  ['an anchor', /can't be read: line \d+/, edit(ci, 'run: npm test', 'run: &t npm test')],
+  ['an escaped string', /can't be read: line \d+/, edit(ci, 'run: npm test', 'run: "echo $\\x7b{ github.head_ref }}"')],
+  ['a value over two lines', /can't be read: line \d+/, edit(ci, 'run: npm test', 'run: npm\n          test')],
+  ['a key twice', /can't be read: line \d+: duplicate key/, edit(ci, 'run: npm test', 'run: npm test\n        run: npm test')],
+  ['a second document', /can't be read: line \d+/, `${ci}---\n${ci}`],
+  ['a hidden line break', /can't be read: line \d+/, edit(ci, 'run: npm test', 'run: npm test #\u0085')],
+  ['nothing', /can't be read: empty/, '# only a comment\n']
+];
+for (const [what, expected, text] of breaks) {
+  test(`refuses ${what}`, () => assert.match(checkWorkflow(text, 'ci.yml').join('\n'), expected));
+}
+
+test('release.yml may write contents and nothing else', () => {
+  const wider = edit(release, '      contents: write\n', '      contents: write\n      packages: write\n');
+  assert.match(checkWorkflow(wider, 'release.yml').join('\n'), /`permissions` wider/);
+  assert.match(checkWorkflow(release, 'other.yml').join('\n'), /`permissions` wider/);
+});
+
+test('reads block scalars, comments and lists as YAML does', () => {
+  const parsed = parseWorkflow("a: b#c # note\nlist:\n- 'it''s'\n- k: v\n  n: >-\n    one\n\n    two # kept\n  m: [x, \"y\"]\nempty:\n");
+  assert.equal(parsed.get('a'), 'b#c');
+  assert.equal(parsed.get('empty'), null);
+  const [text, entry] = parsed.get('list');
+  assert.equal(text, "it's");
+  assert.deepEqual([...entry], [['k', 'v'], ['n', 'one\n\ntwo # kept'], ['m', ['x', 'y']]]);
+});
+
+test('the command fails on a broken folder, an empty one, and through a symlink', t => {
+  const dir = scratch(t);
+  const run = (...args) => spawnSync('bash', args, { encoding: 'utf8' });
+  const script = path.join(root, 'scripts/check-workflows.sh');
+  assert.equal(run(script).status, 0);
+  assert.equal(run(script, dir).status, 1, 'no workflows');
+  writeFileSync(path.join(dir, 'ci.yaml'), edit(ci, 'ubuntu-24.04', 'ubuntu-latest'));
+  assert.equal(run(script, dir).status, 1);
+  symlinkSync(root, path.join(dir, 'linked'));
+  const linked = run(path.join(dir, 'linked/scripts/check-workflows.sh'), dir);
+  assert.equal(linked.status, 1);
+  assert.match(linked.stderr, /ubuntu-latest/);
+});
+
+test('a release needs its tagged commit on main', t => {
+  const steps = parseWorkflow(release).get('jobs').get('release').get('steps');
+  assert.equal(steps[0].get('with').get('fetch-depth'), '0');
+  const guard = steps[1].get('run');
+  assert.match(guard, /merge-base --is-ancestor/, 'before any repository code runs');
+
+  const dir = scratch(t);
+  const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args],
+    { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const origin = path.join(dir, 'origin');
+  mkdirSync(origin);
+  git(origin, 'init', '-q', '-b', 'main');
+  const commit = message => git(origin, 'commit', '-q', '--allow-empty', '-m', message);
+  commit('one');
+  git(origin, 'tag', 'v1');
+  git(origin, 'tag', '-a', 'v1-annotated', '-m', 'v1');
+  commit('two');
+  git(origin, 'tag', 'v2');
+  git(origin, 'checkout', '-q', '-b', 'side', 'v1');
+  commit('unmerged');
+  git(origin, 'tag', 'v3');
+  git(origin, 'checkout', '-q', '--orphan', 'other');
+  commit('unrelated');
+  git(origin, 'tag', 'v4');
+
+  // What actions/checkout does on a tag push: every branch and tag, then the tag detached.
+  const pushTag = (tag, ...refspecs) => {
+    const clone = mkdtempSync(path.join(dir, 'clone-'));
+    git(clone, 'init', '-q');
+    git(clone, 'fetch', '-q', origin, '+refs/tags/*:refs/tags/*', ...refspecs);
+    git(clone, 'checkout', '-q', '--detach', `refs/tags/${tag}`);
+    // GitHub's own shell for a `run` with no `shell`.
+    return spawnSync('bash', ['-e', '-c', guard], { cwd: clone, encoding: 'utf8', env: { ...process.env, GITHUB_REF_NAME: tag } });
+  };
+  const branches = '+refs/heads/*:refs/remotes/origin/*';
+  for (const tag of ['v1', 'v1-annotated', 'v2']) assert.equal(pushTag(tag, branches).status, 0, `${tag} is on main`);
+  for (const tag of ['v3', 'v4']) {
+    const refused = pushTag(tag, branches);
+    assert.equal(refused.status, 1, `${tag} is not on main`);
+    assert.match(refused.stdout, new RegExp(`${tag} is not on main`));
+  }
+  const unfetched = pushTag('v1');
+  assert.equal(unfetched.status, 1, 'no origin/main to check against');
+  assert.match(unfetched.stdout, /was not fetched/);
+});

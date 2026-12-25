@@ -9,19 +9,32 @@ permissions:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # all of main, for the next step
+      - name: Tagged commit is on main
+        run: |
+          if ! main="$(git rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}')"; then
+            echo "::error::origin/main was not fetched, so the tag can't be checked against it"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD "$main"; then
+            echo "::error::$GITHUB_REF_NAME is not on main, so it can't be released"
+            exit 1
+          fi
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+          package-manager-cache: false
       - name: Tag matches package.json
         run: test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
-      - run: npm ci
+      - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run check
       - run: npm run check:strings
       - run: npm test
