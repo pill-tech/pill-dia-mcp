@@ -41,6 +41,7 @@ const breaks = [
   ['persist-credentials only in a comment', /persist-credentials/, edit(ci, 'persist-credentials: false', 'fetch-depth: 1 # persist-credentials: false')],
   ['a job with no timeout', /job smoke: no literal `timeout-minutes`/, edit(ci, '    runs-on: ${{ matrix.os }}\n    timeout-minutes: 15\n', '    runs-on: ${{ matrix.os }}\n')],
   ['a computed timeout', /timeout-minutes/, edit(ci, 'timeout-minutes: 15', 'timeout-minutes: ${{ matrix.node }}')],
+  ['a timeout over an hour', /from 1 to 60/, edit(ci, 'timeout-minutes: 15', 'timeout-minutes: 61')],
   ['no top-level permissions', /top-level `permissions`/, edit(ci, 'permissions:\n  contents: read\n', '')],
   ['write-all', /top-level `permissions`/, edit(ci, 'permissions:\n  contents: read\n', 'permissions: write-all\n')],
   ['a second top-level permission', /top-level `permissions`/, edit(ci, '  contents: read\n', '  contents: read\n  id-token: write\n')],
@@ -50,12 +51,35 @@ const breaks = [
   ['workflow_run', /trigger `workflow_run`/, edit(ci, '  workflow_dispatch:\n', '  workflow_run:\n    workflows: [Release]\n')],
   ['an expression in a one-line run', /inside `run`/, edit(ci, 'run: npm test', 'run: echo ${{ github.head_ref }}')],
   ['an expression in a block run', /inside `run`/, edit(ci, 'run: npm test', 'run: |\n          echo ok\n\n          echo "${{ github.head_ref }}"')],
+  ['an expression in a step shell', /inside `shell`/, edit(ci, 'run: npm test', 'run: npm test\n        shell: ${{ github.head_ref }}')],
+  ['an expression in a default shell', /inside `shell`/, edit(ci, '    timeout-minutes: 15\n', '    timeout-minutes: 15\n    defaults:\n      run:\n        shell: ${{ github.head_ref }}\n')],
   ['a floating runner', /`ubuntu-latest` is not/, edit(ci, 'runs-on: ubuntu-24.04', 'runs-on: ubuntu-latest')],
   ['a floating runner in the matrix', /`macos-latest` is not/, edit(ci, 'macos-15', 'macos-latest')],
   ['a floating runner in a matrix include', /`macos-latest` is not/, edit(ci, '        node: [20, 22]\n', '        node: [20, 22]\n        include:\n          - os: macos-latest\n            node: 24\n')],
+  ['a floating runner in an Include', /matrix: key `Include` is not lower case/, edit(ci, '        node: [20, 22]\n', '        node: [20, 22]\n        Include:\n          - os: ubuntu-latest\n            node: 24\n')],
+  ['a floating runner under OS in an include', /include: key `OS` is not lower case/, edit(ci, '        node: [20, 22]\n', '        node: [20, 22]\n        include:\n          - OS: ubuntu-latest\n            node: 24\n')],
+  ['a floating runner under OS in the matrix', /matrix: key `OS` is not lower case/, edit(ci, '        node: [20, 22]\n', '        node: [20, 22]\n        OS: [ubuntu-latest]\n')],
+  ['a Matrix', /strategy: key `Matrix` is not lower case/, edit(ci, '      matrix:\n', '      Matrix:\n')],
+  ['a trigger in other letter case', /on: key `Push` is not lower case/, edit(ci, '  push:\n', '  Push:\n')],
+  ['a permission in other letter case', /permissions: key `Contents` is not lower case/, edit(ci, '    timeout-minutes: 15\n', '    timeout-minutes: 15\n    permissions:\n      Contents: read\n')],
   ['a runner from another expression', /is not a pinned/, edit(ci, 'runs-on: ${{ matrix.os }}', 'runs-on: ${{ vars.RUNNER }}')],
-  ['the cache action', /cache action/, edit(ci, /actions\/upload-artifact@\w+/.exec(ci)[0], `actions/cache/restore@${SHA}`)],
-  ['the npm cache', /cache input `cache`/, edit(ci, 'package-manager-cache: false', 'package-manager-cache: false\n          cache: npm')],
+  // GitHub reads each of these as the action without the extra path parts.
+  ...['actions/checkout/.', 'actions/checkout/./', 'actions/checkout/', 'actions/checkout//', 'actions/checkout//.', 'actions//checkout',
+    'actions/checkout/sub/..', 'actions/./checkout', '../checkout'].map(name =>
+    [`checkout written as ${name}`, /not pinned to a commit SHA/, edit(edit(ci, 'actions/checkout@', `${name}@`), 'persist-credentials: false', 'fetch-depth: 1')]),
+  ...['actions/setup-node/.', 'actions/setup-node/sub/..'].map(name =>
+    [`setup-node written as ${name}`, /not pinned to a commit SHA/, edit(edit(ci, 'actions/setup-node@', `${name}@`), '          package-manager-cache: false\n', '')]),
+  ['a folder inside a reviewed action', /`actions\/checkout\/sub` is not a reviewed action/, edit(ci, 'actions/checkout@', 'actions/checkout/sub@')],
+  // Unreviewed actions, most of which cache unless told not to.
+  ...['actions/cache/restore', 'actions/setup-go', 'actions/github-script', 'astral-sh/setup-uv', 'docker/setup-buildx-action',
+    'docker/setup-qemu-action', 'oven-sh/setup-bun'].map(name =>
+    [`the unreviewed ${name}`, /is not a reviewed action/, edit(ci, 'run: npm test', `uses: ${name}@${SHA}`)]),
+  ["sccache's GitHub cache for a workflow", /SCCACHE_GHA_ENABLED/, edit(ci, 'jobs:\n', 'env:\n  SCCACHE_GHA_ENABLED: "true"\n\njobs:\n')],
+  ["sccache's GitHub cache for a job", /SCCACHE_GHA_ENABLED/, edit(ci, '    timeout-minutes: 15\n', '    timeout-minutes: 15\n    env:\n      SCCACHE_GHA_ENABLED: on\n')],
+  ["sccache's GitHub cache for a step", /SCCACHE_GHA_ENABLED/, edit(ci, 'run: npm test', 'run: npm test\n        env:\n          SCCACHE_GHA_ENABLED: 1')],
+  ["sccache's GitHub cache set by a script", /SCCACHE_GHA_ENABLED/, edit(ci, 'run: npm test', 'run: echo SCCACHE_GHA_ENABLED=true >> "$GITHUB_ENV"')],
+  ['an env from an expression', /`env` is not a mapping/, edit(ci, 'run: npm test', 'run: npm test\n        env: ${{ fromJSON(vars.ENV) }}')],
+  ['the npm cache', /setup-node with `cache`/, edit(ci, 'package-manager-cache: false', 'package-manager-cache: false\n          cache: npm')],
   ["setup-node's own default cache", /package-manager-cache/, edit(ci, '          package-manager-cache: false\n', '')],
   ['a key in other letter case', /not lower case/, edit(ci, '    timeout-minutes: 15\n', '    timeout-minutes: 15\n    Permissions: write-all\n')],
   // Valid YAML the reader doesn't handle must fail, never pass unread.
@@ -67,6 +91,10 @@ const breaks = [
   ['a key twice', /can't be read: line \d+: duplicate key/, edit(ci, 'run: npm test', 'run: npm test\n        run: npm test')],
   ['a second document', /can't be read: line \d+/, `${ci}---\n${ci}`],
   ['a hidden line break', /can't be read: line \d+/, edit(ci, 'run: npm test', 'run: npm test #\u0085')],
+  // YAML keeps these spaces in the key, so the input that matters stays unset.
+  ...['\u00a0', '\u1680', '\u2003', '\u202f', '\u3000'].map(space =>
+    [`U+${space.charCodeAt(0).toString(16).padStart(4, '0')} as indentation`, /can't be read: line \d+: .*Unicode space/,
+      edit(ci, '          persist-credentials: false', `         ${space}persist-credentials: false`)]),
   ['nothing', /can't be read: empty/, '# only a comment\n']
 ];
 for (const [what, expected, text] of breaks) {
@@ -76,7 +104,15 @@ for (const [what, expected, text] of breaks) {
 test('release.yml may write contents and nothing else', () => {
   const wider = edit(release, '      contents: write\n', '      contents: write\n      packages: write\n');
   assert.match(checkWorkflow(wider, 'release.yml').join('\n'), /`permissions` wider/);
-  assert.match(checkWorkflow(release, 'other.yml').join('\n'), /`permissions` wider/);
+  for (const name of ['other.yml', 'release.yaml']) assert.match(checkWorkflow(release, name).join('\n'), /`permissions` wider/);
+});
+
+test('release.yml may write contents only while tag pushes alone start it', () => {
+  const on = 'on:\n  push:\n    tags: ["v*"]\n';
+  for (const other of [
+    `${on}  pull_request:\n`, `${on}  workflow_dispatch:\n`, `${on}    branches: [main]\n`,
+    'on:\n  push:\n', 'on:\n  push:\n    tags: []\n', 'on: push\n', 'on: [push]\n', 'on:\n  pull_request:\n'
+  ]) assert.match(checkWorkflow(edit(release, on, other), 'release.yml').join('\n'), /`permissions` wider/, other);
 });
 
 test('reads block scalars, comments and lists as YAML does', () => {

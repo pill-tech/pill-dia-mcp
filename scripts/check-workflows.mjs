@@ -7,13 +7,15 @@
 //
 // Rules, for every workflow:
 //   - top-level `permissions` is exactly `contents: read`; a job may widen it only in
-//     release.yml, and only to `contents: write`
+//     release.yml while that runs on tag pushes alone, and only to `contents: write`
 //   - no `pull_request_target` or `workflow_run` trigger
-//   - every job has a literal `timeout-minutes` and a versioned GitHub runner, never `*-latest`
-//   - every `uses` is owner/repo pinned to a 40-character commit SHA
-//   - every actions/checkout sets `persist-credentials: false`
-//   - no `${{ }}` inside `run`
-//   - no GitHub Actions cache, including the one setup-node may turn on by itself
+//   - every job has a literal `timeout-minutes` of at most 60 and a versioned GitHub runner,
+//     never `*-latest`
+//   - every `uses` is one of the reviewed ACTIONS below, pinned to a 40-character commit SHA
+//     and with the inputs listed there (`persist-credentials: false` for actions/checkout)
+//   - no `${{ }}` inside `run` or `shell`
+//   - no GitHub Actions cache: many actions turn one on by default, so an action is refused
+//     until its own cache rules are added to ACTIONS; sccache's GitHub backend is refused too
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { isMainModule } from '../src/main-module.js';
@@ -23,9 +25,10 @@ const EXPRESSION = '${{';
 
 /** Parses the YAML subset above into Maps, arrays and strings (null for an empty value). */
 export function parseWorkflow(text) {
-  // Anything but a plain newline that YAML may count as a line break would hide lines from us.
-  const odd = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029\ufeff]/.exec(text);
-  if (odd) throw new Error(`line ${text.slice(0, odd.index).split('\n').length}: tab or control character`);
+  // Only a space and a plain newline may lay a file out. YAML may count others as line breaks,
+  // and JavaScript trims Unicode spaces that YAML keeps as part of a key.
+  const odd = /[^\S \n]|[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.exec(text);
+  if (odd) throw new Error(`line ${text.slice(0, odd.index).split('\n').length}: tab, control character or Unicode space`);
   const lines = text.split('\n');
   let at = 0;
 
@@ -127,13 +130,56 @@ export function parseWorkflow(text) {
 }
 
 const PINNED_RUNNER = /^(?:ubuntu-\d+\.\d+|macos-\d+|windows-\d+)(?:-(?:arm|intel|large|xlarge))?$/;
-const PINNED_ACTION = /^[\w.-]+\/[\w.-]+(?:\/[\w./-]+)?@[0-9a-f]{40}$/;
+// Path parts are never empty, `.` or `..`: GitHub resolves those to the action without them.
+const PINNED_ACTION = /^(?!\.{1,2}\/)[\w.-]+(?:\/(?!\.{1,2}[/@])[\w.-]+)+@[0-9a-f]{40}$/;
 const BANNED_TRIGGERS = ['pull_request_target', 'workflow_run'];
-const isMap = value => value instanceof Map;
+const SCCACHE = 'SCCACHE_GHA_ENABLED';
 
-/** GitHub's own keys are lower case; `Permissions` would otherwise slip past the rules below. */
+/** The reviewed actions: inputs each must set, and inputs it must not have. */
+const ACTIONS = new Map([
+  ['actions/checkout', { needs: { 'persist-credentials': 'false' } }],
+  ['actions/setup-node', { needs: { 'package-manager-cache': 'false' }, refuses: ['cache'] }],
+  ['actions/upload-artifact', {}],
+  ['actions/download-artifact', {}]
+]);
+
+const isMap = value => value instanceof Map;
+const hasExpression = value => typeof value === 'string' && value.includes(EXPRESSION);
+
+/** The keys read here are lower case; GitHub may match `Permissions` or a matrix `OS` anyway. */
 function checkKeys(map, where, report) {
   for (const key of map.keys()) if (key !== key.toLowerCase()) report(`${where}: key \`${key}\` is not lower case`);
+}
+
+/** The mapping under `key`, its own keys checked; empty when there is none. */
+function section(owner, key, where, report) {
+  if (!owner.has(key)) return new Map();
+  const found = owner.get(key);
+  if (!isMap(found)) {
+    report(`${where}: \`${key}\` is not a mapping`);
+    return new Map();
+  }
+  checkKeys(found, `${where} ${key}`, report);
+  return found;
+}
+
+/** What a workflow and a job both may set for their steps. */
+function checkShared(owner, where, report) {
+  const run = section(section(owner, 'defaults', where, report), 'run', `${where} defaults`, report);
+  if (hasExpression(run.get('shell'))) report(`${where}: \`\${{ }}\` inside \`shell\``);
+  checkEnv(owner, where, report);
+}
+
+/** Variable names keep their case; an `env` from an expression could hold any of them. */
+function checkEnv(owner, where, report) {
+  if (owner.has('env') && !isMap(owner.get('env'))) report(`${where}: \`env\` is not a mapping`);
+}
+
+/** Whether a key or value anywhere in `node` names `word`, in any letter case. */
+function names(node, word) {
+  if (typeof node === 'string') return node.toUpperCase().includes(word);
+  if (isMap(node)) return [...node].some(([key, value]) => names(key, word) || names(value, word));
+  return Array.isArray(node) && node.some(value => names(value, word));
 }
 
 function triggers(on) {
@@ -142,62 +188,69 @@ function triggers(on) {
   return isMap(on) ? [...on.keys()] : [];
 }
 
+/** Whether pushing a tag is the only thing that starts the workflow. */
+function onlyTagPushes(on) {
+  const push = isMap(on) && on.size === 1 ? on.get('push') : null;
+  const tags = isMap(push) && push.size === 1 ? push.get('tags') : null;
+  return Array.isArray(tags) && tags.length > 0;
+}
+
 /** The runner names a job may get: its `runs-on`, or every matrix value it stands for. */
-function runners(job) {
+function runners(job, where, report) {
+  const matrix = section(section(job, 'strategy', where, report), 'matrix', `${where} strategy`, report);
+  const include = matrix.get('include') ?? [];
+  const rows = Array.isArray(include) && include.every(isMap) ? include : null;
+  rows?.forEach(row => checkKeys(row, `${where} matrix include`, report));
+
   const runsOn = job.get('runs-on');
   const key = /^\$\{\{ *matrix\.([\w-]+) *\}\}$/.exec(runsOn)?.[1];
-  if (!key) return [runsOn];
-  const strategy = job.get('strategy');
-  const matrix = isMap(strategy) ? strategy.get('matrix') : null;
-  if (!isMap(matrix)) return [runsOn];
-  const include = matrix.get('include') ?? [];
-  if (!Array.isArray(include) || !include.every(isMap)) return [runsOn];
-  const names = [matrix.get(key) ?? [], ...include.filter(row => row.has(key)).map(row => row.get(key))].flat();
-  return names.length ? names : [runsOn];
+  if (!key || !rows) return [runsOn];
+  const found = [matrix.get(key) ?? [], ...rows.filter(row => row.has(key)).map(row => row.get(key))].flat();
+  return found.length ? found : [runsOn];
 }
 
 function checkStep(step, where, report) {
   if (!isMap(step)) return report(`${where}: not a mapping`);
   checkKeys(step, where, report);
+  checkEnv(step, where, report);
   const run = step.get('run');
   const uses = step.get('uses');
   if ((typeof run === 'string') === (typeof uses === 'string')) return report(`${where}: needs one of \`run\` or \`uses\``);
   if (typeof run === 'string') {
-    if (run.includes(EXPRESSION)) report(`${where}: \`\${{ }}\` inside \`run\`; pass it through \`env\``);
+    if (hasExpression(run)) report(`${where}: \`\${{ }}\` inside \`run\`; pass it through \`env\``);
+    if (hasExpression(step.get('shell'))) report(`${where}: \`\${{ }}\` inside \`shell\``);
     return;
   }
-  const inputs = step.get('with') ?? new Map();
-  if (!isMap(inputs)) return report(`${where}: \`with\` is not a mapping`);
   if (!PINNED_ACTION.test(uses)) report(`${where}: \`uses: ${uses}\` is not pinned to a commit SHA`);
   // GitHub reads action names and inputs in any letter case.
   const action = uses.split('@')[0].toLowerCase();
+  const rules = ACTIONS.get(action);
+  if (!rules) return report(`${where}: \`${action}\` is not a reviewed action; add it to ACTIONS with its cache rules`);
+  const inputs = step.get('with') ?? new Map();
+  if (!isMap(inputs)) return report(`${where}: \`with\` is not a mapping`);
   const input = new Map([...inputs].map(([name, value]) => [name.toLowerCase(), value]));
   if (input.size !== inputs.size) report(`${where}: the same input twice in different letter case`);
-  if (action === 'actions/checkout' && input.get('persist-credentials') !== 'false') {
-    report(`${where}: actions/checkout without \`persist-credentials: false\``);
+  for (const [name, value] of Object.entries(rules.needs ?? {})) {
+    if (input.get(name) !== value) report(`${where}: ${action} without \`${name}: ${value}\``);
   }
-  if (action === 'actions/setup-node' && input.get('package-manager-cache') !== 'false') {
-    report(`${where}: actions/setup-node without \`package-manager-cache: false\``);
-  }
-  if (action.includes('cache')) report(`${where}: cache action \`${uses}\``);
-  for (const [name, value] of input) {
-    if (name.includes('cache') && value !== 'false') report(`${where}: cache input \`${name}\``);
-  }
+  for (const name of rules.refuses ?? []) if (input.has(name)) report(`${where}: ${action} with \`${name}\``);
 }
 
-function checkJob(job, where, isRelease, report) {
+function checkJob(job, where, mayWrite, report) {
   if (!isMap(job)) return report(`${where}: not a mapping`);
   checkKeys(job, where, report);
-  if (!/^[1-9]\d{0,2}$/.test(job.get('timeout-minutes') ?? '')) report(`${where}: no literal \`timeout-minutes\``);
-  for (const runner of runners(job)) {
-    if (!PINNED_RUNNER.test(runner ?? '')) report(`${where}: runner \`${runner}\` is not a pinned GitHub image`);
+  checkShared(job, where, report);
+  if (!/^(?:[1-9]|[1-5]\d|60)$/.test(job.get('timeout-minutes') ?? '')) {
+    report(`${where}: no literal \`timeout-minutes\` from 1 to 60`);
   }
-  if (job.has('permissions')) {
-    const permissions = job.get('permissions');
-    const allowed = isMap(permissions) && [...permissions].every(([scope, access]) =>
-      access === 'none' || (scope === 'contents' && (access === 'read' || (isRelease && access === 'write'))));
-    if (!allowed) report(`${where}: \`permissions\` wider than allowed`);
+  for (const runner of runners(job, where, report)) {
+    if (typeof runner !== 'string' || !PINNED_RUNNER.test(runner)) {
+      report(`${where}: runner \`${runner}\` is not a pinned GitHub image`);
+    }
   }
+  const allowed = [...section(job, 'permissions', where, report)].every(([scope, access]) =>
+    access === 'none' || (scope === 'contents' && (access === 'read' || (mayWrite && access === 'write'))));
+  if (!allowed) report(`${where}: \`permissions\` wider than allowed`);
   const steps = job.get('steps');
   if (!Array.isArray(steps) || !steps.length) return report(`${where}: no \`steps\``);
   steps.forEach((step, index) => checkStep(step, `${where} step ${index + 1}`, report));
@@ -215,16 +268,23 @@ export function checkWorkflow(text, file) {
     return problems;
   }
   checkKeys(workflow, 'top level', report);
-  const events = triggers(workflow.get('on'));
+  checkShared(workflow, 'top level', report);
+  if (names(workflow, SCCACHE)) report(`\`${SCCACHE}\` keeps sccache's results in the GitHub Actions cache`);
+  const on = workflow.get('on');
+  if (isMap(on)) checkKeys(on, 'on', report);
+  const events = triggers(on);
   if (!events.length) report('no `on` triggers');
   for (const event of events) if (BANNED_TRIGGERS.includes(event.toLowerCase())) report(`trigger \`${event}\``);
-  const permissions = workflow.get('permissions');
-  if (!isMap(permissions) || permissions.size !== 1 || permissions.get('contents') !== 'read') {
+  const permissions = section(workflow, 'permissions', 'top level', report);
+  if (permissions.size !== 1 || permissions.get('contents') !== 'read') {
     report('top-level `permissions` is not exactly `contents: read`');
   }
   const jobs = workflow.get('jobs');
   if (!isMap(jobs) || !jobs.size) report('no `jobs`');
-  else for (const [name, job] of jobs) checkJob(job, `job ${name}`, /^release\.ya?ml$/.test(file), report);
+  else {
+    const mayWrite = file === 'release.yml' && onlyTagPushes(on);
+    for (const [name, job] of jobs) checkJob(job, `job ${name}`, mayWrite, report);
+  }
   return problems;
 }
 
