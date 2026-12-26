@@ -166,6 +166,11 @@ function textResult(value, compactJson = false) {
   return { content: [{ type: "text", text: typeof safe === "string" ? safe : JSON.stringify(safe, null, compactJson ? undefined : 2) }] };
 }
 
+// The target fields a reply carries. An allowlist, so nothing bulky (faviconUrl) or
+// internal (webSocketDebuggerUrl) a target may hold reaches the agent.
+const REPLY_TARGET_FIELDS = ["targetId", "type", "title", "url", "browserContextId", "attached", "canAccessOpener", "openerId", "openerFrameId", "subtype"];
+const replyTarget = target => Object.fromEntries(REPLY_TARGET_FIELDS.filter(key => target[key] !== undefined).map(key => [key, target[key]]));
+
 function errorResult(error) {
   return { isError: true, content: [{ type: "text", text: safeErrorMessage(error) }] };
 }
@@ -1012,7 +1017,7 @@ loggedServer.tool("dia_page_state", "Read an exact Dia page's current URL, title
   const guard = await guardNavigation(state.target, { mutating: false });
   throwIfCancelled();
   const result = await evaluateTarget(state.target, "({url: location.href, title: document.title, readyState: document.readyState, text: document.body ? document.body.innerText.slice(0, 20000) : ''})");
-  return { ...guard.info, profileName, diaTabId: state.tab?.id || null, target: state.target, result: await withNavigationUrl(result.result?.value ?? result, state.target, guard) };
+  return { ...guard.info, profileName, diaTabId: state.tab?.id || null, target: replyTarget(state.target), result: await withNavigationUrl(result.result?.value ?? result, state.target, guard) };
 }, "dia_page_state"));
 
 // A failed load commits Chromium's error page, whose location.href is
@@ -1043,7 +1048,7 @@ loggedServer.tool("dia_evaluate", "Evaluate arbitrary JavaScript in an exact Dia
   if (guard.blocked) return guard.info;
   throwIfCancelled();
   const result = await evaluateTarget(state.target, expression, awaitPromise, returnByValue, { measurePhases: true });
-  return { ...guard.info, profileName, diaTabId: state.tab?.id || null, target: state.target, result };
+  return { ...guard.info, profileName, diaTabId: state.tab?.id || null, target: replyTarget(state.target), result };
 }, "dia_evaluate"));
 
 loggedServer.tool("dia_cdp", "Send an arbitrary Chrome DevTools Protocol command to an exact Dia page target and get its reply. Broad CDP access is intentional. Tab overrides (Emulation.*, Network.*, injected scripts) stay on the tab across calls until you clear them or the tab closes, the MCP session ends or the server exits; Browser.* permission and download overrides and Storage.overrideQuotaForOrigin apply to a whole profile until reset or their connection ends (tab close, session end, server exit); Browser.* overrides without browserContextId reach Chromium's default (last used) profile, so pass the tab's browserContextId from dia_profiles (Storage.overrideQuotaForOrigin takes none: it acts on the tab's own profile). Clearing an override reverts it. Enabled domains (Network.enable, DOM.getDocument...) stay on until disabled. Input.dispatchMouseEvent and Input.dispatchTouchEvent sequences keep their state across calls, and a mouse drag stays inside the page (dragCancelled: true in the result means nothing was dropped). Refused, as there is no event stream: commands that pause the page until an event is answered (Fetch.*, Network.setRequestInterception, Security.setOverrideCertificateErrors) and Input.setInterceptDrags; also Input.emulateTouchFromMouseEvent (use Input.dispatchTouchEvent).", { profileName: z.string().min(1), tabId: z.string().optional(), targetId: z.string().optional(), method: z.string().min(1), params: z.record(z.string(), z.unknown()).default({}), acknowledgeNavigation: acknowledgementParam }, async ({ profileName, tabId, targetId, method, params, acknowledgeNavigation }) => safelyCdp(async () => {
@@ -1057,7 +1062,7 @@ loggedServer.tool("dia_cdp", "Send an arbitrary Chrome DevTools Protocol command
     // Page.navigate keeps callTarget's download and navigation path.
     const options = isSessionScopedCdpMethod(method) ? { persistSession: true } : usesOwnerCdpSession(method) ? { useOwnerSession: true } : undefined;
     const result = await callTarget(state.target, method, params, undefined, options);
-    return { ...guard.info, profileName, diaTabId: state.tab?.id || null, target: state.target, method, result };
+    return { ...guard.info, profileName, diaTabId: state.tab?.id || null, target: replyTarget(state.target), method, result };
   }
   // Raw captures can allocate beyond-viewport GPU surfaces (#93: +1.35 GiB each);
   // log their shape like dia_screenshot's, never their params or image data.
@@ -1065,7 +1070,7 @@ loggedServer.tool("dia_cdp", "Send an arbitrary Chrome DevTools Protocol command
   try {
     const result = await callTarget(state.target, method, params, undefined, { useOwnerSession: true });
     emit("cdp", "page.screenshot", { kind: "perf", ok: true, durationMs: performance.now() - started, props: { host: safeHost(state.target.url), ...shape, ...base64ImageMeta(result?.data) }, ids: { targetId: state.target.targetId } });
-    return { ...guard.info, profileName, diaTabId: state.tab?.id || null, target: state.target, method, result };
+    return { ...guard.info, profileName, diaTabId: state.tab?.id || null, target: replyTarget(state.target), method, result };
   } catch (error) {
     emit("cdp", "page.screenshot", { ok: false, durationMs: performance.now() - started, ids: { targetId: state.target.targetId }, props: { bytes: 0, host: safeHost(state.target.url), ...shape, ...errorProps(error) }, error });
     throw error;
@@ -1201,7 +1206,7 @@ function deferOwnWindows() {
 return { server, closeOwnWindows: () => ownerContext.run({ ...owner, closing: true }, closeOwnWindows), deferOwnWindows: () => ownerContext.run({ ...owner, closing: true }, deferOwnWindows), startSweeps: sweeper.start, stopSweeps, armSweeps };
 }
 
-export const VERSION = "0.1.12";
+export const VERSION = "0.1.13";
 
 // Runs the stdio MCP server until stdin closes or a signal arrives.
 export async function main() {

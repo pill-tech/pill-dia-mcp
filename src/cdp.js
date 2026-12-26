@@ -1023,8 +1023,9 @@ export async function getBrowserTargets() {
       getTargets()
     ]);
     const listedById = new Map(listedTargets.map(target => [target.id, target]));
+    // Take only the socket URL from /json/list: its rows also carry faviconUrl,
+    // often a data: URI of tens of kilobytes.
     return (result.targetInfos || []).map(target => ({
-      ...listedById.get(target.targetId),
       ...target,
       targetId: target.targetId,
       webSocketDebuggerUrl: listedById.get(target.targetId)?.webSocketDebuggerUrl
