@@ -3,28 +3,30 @@
 // refuse them before anything is sent.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { BROWSER_CONTEXT_SCOPED_METHODS, isBrowserContextScopedCdpMethod, isSessionScopedCdpMethod, mismatchedCdpContextError, resolveScopedCdpParams } from '../src/cdp.js';
-import { errorTag } from '../src/toollog.js';
+import { BROWSER_CONTEXT_SCOPED_METHODS, isBrowserContextScopedCdpMethod, isSessionScopedCdpMethod, mismatchedCdpContextError, refusedCdpMethodError, resolveScopedCdpParams } from '../src/cdp.js';
+import { failureMetadata } from '../src/error-metadata.js';
+import { errorTag, safeLine } from '../src/toollog.js';
 import { createBridge } from '../src/server.js';
 
-const SCOPED = ['Browser.grantPermissions', 'Browser.setPermission', 'Browser.resetPermissions', 'Browser.setDownloadBehavior', 'Browser.cancelDownload',
-  'Storage.getCookies', 'Storage.setCookies', 'Storage.clearCookies'];
-const UNSCOPED = ['Storage.overrideQuotaForOrigin', 'Network.getCookies', 'Emulation.setFocusEmulationEnabled', 'Runtime.evaluate', 'Page.setDownloadBehavior'];
+const SCOPED = ['Browser.grantPermissions', 'Browser.setPermission', 'Browser.resetPermissions', 'Browser.setDownloadBehavior', 'Browser.cancelDownload'];
+const COOKIES = ['Storage.getCookies', 'Storage.setCookies', 'Storage.clearCookies'];
+const REFUSED = [...COOKIES, 'Target.createTarget'];
+const UNSCOPED = ['Storage.overrideQuotaForOrigin', 'Network.getCookies', 'Network.getAllCookies', 'Network.setCookies', 'Network.setCookie', 'Network.deleteCookies', 'Network.clearBrowserCookies', 'Emulation.setFocusEmulationEnabled', 'Runtime.evaluate', 'Page.setDownloadBehavior'];
 const OWN = 'A'.repeat(32), DEFAULT = 'D'.repeat(32), OTHER = 'B'.repeat(32), CREATED = 'C'.repeat(32);
 const regular = { browserContextIds: [CREATED], defaultBrowserContextId: DEFAULT };
 const refusal = error => error.tag === 'cdp_method_refused' && error.errorClass === 'cdp_method_refused';
 
-function bridge({ contextId = OWN, contexts = regular } = {}) {
-  const handlers = new Map(), sent = [];
-  let contextReads = 0;
+function bridge({ contextId = OWN, contexts = regular, profileName = 'Alpha' } = {}) {
+  const handlers = new Map(), sent = [], lines = [];
+  let contextReads = 0, lookups = 0;
   const target = { type: 'page', targetId: 'abc', ...(contextId === undefined || contextId === null ? {} : { browserContextId: contextId }), url: 'https://example.com/', webSocketDebuggerUrl: 'ws://example.test/' };
-  createBridge({ logger: () => {}, toolTimeoutMs: 5000, gpuBurst: null, server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) },
-    readInventory: async () => ({ inventory: [{ id: '100', profiles: [{ name: 'Alpha', index: 1, tabs: [{ id: '101', url: 'https://example.com/' }] }] }] }),
+  createBridge({ logger: value => lines.push(safeLine(value, new Date())), toolTimeoutMs: 5000, gpuBurst: null, server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) },
+    readInventory: async () => { lookups++; return { inventory: [{ id: '100', profiles: [{ name: profileName, index: 1, tabs: [{ id: '101', url: 'https://example.com/' }] }] }] }; },
     windows: { readRegistry: () => [], resolvePendingWindows: async () => ({ registry: [], targets: [] }) },
-    cdp: { getBrowserTargets: async () => [target], getVersion: async () => ({}),
+    cdp: { getBrowserTargets: async () => { lookups++; return [target]; }, getVersion: async () => ({}),
       getBrowserContexts: async () => { contextReads++; if (contexts instanceof Error) throw contexts; return contexts; },
       callTarget: async (_target, method, params, _timeoutMs, options) => { sent.push({ method, params, options }); return method === 'Page.captureScreenshot' ? { data: '' } : {}; } } });
-  return { sent, contextReads: () => contextReads, call: (method, params = {}) => handlers.get('dia_cdp')({ profileName: 'Alpha', tabId: '101', method, params }) };
+  return { sent, lines, contextReads: () => contextReads, lookups: () => lookups, call: (method, params = {}) => handlers.get('dia_cdp')({ profileName, tabId: '101', method, params }) };
 }
 async function refuses(b, method, params, pattern) {
   const result = await b.call(method, params), label = `${method} ${JSON.stringify(params)}`;
@@ -34,23 +36,33 @@ async function refuses(b, method, params, pattern) {
   assert.deepEqual(b.sent, [], `${label}: nothing sent`);
 }
 
-test('the context-scoped set is exactly the eight commands that fall back to the default profile', () => {
+test('the context-scoped set is exactly the five Browser commands that fall back to the default profile', () => {
   assert.deepEqual([...BROWSER_CONTEXT_SCOPED_METHODS].sort(), [...SCOPED].sort());
   for (const method of SCOPED) assert.equal(isBrowserContextScopedCdpMethod(method), true, method);
-  for (const method of [...UNSCOPED, 'Target.createTarget', 'browser.grantPermissions', undefined, null]) assert.equal(isBrowserContextScopedCdpMethod(method), false, String(method));
+  for (const method of [...UNSCOPED, ...REFUSED, 'browser.grantPermissions', undefined, null]) assert.equal(isBrowserContextScopedCdpMethod(method), false, String(method));
+  for (const method of [...SCOPED, ...UNSCOPED]) assert.equal(refusedCdpMethodError(method), null, method);
 });
 
 test('another regular Dia profile is refused for every scoped command, with or without its own id', async () => {
   for (const method of SCOPED) for (const params of [{}, { browserContextId: OWN }]) {
     const b = bridge();
-    await refuses(b, method, params, method.startsWith('Storage.')
-      ? /default profile.*Alpha.*Network\.getCookies, Network\.setCookie or Network\.deleteCookies/ : /default profile.*Alpha.*keep profiles isolated/);
+    await refuses(b, method, params, /default profile.*Alpha.*keep profiles isolated/);
     assert.equal(b.contextReads(), 1);
   }
 });
 
+test('Storage cookie commands and Target.createTarget are refused on every tab, before any lookup', async () => {
+  for (const method of REFUSED) for (const contextId of [OWN, DEFAULT, CREATED, null]) for (const params of [{}, { browserContextId: contextId }, { browserContextId: OTHER }, { browserContextId: '' }]) {
+    const b = bridge({ contextId });
+    await refuses(b, method, params, method === 'Target.createTarget' ? /Use dia_tab_create or dia_window_create/
+      : /default profile.*Network\.getAllCookies, Network\.setCookies, Network\.setCookie, Network\.deleteCookies or Network\.clearBrowserCookies/);
+    assert.equal(b.lookups(), 0, method); assert.equal(b.contextReads(), 0, method);
+  }
+  for (const method of REFUSED) assert.ok(refusal(refusedCdpMethodError(method)), method);
+});
+
 test('a browserContextId of another profile is refused for any method, before contexts are read', async () => {
-  for (const method of [...SCOPED, ...UNSCOPED, 'Target.createTarget', 'Page.navigate', 'Page.captureScreenshot']) for (const other of [OTHER, DEFAULT, CREATED, OWN.toLowerCase(), ` ${OWN}`, 'default']) {
+  for (const method of [...SCOPED, ...UNSCOPED, 'Target.activateTarget', 'Page.navigate', 'Page.captureScreenshot']) for (const other of [OTHER, DEFAULT, CREATED, OWN.toLowerCase(), ` ${OWN}`, 'default']) {
     const b = bridge();
     await refuses(b, method, { browserContextId: other }, /does not match the profile of the selected tab \(Alpha\)/);
     assert.equal(b.contextReads(), 0, method);
@@ -58,7 +70,7 @@ test('a browserContextId of another profile is refused for any method, before co
 });
 
 test('a blank or non-string browserContextId is refused', async () => {
-  for (const method of ['Browser.grantPermissions', 'Storage.getCookies', 'Target.createTarget']) for (const bad of ['', '   ', null, 123, false, [OWN], { id: OWN }]) {
+  for (const method of ['Browser.grantPermissions', 'Network.getAllCookies', 'Target.activateTarget']) for (const bad of ['', '   ', null, 123, false, [OWN], { id: OWN }]) {
     const b = bridge({ contextId: DEFAULT });
     await refuses(b, method, { browserContextId: bad }, /must be a non-empty string/);
     assert.equal(b.contextReads(), 0);
@@ -66,10 +78,10 @@ test('a blank or non-string browserContextId is refused', async () => {
 });
 
 test('a tab with no known context accepts no explicit id and no scoped command', async () => {
-  for (const contextId of [undefined, null, '']) {
+  for (const contextId of [undefined, null, '', '   ', 7]) {
     const target = contextId === undefined ? {} : { browserContextId: contextId };
     for (const id of ['default', DEFAULT]) assert.ok(refusal(mismatchedCdpContextError('Runtime.evaluate', { browserContextId: id }, target, { profileName: 'Alpha' })));
-    for (const method of SCOPED) assert.throws(() => resolveScopedCdpParams(method, {}, target, { browserContextIds: [''], defaultBrowserContextId: '' }, { profileName: 'Alpha' }), refusal);
+    for (const method of SCOPED) assert.throws(() => resolveScopedCdpParams(method, {}, target, { browserContextIds: ['', '   ', null, 7], defaultBrowserContextId: contextId }, { profileName: 'Alpha' }), refusal);
   }
   await refuses(bridge({ contextId: null }), 'Browser.grantPermissions', {}, /default profile/);
 });
@@ -85,23 +97,22 @@ test('a listed context is always named, even when it is also the default', async
     }
 });
 
-test('the default profile is reached by omission, on each command\'s usual route', async () => {
-  for (const method of SCOPED) for (const given of [{ probe: 1 }, { probe: 1, browserContextId: DEFAULT }]) {
+test('the default profile is always named too, on each command\'s usual route', async () => {
+  for (const method of SCOPED) for (const given of [{ probe: 1 }, { probe: 1, browserContextId: DEFAULT }, { probe: 1, browserContextId: undefined }]) {
     const b = bridge({ contextId: DEFAULT }), before = { ...given };
     const result = await b.call(method, given);
     assert.ok(!result.isError, `${method}: ${JSON.stringify(result)}`);
-    assert.equal(b.sent.length, 1);
-    assert.deepEqual(b.sent[0].params, { probe: 1 });
-    assert.ok(!Object.hasOwn(b.sent[0].params, 'browserContextId'));
-    assert.deepEqual(b.sent[0].options, isSessionScopedCdpMethod(method) ? { persistSession: true } : undefined, method);
+    assert.deepEqual(b.sent, [{ method, params: { probe: 1, browserContextId: DEFAULT }, options: isSessionScopedCdpMethod(method) ? { persistSession: true } : undefined }]);
     assert.deepEqual(given, before, 'the caller\'s params are untouched');
+    const frozen = Object.freeze({ ...given }), resolved = resolveScopedCdpParams(method, frozen, { browserContextId: DEFAULT }, regular, { profileName: 'Alpha' });
+    assert.notEqual(resolved, frozen, 'a fresh object'); assert.deepEqual(resolved, { probe: 1, browserContextId: DEFAULT });
   }
 });
 
 test('a missing or malformed context list refuses scoped commands', async () => {
   for (const contexts of [undefined, null, [], [OWN], {}, { browserContextIds: [] }, { browserContextIds: OWN }, { browserContextIds: [], defaultBrowserContextId: '' },
     { browserContextIds: [null, 1], defaultBrowserContextId: { id: OWN } }, { defaultBrowserContextId: [OWN] }])
-    for (const method of ['Browser.setDownloadBehavior', 'Storage.clearCookies']) {
+    for (const method of SCOPED) {
       await refuses(bridge({ contexts: contexts === undefined ? null : contexts }), method, {}, /refuses/);
       assert.throws(() => resolveScopedCdpParams(method, {}, { browserContextId: OWN }, contexts, { profileName: 'Alpha' }), refusal);
     }
@@ -109,7 +120,7 @@ test('a missing or malformed context list refuses scoped commands', async () => 
 
 test('a failed context read sends nothing', async () => {
   const b = bridge({ contextId: DEFAULT, contexts: new Error('context read failed') });
-  await refuses(b, 'Storage.clearCookies', {}, /context read failed/);
+  await refuses(b, 'Browser.resetPermissions', {}, /context read failed/);
 });
 
 test('other methods are sent as given and never read contexts', async () => {
@@ -120,17 +131,35 @@ test('other methods are sent as given and never read contexts', async () => {
     assert.equal(b.contextReads(), 0);
     assert.equal(resolveScopedCdpParams(method, params, {}, null), params);
   }
-  const b = bridge(), params = { url: 'about:blank', browserContextId: OWN };
-  assert.ok(!(await b.call('Target.createTarget', params)).isError);
+  const b = bridge(), params = { targetId: 'abc', browserContextId: OWN };
+  assert.ok(!(await b.call('Target.activateTarget', params)).isError);
   assert.deepEqual(b.sent.map(sent => sent.params), [params], 'the tab\'s own id passes through');
 });
 
-test('refusals carry the refused class and are not logged as tab, navigation or connection failures', () => {
-  for (const method of SCOPED) {
-    let error;
-    try { resolveScopedCdpParams(method, {}, { browserContextId: OWN }, regular, { profileName: 'Alpha' }); } catch (caught) { error = caught; }
-    assert.ok(refusal(error)); assert.match(error.message, new RegExp(`^dia_cdp refuses ${method.replace('.', '\\.')}: `));
-    assert.equal(errorTag(error), 'operation_failed');
-    assert.equal(errorTag(mismatchedCdpContextError(method, { browserContextId: OTHER }, { browserContextId: OWN }, { profileName: 'Alpha' })), 'operation_failed');
+test('refusals are classified by their own tag, whatever the method or profile is called', () => {
+  for (const profileName of ['Alpha', 'Navigation', 'Modal Labs', 'WebSocket', 'tab not found', 'deadline']) {
+    const errors = [...SCOPED, ...UNSCOPED, 'Page.navigate', 'Page.navigateToHistoryEntry', 'Page.getNavigationHistory']
+      .map(method => mismatchedCdpContextError(method, { browserContextId: OTHER }, { browserContextId: OWN }, { profileName }));
+    for (const method of SCOPED) try { resolveScopedCdpParams(method, {}, { browserContextId: OWN }, regular, { profileName }); assert.fail(method); } catch (error) {
+      assert.match(error.message, new RegExp(`^dia_cdp refuses ${method.replace('.', '\\.')}: `)); errors.push(error);
+    }
+    for (const error of [...errors, ...REFUSED.map(refusedCdpMethodError)]) {
+      assert.ok(refusal(error), error.message);
+      assert.equal(errorTag(error), 'cdp_method_refused', error.message);
+      assert.deepEqual(failureMetadata(error, { tag: errorTag(error) }), { errorClass: 'cdp_method_refused' }, error.message);
+    }
   }
+});
+
+test('a refused call is logged as refused, without context ids', async () => {
+  for (const profileName of ['Alpha', 'Navigation', 'Modal Labs', 'WebSocket'])
+    for (const [method, params] of [['Page.navigate', { url: 'https://example.com/b', browserContextId: OTHER }], ['Browser.grantPermissions', {}], ['Storage.getCookies', {}], ['Target.createTarget', { url: 'https://example.com/b' }]]) {
+      const b = bridge({ profileName });
+      await refuses(b, method, params, /refuses/);
+      const line = b.lines.find(({ name }) => name === 'tool.call');
+      assert.equal(line.error.tag, 'cdp_method_refused', `${profileName} ${method}`);
+      assert.equal(line.error.message, 'CDP method refused');
+      assert.equal(line.props.errorClass, 'cdp_method_refused', `${profileName} ${method}`);
+      assert.ok(!/[ABCD]{32}/.test(JSON.stringify(b.lines)), 'no context id in the log');
+    }
 });

@@ -231,7 +231,7 @@ test('8b: dia_cdp sends session-scoped methods with persistSession, captures wit
     readInventory: async () => ({ inventory: [{ id: '100', profiles: [{ name: 'Alpha', index: 1, tabs: [{ id: '101', url: 'https://example.com/' }] }] }] }),
     windows: { readRegistry: () => [], resolvePendingWindows: async () => ({ registry: [], targets: [] }) },
     cdp: { getBrowserTargets: async () => [target], getBrowserContexts: async () => ({ browserContextIds: [], defaultBrowserContextId: 'def' }), getVersion: async () => ({}),
-      callTarget: async (_target, method, params, timeoutMs, options) => { sent.push([method, options?.persistSession === true ? 'persist' : options?.useOwnerSession === true ? 'borrow' : 'usual', timeoutMs]); return method === 'Page.captureScreenshot' ? { data: '' } : {}; } } });
+      callTarget: async (_target, method, params, timeoutMs, options) => { sent.push([method, options?.persistSession === true ? 'persist' : options?.useOwnerSession === true ? 'borrow' : 'usual', timeoutMs, params]); return method === 'Page.captureScreenshot' ? { data: '' } : {}; } } });
   for (const method of ['Emulation.setDeviceMetricsOverride', 'Page.addScriptToEvaluateOnNewDocument', 'Browser.grantPermissions',
     'Page.navigate', 'Page.captureScreenshot', 'Page.printToPDF', 'Page.getLayoutMetrics', 'Runtime.evaluate', 'Input.dispatchMouseEvent', 'Input.dispatchKeyEvent']) {
     const result = await handlers.get('dia_cdp')({ profileName: 'Alpha', tabId: '101', method, params: method === 'Page.navigate' ? { url: 'https://example.com/b' } : {} });
@@ -242,6 +242,7 @@ test('8b: dia_cdp sends session-scoped methods with persistSession, captures wit
     ['Page.navigate', 'usual'], ['Page.captureScreenshot', 'borrow'], ['Page.printToPDF', 'borrow'], ['Page.getLayoutMetrics', 'borrow'],
     ['Runtime.evaluate', 'usual'], ['Input.dispatchMouseEvent', 'persist'], ['Input.dispatchKeyEvent', 'usual']]);
   assert.ok(sent.filter(([method]) => method !== 'Page.getNavigationHistory').every(([, , timeoutMs]) => timeoutMs === undefined), 'the default CDP timeout applies');
+  assert.deepEqual(sent.find(([method]) => method === 'Browser.grantPermissions')[3], { browserContextId: 'def' }, 'the default profile is named');
 });
 
 test('P2-1: Page.enable, injected scripts and Page.disable share one persistent session', async t => {

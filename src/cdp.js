@@ -342,11 +342,17 @@ const refusedCdpError = (method, message) => Object.assign(new Error(`dia_cdp re
 // ignores all input until that drag is ended (cancelDragging does not end one it did not
 // start). Input.emulateTouchFromMouseEvent sends the page mouse events that Chromium's own
 // drag handling never sees, so a drag they start would become a macOS one (see sendMouseEvent).
+// The last two groups have no form that is sure to stay in the tab's profile. Without a
+// browserContextId Chromium 159 runs them on its default (last used) profile. With one, a
+// tab's connection rejects the Storage commands, and Chromium 161 rejects createTarget.
+const PROFILE_COOKIE_METHODS = new Set(['Storage.getCookies', 'Storage.setCookies', 'Storage.clearCookies']);
 export function refusedCdpMethodError(method) {
   if (typeof method !== 'string') return null;
   const refused = message => refusedCdpError(method, message);
   if (method === 'Input.setInterceptDrags') return refused('there is no event stream to answer an intercepted drag, so the tab would ignore all input. To drag, send Input.dispatchMouseEvent mousePressed, mouseMoved and mouseReleased: the drag stays inside the page.');
   if (method === 'Input.emulateTouchFromMouseEvent') return refused('a drag it starts would become a macOS drag and block Dia. Use Input.dispatchTouchEvent for touch or Input.dispatchMouseEvent for the mouse.');
+  if (PROFILE_COOKIE_METHODS.has(method)) return refused('on a tab Chromium rejects browserContextId for it and without one can use the cookies of its default profile instead. Use Network.getAllCookies, Network.setCookies, Network.setCookie, Network.deleteCookies or Network.clearBrowserCookies: they act on the tab\'s own profile.');
+  if (method === 'Target.createTarget') return refused('Chromium can open the new tab in the last used profile instead of the selected tab\'s, and newer versions reject browserContextId here. Use dia_tab_create or dia_window_create.');
   if (!method.startsWith('Fetch.') && method !== 'Network.setRequestInterception' && method !== 'Security.setOverrideCertificateErrors') return null;
   return refused('it sends one command and returns its reply, with no event stream to answer paused requests or certificate errors, so the tab would stall. To block requests use Network.setBlockedURLs, to add headers Network.setExtraHTTPHeaders, and to accept bad certificates Security.setIgnoreCertificateErrors.');
 }
@@ -354,15 +360,15 @@ export function refusedCdpMethodError(method) {
 // These act on a whole browser context (profile). Without browserContextId Chromium
 // runs them on its default profile, whichever tab they were sent to, and it finds an id
 // only among the contexts Target.getBrowserContexts lists: another regular Dia profile
-// can be reached neither way. On a tab's connection the Storage ones reject any id
-// (Chromium 159 and 161), so there they work only in the default profile.
+// can be reached neither way. The other commands with that fallback are refused outright
+// (see refusedCdpMethodError).
 export const BROWSER_CONTEXT_SCOPED_METHODS = new Set(['Browser.grantPermissions', 'Browser.setPermission', 'Browser.resetPermissions',
-  'Browser.setDownloadBehavior', 'Browser.cancelDownload', 'Storage.getCookies', 'Storage.setCookies', 'Storage.clearCookies']);
+  'Browser.setDownloadBehavior', 'Browser.cancelDownload']);
 export function isBrowserContextScopedCdpMethod(method) {
   return BROWSER_CONTEXT_SCOPED_METHODS.has(method);
 }
 
-const contextIdOf = value => typeof value === 'string' && value ? value : null;
+const contextIdOf = value => typeof value === 'string' && value.trim() ? value : null;
 
 // A dia_cdp call may name only its own tab's browserContextId, whatever the method:
 // any other id would act on a profile the caller did not select.
@@ -382,16 +388,12 @@ export function resolveScopedCdpParams(method, params, target, contexts, { profi
   if (mismatch) throw mismatch;
   if (!isBrowserContextScopedCdpMethod(method)) return params;
   const contextId = contextIdOf(target?.browserContextId);
-  const { browserContextId: _own, ...rest } = params || {};
-  // Bound even when left out, or Chromium would use its default profile. This comes
-  // before the default check: a named context cannot change under the command.
-  if (contextId && Array.isArray(contexts?.browserContextIds) && contexts.browserContextIds.includes(contextId)) return { ...rest, browserContextId: contextId };
-  // Omitted, not named: Storage cookie commands reject any id on a tab's connection,
-  // and older Chromium does not find its default profile by id.
-  if (contextId && contextId === contextIdOf(contexts?.defaultBrowserContextId)) return rest;
-  throw refusedCdpError(method, method.startsWith('Storage.')
-    ? `on a tab Chromium supports it only in its default profile, which ${profileName} is not known to be, and it could reach the cookies of that profile instead. Use Network.getCookies, Network.setCookie or Network.deleteCookies on this tab.`
-    : `Chromium supports it only in its default profile or a context listed by Target.getBrowserContexts, and ${profileName} is not known to be either. Without browserContextId it would act on the default profile instead, so it is refused to keep profiles isolated.`);
+  const listed = Array.isArray(contexts?.browserContextIds) && contexts.browserContextIds.includes(contextId);
+  // Always named, the default profile too: the default can change before the command
+  // arrives, or before its connection closes and resets what it set. Chromium then
+  // refuses a named profile it no longer finds, but would run an unnamed one elsewhere.
+  if (contextId && (listed || contextId === contextIdOf(contexts?.defaultBrowserContextId))) return { ...params, browserContextId: contextId };
+  throw refusedCdpError(method, `Chromium supports it only in its default profile or a context listed by Target.getBrowserContexts, and ${profileName} is not known to be either. Without browserContextId it would act on the default profile instead, so it is refused to keep profiles isolated.`);
 }
 
 const cdpSessions = new Map();
