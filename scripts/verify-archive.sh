@@ -40,7 +40,7 @@ linked="$("$work/bin/pill-dia-mcp" --version)"
 
 cd "$work"
 DIA_AUTO_HEAL=0 DIA_STATE_DIR="$work/state" DIA_TOOL_LOG_DIR="$work/logs" \
-  node "$here/smoke-stdio.mjs" --expect-tools 17 -- "$work/bin/pill-dia-mcp" > "$work/smoke.json"
+  node "$here/smoke-stdio.mjs" --expect-tools 17 --expect-version "$want" -- "$work/bin/pill-dia-mcp" > "$work/smoke.json"
 cat "$work/smoke.json"
 # Read-only promise on the archive itself: no heal, no launch, private 0600 screenshots.
 node "$here/probe-read-only.mjs" "$work/bin/pill-dia-mcp" > "$work/probe.json" || { cat "$work/probe.json"; echo "verify-archive: read-only probe failed" >&2; exit 1; }

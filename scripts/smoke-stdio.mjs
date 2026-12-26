@@ -1,17 +1,24 @@
 #!/usr/bin/env node
 // Talks MCP over stdio to a server command: initialize, tools/list, and optionally one tools/call.
-// Usage: node scripts/smoke-stdio.mjs [--expect-tools N] [--call TOOL [--args JSON]] -- <command> [args...]
+// Usage: node scripts/smoke-stdio.mjs [--expect-tools N] [--expect-version VER] [--call TOOL [--args JSON]] -- <command> [args...]
 import { spawn } from 'node:child_process';
 
+const usage = 'usage: smoke-stdio.mjs [--expect-tools N] [--expect-version VER] [--call TOOL [--args JSON]] -- <command> [args...]\n';
 const argv = process.argv.slice(2);
 const split = argv.indexOf('--');
 if (split < 0 || split === argv.length - 1) {
-  process.stderr.write('usage: smoke-stdio.mjs [--expect-tools N] [--call TOOL [--args JSON]] -- <command> [args...]\n');
+  process.stderr.write(usage);
   process.exit(2);
 }
 const options = argv.slice(0, split), command = argv.slice(split + 1);
 const option = name => { const i = options.indexOf(name); return i >= 0 ? options[i + 1] : undefined; };
 const expectTools = option('--expect-tools') ? Number(option('--expect-tools')) : null;
+const expectVersion = option('--expect-version');
+// An empty version must not silently skip the check.
+if (options.includes('--expect-version') && (!expectVersion || expectVersion.startsWith('--'))) {
+  process.stderr.write(usage);
+  process.exit(2);
+}
 const callTool = option('--call');
 const callArgs = option('--args') ? JSON.parse(option('--args')) : {};
 
@@ -46,6 +53,7 @@ const timer = setTimeout(() => fail('timed out after 60s'), 60_000);
 
 const init = await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'smoke-stdio', version: '0.0.0' } });
 if (init.error) fail(`initialize: ${JSON.stringify(init.error)}`);
+if (expectVersion !== undefined && init.result.serverInfo?.version !== expectVersion) fail(`expected server version ${expectVersion}, got ${init.result.serverInfo?.version}`);
 child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
 const list = await request('tools/list', {});
 if (list.error) fail(`tools/list: ${JSON.stringify(list.error)}`);
