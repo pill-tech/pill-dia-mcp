@@ -891,16 +891,22 @@ export async function verifyDiaFocus(native, { kind = "tab", frontmost = frontmo
   // diaWasFrontmost other than true: Dia's activation by that script may land
   // after its read even when Dia is in front at the first read here.
   // A closed target (index 0) has nothing to raise.
+  const windowStale = nativeIndex !== 1 || polls > 0 || native?.diaWasFrontmost !== true;
   const tabUnfocused = kind === "tab" && native?.tabActive === false;
-  const stale = nativeIndex !== 1 || polls > 0 || native?.diaWasFrontmost !== true || tabUnfocused;
+  const stale = windowStale || tabUnfocused;
   if (recheck && isDiaApp(front) && nativeIndex !== null && nativeIndex !== 0 && stale) {
     let again = null;
     try { again = await withinCall(recheck()); } catch (_) { throwIfCancelled(); }
     // A window known by id whose order cannot be read again, or a recheck that
-    // failed, is not confirmed in front: the focus script's read may be stale.
+    // failed, is not confirmed in front when the focus script's read may be stale.
+    // A recheck made only for the tab keeps that script's trusted window order. An
+    // unreadable active tab never replaces the state already read: null counts as
+    // active below, and would report a tab known to be inactive as focused.
+    const unreadIndex = windowStale ? 0 : nativeIndex;
     state = again && typeof again === "object"
-      ? { ...native, windowIndex: Number.isInteger(again.windowIndex) ? again.windowIndex : 0, tabActive: again.tabActive }
-      : { ...native, windowIndex: 0 };
+      ? { ...native, windowIndex: Number.isInteger(again.windowIndex) ? again.windowIndex : unreadIndex,
+        tabActive: typeof again.tabActive === "boolean" ? again.tabActive : native?.tabActive }
+      : { ...native, windowIndex: unreadIndex };
     front = await read();
   }
   const appFrontmost = isDiaApp(front);

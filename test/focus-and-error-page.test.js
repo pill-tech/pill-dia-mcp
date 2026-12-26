@@ -226,12 +226,12 @@ function workspace(bundleId) {
 // declare const Dia.
 // frontmostBefore: the bundle id NSWorkspace reports as frontmost before the
 // focus script activates Dia; null makes that read fail.
-function jxaFixture({ objc = true, activateFn = true, windowIndex = 2, activeTabAfterFocus = true, focusTakes = () => activeTabAfterFocus, indexReadable = true, frontmostBefore = DIA.bundleId } = {}) {
+function jxaFixture({ objc = true, activateFn = true, windowIndex = 2, activeTabAfterFocus = true, focusTakes = () => activeTabAfterFocus, activeTabReadable = () => true, indexReadable = true, frontmostBefore = DIA.bundleId } = {}) {
   const calls = [];
   let index = windowIndex, active = "t1";
   const tabs = ["t1", "t2"].map(id => ({ id: () => id, focus: () => { calls.push(["focus", id]); if (focusTakes()) active = id; } }));
   const profile = { name: () => "Alpha", tabs: () => tabs, focus: () => calls.push(["profileFocus"]) };
-  const window = { id: () => "win-1", profiles: () => [profile], activeTab: () => tabs.find(tab => tab.id() === active) };
+  const window = { id: () => "win-1", profiles: () => [profile], activeTab: () => { if (!activeTabReadable()) throw Object.assign(new Error("AppleEvent timed out."), { errorNumber: -1712 }); return tabs.find(tab => tab.id() === active); } };
   Object.defineProperty(window, "index", {
     get: () => Object.assign(() => { if (!indexReadable) throw new Error("Can't get index."); return index; }, {}),
     set: value => { calls.push(["index", value]); index = value; }
@@ -587,11 +587,29 @@ test("verifyDiaFocus: an inactive tab in an already-front window is rechecked, a
   const recovered = await verify({ windowIndex: 1, tabActive: true });
   assert.equal(recovered.calls, 1); assert.equal(recovered.result.tabActive, true); assert.equal(recovered.result.focused, true);
   assert.equal(recovered.result.warning, undefined);
-  // Still inactive, or a recheck that failed: not focused.
-  for (const answer of [{ windowIndex: 1, tabActive: false }, null, new Error("osascript failed")]) {
-    const { result, calls } = await verify(answer);
-    assert.equal(calls, 1); assert.equal(result.tabActive, false); assert.equal(result.focused, false);
+  // Still inactive, unreadable, or a recheck that failed: not focused. The window
+  // order was already trusted, so the tab is what the answer blames.
+  const answers = [{ windowIndex: 1, tabActive: false }, { windowIndex: 1, tabActive: null }, { windowIndex: 1, tabActive: undefined }, { windowIndex: null, tabActive: null }, null, new Error("osascript failed")];
+  for (const answer of answers) {
+    const { result, calls } = await verify(answer), what = answer instanceof Error ? "throws" : JSON.stringify(answer);
+    assert.equal(calls, 1, what); assert.equal(result.windowFrontmost, true, what); assert.equal(result.tabActive, false, what); assert.equal(result.focused, false, what);
+    assert.match(result.warning, /this tab did not become the active tab/, what);
   }
+  // A recheck that did read another window in front is believed.
+  const behind = await verify({ windowIndex: 2, tabActive: true });
+  assert.equal(behind.result.windowFrontmost, false); assert.equal(behind.result.focused, false);
+  // With a window read that may be stale too, a failed recheck still leaves the window unconfirmed.
+  for (const answer of [null, new Error("osascript failed"), { windowIndex: null, tabActive: null }]) {
+    for (const [state, apps] of [[{ ...native, diaWasFrontmost: false }, [DIA]], [{ ...native, windowIndex: 2 }, [DIA]], [native, [CHROME, DIA]]]) {
+      const { result, calls } = await verify(answer, { frontmost: fronts(...apps).frontmost }, state);
+      assert.equal(calls, 1); assert.equal(result.appFrontmost, true); assert.equal(result.windowFrontmost, false);
+      assert.equal(result.tabActive, false); assert.equal(result.focused, false);
+      assert.match(result.warning, /this window did not become its front window/);
+    }
+  }
+  // Nor does an unreadable tab hide a known inactive one once the window is confirmed.
+  const stale = await verify({ windowIndex: 1, tabActive: null }, {}, { ...native, diaWasFrontmost: false });
+  assert.equal(stale.result.windowFrontmost, true); assert.equal(stale.result.tabActive, false); assert.equal(stale.result.focused, false);
   // A profile focus has no tab to recheck; a closed or unknown window has nothing to refocus.
   const profile = await verify({ windowIndex: 1, tabActive: true }, { kind: "profile" });
   assert.equal(profile.calls, 0); assert.equal(profile.result.focused, true);
@@ -615,6 +633,17 @@ test("focusDiaTab refocuses a tab that did not become active in Dia's front wind
     assert.equal(result.windowFrontmost, true, what); assert.equal(result.tabActive, focused, what); assert.equal(result.focused, focused, what);
     if (!focused) assert.match(result.warning, /this tab did not become the active tab/);
   }
+});
+
+test("focusDiaTab stays not focused when the recheck cannot read the active tab of a window whose tab was inactive", async () => {
+  // t2's focus() never takes effect, and activeTab() throws throughout the second script.
+  let scripts = 0;
+  const j = jxaFixture({ windowIndex: 1, activeTabAfterFocus: false, activeTabReadable: () => scripts < 2 }), answers = [];
+  const run = async source => { scripts++; const value = await j.run(source); answers.push(value); return value; };
+  const result = await focusDiaTab("t2", { run, frontmost: fronts(DIA).frontmost, ...clock() });
+  assert.deepEqual(answers.map(({ windowIndex, tabActive }) => ({ windowIndex, tabActive })), [{ windowIndex: 1, tabActive: false }, { windowIndex: 1, tabActive: null }]);
+  assert.equal(result.windowFrontmost, true); assert.equal(result.tabActive, false); assert.equal(result.focused, false);
+  assert.match(result.warning, /this tab did not become the active tab/);
 });
 
 test("an activation retry through open -b that brings the user's window forward is followed by a re-raise of the target", async () => {
