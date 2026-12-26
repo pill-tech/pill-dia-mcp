@@ -629,19 +629,35 @@ async function windowCloseGuard(windowId, bound, acknowledgeNavigation, strict =
 }
 
 const registryOwner = entry => ownerMatches(entry, owner) ? 'this_session' : entryAlive(entry, { alive: pidAlive, dir: sweepOptions.dir || windowsDefaults.WINDOW_STATE_DIR }) ? 'other_agent' : 'orphaned_agent';
+const replacesEntry = (current, entry) => Boolean(current && (!entry || !ownerMatches(current, entry) || current.createdAt !== entry.createdAt));
 async function closeWithoutInventory(entry, { force, acknowledgeNavigation, error, inventory = 'failed', nativeInventory } = {}) {
   return inventoryCall.run({ ...inventoryCall.getStore(), noAutoHeal: true }, async () => {
     const owner = registryOwner(entry), windowId = entry.windowId;
-    const assertOwner = () => {
-      const current = readRegistry().find(row => !row.pending && row.windowId === windowId);
-      if (!current || !ownerMatches(current, entry) || current.createdAt !== entry.createdAt) throw new Error('Agent window ownership changed before close');
-      assertWindowNotClosing(windowId, readRegistry(), { allowOrphan: true, allowRequested: true });
-    };
-    assertOwner();
     if (owner === 'other_agent' && !force) throw new Error(`Window ${windowId} belongs to another agent session (still running, or kept for that conversation's next turn; opened by pid ${entry.pid}); pass force:true only if that session is finished with it.`);
+    const ownershipChanged = () => new Error('Agent window ownership changed before close');
+    // A missing record means a sweep or another close removed it; only a
+    // different record in its place is a takeover, and that always throws.
+    const stillRegistered = () => {
+      const current = readRegistry().find(row => !row.pending && row.windowId === windowId);
+      if (replacesEntry(current, entry)) throw ownershipChanged();
+      assertWindowNotClosing(windowId, readRegistry(), { allowOrphan: true, allowRequested: true });
+      return Boolean(current);
+    };
+    const assertOwner = () => { if (!stillRegistered()) throw ownershipChanged(); };
+    const registeredAtStart = stillRegistered();
     setLogProfile(entry.profileName);
     const props = { route: 'cdp', inventory, closedTargets: 0, skippedTargets: [], ...errorProps(error) };
+    const confirmPeerClose = async () => {
+      const peerResult = await peerClosedWindow(entry);
+      if (peerResult) {
+        Object.assign(props, { closedBy: peerResult.closedBy, inventory: 'fresh' });
+        return peerResult;
+      }
+      stillRegistered();
+      throw new Error(`Agent window ${windowId} is no longer registered and its closure could not be verified while Dia scripting is unavailable; check dia_windows once scripting recovers`);
+    };
     return observed('windows', 'window.close', async () => {
+      if (!registeredAtStart) return confirmPeerClose();
       let result;
       try {
         // Binding.windowId is recorded at tab creation, so every binding for
@@ -662,14 +678,11 @@ async function closeWithoutInventory(entry, { force, acknowledgeNavigation, erro
         }
         result = { reason: 'cdp_unavailable' };
       }
-      try { assertOwner(); }
-      catch (failure) {
-        const peerResult = await peerClosedWindow(entry);
-        if (!peerResult) throw failure;
-        Object.assign(props, { closedBy: peerResult.closedBy, inventory: 'fresh' });
-        return peerResult;
+      if (!stillRegistered()) return confirmPeerClose();
+      if (!requestWindowClose(entry)) {
+        if (!stillRegistered()) return confirmPeerClose();
+        throw new Error('Agent window close request could not be recorded');
       }
-      if (!requestWindowClose(entry)) throw new Error('Agent window close request could not be recorded');
       const counts = { closedTargets: props.closedTargets };
       for (const key of ['knownTargets', 'selectedTargets', 'remainingTargets']) if (result[key] !== undefined) counts[key] = result[key];
       Object.assign(props, counts, { route: 'deferred', reason: result.reason });
@@ -774,13 +787,14 @@ async function closeAgentWindow({ windowId, force = false, acknowledgeNavigation
     assertWindowNotClosing(windowId, readRegistry(), { allowOrphan: true, allowRequested: true });
     if (registryOwner(entry) === 'other_agent' && !force) throw new Error(`Window ${windowId} belongs to another agent session (still running, or kept for that conversation's next turn; opened by pid ${entry.pid}); pass force:true only if that session is finished with it.`);
   }
-  let inventory;
-  try { inventory = (await windowPhase('inventoryWait', () => readInventory(entry ? { retry: false, allowStale: false } : { retry: true }))).inventory; }
+  let inventoryState;
+  try { inventoryState = await windowPhase('inventoryWait', () => readInventory(entry ? { retry: false, allowStale: false } : { retry: true })); }
   catch (error) {
     if (emptyAfter) return { windowId, closed: false, reason: 'inventory_unavailable' };
     if (!entry || !isScriptFailure(error)) throw error;
     return closeWithoutInventory(entry, { force, acknowledgeNavigation, error });
   }
+  const { inventory } = inventoryState;
   const { registry, targets } = await windowRegistry(inventory);
   const window = classifyWindows(inventory, registry, { targets }).find(candidate => candidate.id === windowId);
   if (window) {
@@ -799,8 +813,18 @@ async function closeAgentWindow({ windowId, force = false, acknowledgeNavigation
   }
   if (!window) {
     await windowPhase('verify', () => reconcileOrphans());
-    assertWindowNotClosing(windowId, readRegistry());
-    unregisterWindow(windowId);
+    // A close was already requested and a fresh read shows the window gone, so
+    // that request was carried out, whether or not its record is still here.
+    const requestedAndGone = Boolean(entry?.closeRequested) && !isCachedInventory(inventoryState);
+    assertWindowNotClosing(windowId, readRegistry(), { allowRequested: requestedAndGone });
+    const current = readRegistry().find(row => !row.pending && row.windowId === windowId);
+    const replaced = replacesEntry(current, entry);
+    if (requestedAndGone && !replaced) {
+      if (current) unregisterWindow(windowId);
+      await observed('windows', 'window.close', async () => {}, { ids: { windowId }, props: { route: 'native', inventory: 'fresh', closedTargets: 0, closedBy: 'peer_sweep' } });
+      return { windowId, closed: true, owner: registryOwner(entry), closedBy: 'peer_sweep' };
+    }
+    if (!replaced) unregisterWindow(windowId);
     throw new Error(`Unknown Dia window: ${windowId}`);
   }
   // Identity-checked: a recycled owner PID must not hold an abandoned close forever.

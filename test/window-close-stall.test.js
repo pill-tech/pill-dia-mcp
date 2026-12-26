@@ -31,7 +31,7 @@ function fixture(t, owner) {
     sweepOptions: isolatedSweep(), lifecycleOptions: isolatedLifecycle(),
     server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) },
     windows: f.registry, tabs: { tabBindings: f.bindings },
-    readInventory: async options => { f.reads.push(options); if (f.fault) throw f.fault; return { inventory: f.inventory, inventoryStale: f.stale, inventoryShared: f.shared, inventoryReused: f.reused }; },
+    readInventory: async options => { f.reads.push(options); f.onRead?.(f.reads.length); if (f.fault) throw f.fault; return { inventory: f.inventory, inventoryStale: f.stale, inventoryShared: f.shared, inventoryReused: f.reused }; },
     dia: { closeDiaWindow: async id => { f.native.push(id); if (f.onNative) await f.onNative(id); if (f.nativeFault) throw f.nativeFault; f.inventory = f.inventory.filter(row => row.id !== id); } },
     cdp: { getBrowserTargets: async () => { if (f.cdpFault) throw f.cdpFault; return [...f.pages]; },
       getWindowForTarget: async id => { if (f.map) return f.map(id); return { windowId: f.mappings.get(id) }; },
@@ -426,4 +426,117 @@ test('a peer sweep after a recorded CDP close request succeeds only with a fresh
   const log = f.logs.find(row => row.name === 'window.close' && row.props.closedBy);
   assert.equal(log.ok, true); assert.equal(log.props.route, 'cdp');
   assert.equal(f.logs.at(-1).ok, true);
+});
+
+// The peer closes the window natively and drops its record while this call awaits.
+const peerSweeps = f => { f.inventory = f.inventory.filter(row => row.id !== 'agent'); f.registry.unregisterWindow('agent'); };
+const takesOver = f => f.registry.registerWindow('agent', { pid: 999, createdAt: '2026-01-01T00:00:00.000Z' });
+const PEER_CLOSED = { windowId: 'agent', closed: true, owner: 'this_session', closedBy: 'peer_sweep' };
+const closeRows = f => f.logs.filter(row => row.name === 'window.close');
+// Runs `during` while the call's first inventory read is pending, then fails it.
+const failFirstRead = (f, during) => {
+  f.onRead = read => {
+    if (read === 1) during();
+    f.fault = read === 1 ? timeout() : f.laterFault || null;
+  };
+};
+
+test('a retry whose window a peer swept during the failing inventory read reports the peer close', async t => {
+  const f = fixture(t); f.registry.requestWindowClose(f.entry);
+  failFirstRead(f, () => peerSweeps(f));
+  assert.deepEqual(await f.call(), PEER_CLOSED);
+  assert.equal(f.historyReads, undefined, 'a window already gone is not checked for navigation');
+  assert.deepEqual(f.closed, []); assert.deepEqual(f.native, []);
+  assert.deepEqual(f.reads, [{ retry: false, allowStale: false }, { retry: false, allowStale: false }]);
+  const [row] = closeRows(f);
+  assert.equal(row.ok, true); assert.equal(row.props.closedBy, 'peer_sweep'); assert.equal(row.props.inventory, 'fresh');
+});
+
+for (const confirmation of ['unavailable', 'stale', 'shared', 'reused', 'present']) test(`an unregistered window with ${confirmation} inventory is neither closed nor a takeover`, async t => {
+  const f = fixture(t); f.registry.requestWindowClose(f.entry);
+  failFirstRead(f, () => {
+    f.registry.unregisterWindow('agent');
+    if (confirmation === 'unavailable') f.laterFault = timeout();
+    else if (confirmation !== 'present') { f[confirmation] = true; f.inventory = []; }
+  });
+  const result = await f.call();
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /no longer registered and its closure could not be verified/);
+  assert.doesNotMatch(result.content[0].text, /ownership changed/);
+  assert.deepEqual(f.closed, []); assert.deepEqual(f.native, []);
+  const [row] = closeRows(f);
+  assert.equal(row.ok, false); assert.equal(row.props.closedBy, undefined);
+});
+
+for (const when of ['before the fallback', 'while verifying the peer close']) test(`a replacement owner ${when} is still refused as a takeover`, async t => {
+  const f = fixture(t); f.registry.requestWindowClose(f.entry);
+  failFirstRead(f, () => {
+    f.inventory = [];
+    if (when === 'before the fallback') { takesOver(f); return; }
+    f.registry.unregisterWindow('agent');
+    Object.defineProperty(f, 'stale', { get() { takesOver(f); return false; } });
+  });
+  const result = await f.call();
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /Agent window ownership changed before close/);
+  assert.equal(f.registry.readRegistry()[0].pid, 999, 'the replacement keeps its record');
+  assert.deepEqual(f.closed, []);
+  assert.ok(closeRows(f).every(row => row.props.closedBy === undefined));
+});
+
+test('a window that became another live agent\'s is refused without force even after a peer sweep', async t => {
+  const f = fixture(t);
+  // Orphaned when the call starts, so it gets past the first ownership check;
+  // its owner is live again by the time the inventory read fails.
+  let alive = false;
+  const pidAlive = f.registry.pidAlive;
+  f.registry.pidAlive = pid => pid === 998 ? alive : pidAlive(pid);
+  const handlers = new Map(), logs = [];
+  let reads = 0;
+  f.registry.registerWindow('agent', { pid: 998, profileName: 'Alpha', seedTargetId: 'seed' });
+  createBridge({ logger: row => logs.push(safeLine(row)), sweepOptions: isolatedSweep(), lifecycleOptions: isolatedLifecycle(),
+    server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) }, windows: f.registry, tabs: { tabBindings: f.bindings },
+    readInventory: async () => { if (++reads > 1) return { inventory: [] }; alive = true; f.registry.unregisterWindow('agent'); throw timeout(); },
+    cdp: { getBrowserTargets: async () => assert.fail('no CDP work for a refused close') } });
+  const result = await handlers.get('dia_window_close')({ windowId: 'agent' });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /belongs to another agent session/);
+  assert.equal(reads, 1, 'the peer close is never looked up');
+  assert.ok(logs.every(row => row.props?.closedBy === undefined));
+});
+
+for (const record of ['unregistered', 'left registered']) test(`a requested window missing from a fresh read is confirmed closed: record ${record}`, async t => {
+  const f = fixture(t); f.registry.requestWindowClose(f.entry);
+  f.fault = null;
+  f.onRead = read => { if (read > 1) return; if (record === 'unregistered') peerSweeps(f); else f.inventory = []; };
+  assert.deepEqual(await f.call(), PEER_CLOSED);
+  assert.deepEqual(f.registry.readRegistry(), []);
+  assert.equal(fs.existsSync(join(f.dir, 'close-request-agent.state')), false);
+  assert.deepEqual(f.native, []); assert.deepEqual(f.closed, []);
+  const [row] = closeRows(f);
+  assert.equal(row.ok, true); assert.equal(row.props.closedBy, 'peer_sweep'); assert.equal(row.props.route, 'native');
+});
+
+for (const scenario of ['never requested', 'replaced', 'cached read']) test(`a missing window stays unknown: ${scenario}`, async t => {
+  const f = fixture(t);
+  if (scenario !== 'never requested') f.registry.requestWindowClose(f.entry);
+  f.fault = null;
+  f.onRead = read => {
+    if (read > 1) return;
+    peerSweeps(f);
+    if (scenario === 'replaced') takesOver(f);
+    if (scenario === 'cached read') f.shared = true;
+  };
+  const result = await f.call();
+  assert.equal(result.isError, true); assert.match(result.content[0].text, /Unknown Dia window: agent/);
+  assert.deepEqual(closeRows(f), []);
+  assert.deepEqual(f.registry.readRegistry().map(row => row.pid), scenario === 'replaced' ? [999] : []);
+});
+
+test('a cached read cannot forget a registered close request', async t => {
+  const f = fixture(t); f.fault = null; f.shared = true; f.inventory = [];
+  f.registry.requestWindowClose(f.entry);
+  const result = await f.call();
+  assert.equal(result.isError, true); assert.match(result.content[0].text, /has a close requested/);
+  assert.ok(f.registry.readRegistry()[0].closeRequested);
 });
