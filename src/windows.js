@@ -483,7 +483,7 @@ export async function expireDeadPendingWindows({ windows, registry, targets, get
     try {
       const pages = await targets();
       const native = nativePendingMatches(windows, entry, registry);
-      const { matches } = native ? { matches: native } : await matchAgentSeed(windows, entry, pages, getWindowForTarget);
+      const { matches, cdpWindowId: matchedCdpWindowId } = native ? { matches: native } : await matchAgentSeed(windows, entry, pages, getWindowForTarget);
       throwIfCancelled();
       assertLeader();
       const fresh = refreshRegistry();
@@ -498,7 +498,8 @@ export async function expireDeadPendingWindows({ windows, registry, targets, get
         // pending record so the legacy sweep cannot re-promote its stale claim.
         // Use the initial claims too: expiring one record must not make the
         // second half of a conflicting pair look uniquely owned in this pass.
-        if (!existing && !conflicting(id)) registerIfAbsent(id, { ...current, closing: false });
+        const anchor = validCdpWindowId(current.cdpWindowId) === undefined ? cdpWindowIdOf(matchedCdpWindowId) : {};
+        if (!existing && !conflicting(id)) registerIfAbsent(id, { ...current, ...anchor, closing: false });
       }
       for (const id of new Set(matches.map(match => match.window.id))) {
         const owner = refreshRegistry().find(other => !other.pending && other.windowId === id);

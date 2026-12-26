@@ -23,7 +23,7 @@ import { assertMayCloseWindow, closeWindowTargets, emptyAfterTargetClose, isScri
 import { recoverPendingCreation, pendingRecordId } from './pending-creation.js';
 import { matchAgentSeed } from './window-match.js';
 import { readScriptActivity } from './osascript-inflight.js';
-import { recentlyGone } from './gone-windows.js';
+import { completeInventory, recentlyGone } from './gone-windows.js';
 import { inventoryCall, inventoryNote, isCachedInventory, isPreparedInventory, readInventory as defaultReadInventory, createMappedStateReader } from "./inventory.js";
 import { throwIfCancelled, withinCall } from "./inventory-context.js";
 import { randomUUID } from "node:crypto";
@@ -695,6 +695,8 @@ async function closeWithoutInventory(entry, { force, acknowledgeNavigation, erro
 
 loggedServer.tool("dia_window_close", "Close a Dia agent window and all of its tabs. Only windows opened by an agent can be closed; the user's own windows are refused. While scripting is busy it may return deferred:true; the window closes on the next sweep.", { windowId: z.string().min(1), force: z.boolean().default(false).describe("Also close another live agent session's window"), acknowledgeNavigation: z.union([z.number().int(), z.array(z.number().int()).min(1)]).optional().describe("To close after an outside navigation, pass the entryId (or a list, one per flagged tab) reported by this tool.") }, async args => safely(() => closeAgentWindow(args), "dia_window_close"));
 
+// Only a fresh, complete native read can show that a window is gone.
+const provesAbsence = state => !isCachedInventory(state) && completeInventory(state);
 async function peerClosedWindow(entry) {
   if (!entry) return null;
   throwIfCancelled();
@@ -705,7 +707,7 @@ async function peerClosedWindow(entry) {
     const current = registry.find(row => !row.pending && row.windowId === entry.windowId);
     // A missing CDP target alone cannot prove the native window is gone.
     // Never remove a replacement owner's record after an awaited native read.
-    if (isCachedInventory(state) || state.inventory.some(window => window.id === entry.windowId) ||
+    if (!provesAbsence(state) || state.inventory.some(window => window.id === entry.windowId) ||
         (current && (current.pid !== entry.pid || current.createdAt !== entry.createdAt))) return null;
     if (current) unregisterWindow(entry.windowId);
     return { windowId: entry.windowId, closed: true, owner: registryOwner(entry), closedBy: 'peer_sweep' };
@@ -815,7 +817,7 @@ async function closeAgentWindow({ windowId, force = false, acknowledgeNavigation
     await windowPhase('verify', () => reconcileOrphans());
     // A close was already requested and a fresh read shows the window gone, so
     // that request was carried out, whether or not its record is still here.
-    const requestedAndGone = Boolean(entry?.closeRequested) && !isCachedInventory(inventoryState);
+    const requestedAndGone = Boolean(entry?.closeRequested) && provesAbsence(inventoryState);
     assertWindowNotClosing(windowId, readRegistry(), { allowRequested: requestedAndGone });
     const current = readRegistry().find(row => !row.pending && row.windowId === windowId);
     const replaced = replacesEntry(current, entry);

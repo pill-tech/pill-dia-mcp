@@ -36,6 +36,9 @@ for (const [scenario, flags, code, output] of [
   ['matching', ['--expect-version', '1.2.3'], 0, /"version": "1\.2\.3"/],
   ['not asked for', [], 0, /"version": "1\.2\.3"/],
   ['mismatched', ['--expect-version', '1.2.4'], 1, /FAIL expected server version 1\.2\.4, got 1\.2\.3/],
+  ['inline matching', ['--expect-version=1.2.3'], 0, /"version": "1\.2\.3"/],
+  ['inline mismatched', ['--expect-version=9.9.9'], 1, /FAIL expected server version 9\.9\.9, got 1\.2\.3/],
+  ['inline empty', ['--expect-version='], 2, /usage: .*--expect-version VER/],
   ['empty', ['--expect-version', ''], 2, /usage: .*--expect-version VER/],
   ['missing its value', ['--expect-version', '--expect-tools', '0'], 2, /usage: .*--expect-version VER/]
 ]) test(`smoke-stdio --expect-version: ${scenario}`, async () => {

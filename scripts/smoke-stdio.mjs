@@ -13,9 +13,10 @@ if (split < 0 || split === argv.length - 1) {
 const options = argv.slice(0, split), command = argv.slice(split + 1);
 const option = name => { const i = options.indexOf(name); return i >= 0 ? options[i + 1] : undefined; };
 const expectTools = option('--expect-tools') ? Number(option('--expect-tools')) : null;
-const expectVersion = option('--expect-version');
+const inlineVersion = options.find(value => value.startsWith('--expect-version='));
+const expectVersion = inlineVersion === undefined ? option('--expect-version') : inlineVersion.slice('--expect-version='.length);
 // An empty version must not silently skip the check.
-if (options.includes('--expect-version') && (!expectVersion || expectVersion.startsWith('--'))) {
+if ((inlineVersion !== undefined || options.includes('--expect-version')) && (!expectVersion || expectVersion.startsWith('--'))) {
   process.stderr.write(usage);
   process.exit(2);
 }

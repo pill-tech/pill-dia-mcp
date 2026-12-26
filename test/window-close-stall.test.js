@@ -31,7 +31,7 @@ function fixture(t, owner) {
     sweepOptions: isolatedSweep(), lifecycleOptions: isolatedLifecycle(),
     server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) },
     windows: f.registry, tabs: { tabBindings: f.bindings },
-    readInventory: async options => { f.reads.push(options); f.onRead?.(f.reads.length); if (f.fault) throw f.fault; return { inventory: f.inventory, inventoryStale: f.stale, inventoryShared: f.shared, inventoryReused: f.reused }; },
+    readInventory: async options => { f.reads.push(options); f.onRead?.(f.reads.length); if (f.fault) throw f.fault; return { inventory: f.inventory, inventoryStale: f.stale, inventoryShared: f.shared, inventoryReused: f.reused, bulkFallback: f.bulkFallback }; },
     dia: { closeDiaWindow: async id => { f.native.push(id); if (f.onNative) await f.onNative(id); if (f.nativeFault) throw f.nativeFault; f.inventory = f.inventory.filter(row => row.id !== id); } },
     cdp: { getBrowserTargets: async () => { if (f.cdpFault) throw f.cdpFault; return [...f.pages]; },
       getWindowForTarget: async id => { if (f.map) return f.map(id); return { windowId: f.mappings.get(id) }; },
@@ -391,7 +391,7 @@ test('a second registry owner sweeping a requested window before native close fi
   assert.equal(f.logs.at(-1).ok, true);
 });
 
-for (const confirmation of ['present', 'stale', 'shared', 'reused', 'unavailable', 'replaced']) test(`close failure cannot become peer success with ${confirmation} inventory`, async t => {
+for (const confirmation of ['present', 'stale', 'shared', 'reused', 'bulkFallback', 'unavailable', 'replaced']) test(`close failure cannot become peer success with ${confirmation} inventory`, async t => {
   const f = fixture(t); f.fault = null;
   f.onNative = async () => {
     if (confirmation === 'unavailable') f.fault = timeout();
@@ -402,6 +402,7 @@ for (const confirmation of ['present', 'stale', 'shared', 'reused', 'unavailable
     if (confirmation === 'stale') { f.stale = true; f.inventory = []; }
     if (confirmation === 'shared') { f.shared = true; f.inventory = []; }
     if (confirmation === 'reused') { f.reused = true; f.inventory = []; }
+    if (confirmation === 'bulkFallback') { f.bulkFallback = true; f.inventory = []; }
     throw timeout();
   };
   const result = await f.call();
@@ -452,7 +453,7 @@ test('a retry whose window a peer swept during the failing inventory read report
   assert.equal(row.ok, true); assert.equal(row.props.closedBy, 'peer_sweep'); assert.equal(row.props.inventory, 'fresh');
 });
 
-for (const confirmation of ['unavailable', 'stale', 'shared', 'reused', 'present']) test(`an unregistered window with ${confirmation} inventory is neither closed nor a takeover`, async t => {
+for (const confirmation of ['unavailable', 'stale', 'shared', 'reused', 'bulkFallback', 'present']) test(`an unregistered window with ${confirmation} inventory is neither closed nor a takeover`, async t => {
   const f = fixture(t); f.registry.requestWindowClose(f.entry);
   failFirstRead(f, () => {
     f.registry.unregisterWindow('agent');
@@ -517,7 +518,7 @@ for (const record of ['unregistered', 'left registered']) test(`a requested wind
   assert.equal(row.ok, true); assert.equal(row.props.closedBy, 'peer_sweep'); assert.equal(row.props.route, 'native');
 });
 
-for (const scenario of ['never requested', 'replaced', 'cached read']) test(`a missing window stays unknown: ${scenario}`, async t => {
+for (const scenario of ['never requested', 'replaced', 'cached read', 'fallback read']) test(`a missing window stays unknown: ${scenario}`, async t => {
   const f = fixture(t);
   if (scenario !== 'never requested') f.registry.requestWindowClose(f.entry);
   f.fault = null;
@@ -526,6 +527,7 @@ for (const scenario of ['never requested', 'replaced', 'cached read']) test(`a m
     peerSweeps(f);
     if (scenario === 'replaced') takesOver(f);
     if (scenario === 'cached read') f.shared = true;
+    if (scenario === 'fallback read') f.bulkFallback = true;
   };
   const result = await f.call();
   assert.equal(result.isError, true); assert.match(result.content[0].text, /Unknown Dia window: agent/);
@@ -533,8 +535,8 @@ for (const scenario of ['never requested', 'replaced', 'cached read']) test(`a m
   assert.deepEqual(f.registry.readRegistry().map(row => row.pid), scenario === 'replaced' ? [999] : []);
 });
 
-test('a cached read cannot forget a registered close request', async t => {
-  const f = fixture(t); f.fault = null; f.shared = true; f.inventory = [];
+for (const read of ['shared', 'bulkFallback']) test(`an inconclusive read cannot forget a registered close request: ${read}`, async t => {
+  const f = fixture(t); f.fault = null; f[read] = true; f.inventory = [];
   f.registry.requestWindowClose(f.entry);
   const result = await f.call();
   assert.equal(result.isError, true); assert.match(result.content[0].text, /has a close requested/);

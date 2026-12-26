@@ -9,6 +9,7 @@ import { findDiaProfiles } from "./dia.js";
 import { resolveProfileContexts } from "./cdp.js";
 import { assertProfileNotClosing, claimRecoveredWindow, closeRecoveredSeed } from "./windows.js";
 import { matchAgentSeed, seedMatches } from "./window-match.js";
+import { LOOKUP_CONCURRENCY, mapLimit } from "./map-limit.js";
 import { sweepFailureMetadata } from "./sweep-metadata.js";
 import { recoverPendingCreation, pendingRecoveryHint } from './pending-creation.js';
 
@@ -28,13 +29,20 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
   // The seed is normally closed right after creation, so its CDP window ID must
   // be read while it is live. The create succeeds without it, so this lookup
   // never starts a Dia restart and never waits out the caller's own deadline.
-  const readSeedWindowId = async targetId => {
+  // With otherIds, the seed must be proven alone in its window: one shared
+  // window or one unanswered lookup, all under the same limit, gives no ID.
+  const readSeedWindowId = async (targetId, otherIds = []) => {
     if (typeof getWindowForTarget !== 'function' || !targetId) return undefined;
     try {
       const call = inventoryCall.getStore(), limit = AbortSignal.timeout(seedLookupMs);
       const signal = call?.signal ? AbortSignal.any([call.signal, limit]) : limit;
-      const info = await inventoryCall.run({ ...call, signal, noAutoHeal: true }, () => withinCall(getWindowForTarget(targetId)));
-      return Number.isSafeInteger(info?.windowId) && info.windowId >= 0 ? info.windowId : undefined;
+      const [seedWindowId, ...others] = await inventoryCall.run({ ...call, signal, noAutoHeal: true }, () =>
+        mapLimit([targetId, ...otherIds], LOOKUP_CONCURRENCY, async id => {
+          throwIfCancelled();
+          const info = await withinCall(getWindowForTarget(id));
+          return Number.isSafeInteger(info?.windowId) && info.windowId >= 0 ? info.windowId : undefined;
+        }));
+      return others.some(id => id === undefined || id === seedWindowId) ? undefined : seedWindowId;
     } catch (_) { throwIfCancelled(); return undefined; }
   };
   return async function createAgentWindow({ profileName, label = "", keepOpen = false, retry = 0, excludeWindowIds = [], initialInventory }) {
@@ -286,7 +294,8 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
           }
           diagnostics.pollMs = now() - started;
           if (!window) {
-            target = (await withinCall(getBrowserTargets())).find(target => target.targetId === created.targetId);
+            const latestPages = await withinCall(getBrowserTargets());
+            target = latestPages.find(target => target.targetId === created.targetId);
             const newWindows = lastInventory.filter(window => !inventory.some(original => original.id === window.id));
             const seedInExistingWindow = lastInventory.some(window => inventory.some(original => original.id === window.id) && window.profiles.some(profile => profile.tabs.some(tab => tab.url === seed)));
             diagnostics.diagnosis = seedInExistingWindow ? "seed_in_preexisting_window" : newWindows.length === 0 ? "target_without_native_window" : newWindows.length > 1 ? "ambiguous_native_windows" : "unresolved_seed_identity";
@@ -302,7 +311,11 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
             // under a stripped URL too. Its CDP window is the user's, never an anchor.
             const seedMayBeInExistingWindow = lastInventory.some(window => pending.beforeWindowIds?.includes(window.id) &&
               window.profiles.some(profile => profile.tabs.some(tab => !pending.beforeTabIds?.includes(tab.id))));
-            if (diagnostics.seedState === 'seed' && !seedMayBeInExistingWindow) recordAnchor(await readSeedWindowId(created.targetId));
+            // The native list can also miss that tab, so no other live page may share
+            // the seed's CDP window. Like matchAgentSeed, only pages have a window.
+            if (diagnostics.seedState === 'seed' && !seedMayBeInExistingWindow && Array.isArray(pending.beforeTargetIds)) {
+              recordAnchor(await readSeedWindowId(created.targetId, latestPages.filter(page => page.type === 'page' && page.targetId !== created.targetId).map(page => page.targetId)));
+            }
             registerPendingWindow(seed, { ...pending, seedTargetId: created.targetId, reason: diagnostics.diagnosis });
             if (diagnostics.seedState === 'gone' && newWindows.length <= 1 && !seedInExistingWindow) {
               diagnostics.cleanup = 'pending_preserved';
@@ -336,7 +349,9 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
           preserveRecovery();
           diagnostics.cleanup = "recovered_preserved";
           if (current.adopted) throw new Error("Agent window already adopted by a concurrent call; recovered agent window preserved; do not repeat window creation blindly");
-          const adopted = claimRecoveredWindow(profileName, [window], { read: readRegistry, register: registerWindow });
+          // A peer that promoted this record by its URL had no anchor to record.
+          const adopted = claimRecoveredWindow(profileName, [window], { read: readRegistry,
+            register: (id, entry) => registerWindow(id, { ...entry, cdpWindowId: entry.cdpWindowId ?? pending.cdpWindowId }) });
           if (!adopted) throw new Error("Recovered agent window could not be claimed; do not repeat window creation blindly");
           diagnostics.matchMethod = "adopted";
           unregisterPendingWindow(seed);
