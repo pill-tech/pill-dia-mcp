@@ -696,7 +696,18 @@ async function closeWithoutInventory(entry, { force, acknowledgeNavigation, erro
 loggedServer.tool("dia_window_close", "Close a Dia agent window and all of its tabs. Only windows opened by an agent can be closed; the user's own windows are refused. While scripting is busy it may return deferred:true; the window closes on the next sweep.", { windowId: z.string().min(1), force: z.boolean().default(false).describe("Also close another live agent session's window"), acknowledgeNavigation: z.union([z.number().int(), z.array(z.number().int()).min(1)]).optional().describe("To close after an outside navigation, pass the entryId (or a list, one per flagged tab) reported by this tool.") }, async args => safely(() => closeAgentWindow(args), "dia_window_close"));
 
 // Only a fresh, complete native read can show that a window is gone.
-const provesAbsence = state => !isCachedInventory(state) && completeInventory(state);
+const provesAbsence = state => {
+  if (!Array.isArray(state?.inventory) || isCachedInventory(state)) return false;
+  if (completeInventory(state)) return true;
+  // A window or tab that changes mid-read, such as the one being closed, makes the
+  // bulk read start over once. The second read is complete but keeps the reason.
+  if (state.bulkRetried !== true || state.fallbackReason !== 'identity_changed') return false;
+  // Every other check still applies. The reader's flags on the inventory array are
+  // non-enumerable, so a spread would lose them; copy the descriptors.
+  const flags = Object.getOwnPropertyDescriptors(state.inventory);
+  if (state.inventory.fallbackReason === 'identity_changed') flags.fallbackReason = { value: null };
+  return completeInventory({ ...state, fallbackReason: null, inventory: Object.defineProperties([], flags) });
+};
 async function peerClosedWindow(entry) {
   if (!entry) return null;
   throwIfCancelled();

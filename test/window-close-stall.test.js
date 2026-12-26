@@ -31,7 +31,7 @@ function fixture(t, owner) {
     sweepOptions: isolatedSweep(), lifecycleOptions: isolatedLifecycle(),
     server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) },
     windows: f.registry, tabs: { tabBindings: f.bindings },
-    readInventory: async options => { f.reads.push(options); f.onRead?.(f.reads.length); if (f.fault) throw f.fault; return { inventory: f.inventory, inventoryStale: f.stale, inventoryShared: f.shared, inventoryReused: f.reused, bulkFallback: f.bulkFallback }; },
+    readInventory: async options => { f.reads.push(options); f.onRead?.(f.reads.length); if (f.fault) throw f.fault; return { inventory: f.inventory, inventoryStale: f.stale, inventoryShared: f.shared, inventoryReused: f.reused, bulkFallback: f.bulkFallback, ...f.readFlags }; },
     dia: { closeDiaWindow: async id => { f.native.push(id); if (f.onNative) await f.onNative(id); if (f.nativeFault) throw f.nativeFault; f.inventory = f.inventory.filter(row => row.id !== id); } },
     cdp: { getBrowserTargets: async () => { if (f.cdpFault) throw f.cdpFault; return [...f.pages]; },
       getWindowForTarget: async id => { if (f.map) return f.map(id); return { windowId: f.mappings.get(id) }; },
@@ -542,3 +542,41 @@ for (const read of ['shared', 'bulkFallback']) test(`an inconclusive read cannot
   assert.equal(result.isError, true); assert.match(result.content[0].text, /has a close requested/);
   assert.ok(f.registry.readRegistry()[0].closeRequested);
 });
+
+// A bulk read restarted because a window changed mid-read, shaped as getDiaInventory
+// and the reader return it: flags on the array are non-enumerable.
+const retriedRead = (f, { state = {}, inventory = {} } = {}) => {
+  const metadata = { fallbackReason: 'identity_changed', bulkRetried: true };
+  f.readFlags = { ...metadata, ...state };
+  f.inventory = f.inventory.filter(row => row.id !== 'agent');
+  for (const [key, value] of Object.entries({ bulkFallback: false, ...metadata, ...inventory })) Object.defineProperty(f.inventory, key, { value });
+};
+const absenceSites = {
+  'verifying after a failed read': (f, flags) => failFirstRead(f, () => { peerSweeps(f); retriedRead(f, flags); }),
+  'a fresh read, record unregistered': (f, flags) => { f.fault = null; f.onRead = read => { if (read === 1) { peerSweeps(f); retriedRead(f, flags); } }; },
+  'a fresh read, record left registered': (f, flags) => { f.fault = null; f.onRead = read => { if (read === 1) retriedRead(f, flags); }; }
+};
+for (const [site, arrange] of Object.entries(absenceSites)) {
+  test(`a complete retried bulk read confirms a peer close: ${site}`, async t => {
+    const f = fixture(t); f.registry.requestWindowClose(f.entry);
+    arrange(f);
+    assert.deepEqual(await f.call(), PEER_CLOSED);
+    assert.deepEqual(f.registry.readRegistry(), []);
+    const [row] = closeRows(f);
+    assert.equal(row.ok, true); assert.equal(row.props.closedBy, 'peer_sweep');
+  });
+  for (const [flaw, flags] of [
+    ['bulkFallback on the state', { state: { bulkFallback: true } }], ['bulkFallback on the inventory', { inventory: { bulkFallback: true } }],
+    ['truncated state', { state: { truncated: true } }], ['truncated inventory', { inventory: { truncated: true } }],
+    ['another reason on the state', { state: { fallbackReason: 'unsupported_shape' } }], ['another reason on the inventory', { inventory: { fallbackReason: 'unsupported_shape' } }],
+    ['no retry', { state: { bulkRetried: false } }], ['shared read', { state: { inventoryShared: true } }]
+  ]) test(`a retried bulk read is no proof of a peer close with ${flaw}: ${site}`, async t => {
+    const f = fixture(t); f.registry.requestWindowClose(f.entry);
+    arrange(f, flags);
+    const result = await f.call();
+    assert.equal(result.isError, true, JSON.stringify(result));
+    assert.match(result.content[0].text, /could not be verified|Unknown Dia window|has a close requested/);
+    assert.ok(closeRows(f).every(row => row.props.closedBy === undefined));
+    assert.equal(f.registry.readRegistry().length, site.endsWith('left registered') ? 1 : 0);
+  });
+}
