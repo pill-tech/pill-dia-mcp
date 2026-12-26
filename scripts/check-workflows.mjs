@@ -11,9 +11,13 @@
 //   - no `pull_request_target` or `workflow_run` trigger
 //   - every job has a literal `timeout-minutes` of at most 60 and a versioned GitHub runner,
 //     never `*-latest`
+//   - every job container and service image is pinned to a `@sha256:` digest
 //   - every `uses` is one of the reviewed ACTIONS below, pinned to a 40-character commit SHA
 //     and with the inputs listed there (`persist-credentials: false` for actions/checkout)
 //   - no `${{ }}` inside `run` or `shell`
+//   - a `run` installs packages only with `npm ci --ignore-scripts`, so no dependency's own
+//     script runs; besides that it may only call `npm run` and `npm test`
+//   - every workflow but release.yml has the CONCURRENCY block, so a new push cancels the old run
 //   - no GitHub Actions cache: many actions turn one on by default, so an action is refused
 //     until its own cache rules are added to ACTIONS; sccache's GitHub backend is refused too
 import { readdirSync, readFileSync } from 'node:fs';
@@ -133,7 +137,13 @@ const PINNED_RUNNER = /^(?:ubuntu-\d+\.\d+|macos-\d+|windows-\d+)(?:-(?:arm|inte
 // Path parts are never empty, `.` or `..`: GitHub resolves those to the action without them.
 const PINNED_ACTION = /^(?!\.{1,2}\/)[\w.-]+(?:\/(?!\.{1,2}[/@])[\w.-]+)+@[0-9a-f]{40}$/;
 const BANNED_TRIGGERS = ['pull_request_target', 'workflow_run'];
-const SCCACHE = 'SCCACHE_GHA_ENABLED';
+const PINNED_IMAGE = /^\w[\w.:/-]*@sha256:[0-9a-f]{64}$/;
+// Any of these variables turns the cache on: SCCACHE_GHA_VERSION does without SCCACHE_GHA_ENABLED.
+const SCCACHE = 'SCCACHE_GHA_';
+const PACKAGE_MANAGER = /(?<![\w.@-])(?:npm|npx|pnpm|yarn)(?![\w/-])/;
+// Only these flags: npm lets a later one, even shortened, undo `--ignore-scripts`.
+const ALLOWED_NPM = /^npm (?:(?:run|test)(?: .*)?|ci --ignore-scripts(?: --no-audit| --no-fund)*)$/;
+const CONCURRENCY = new Map([['group', '${{ github.workflow }}-${{ github.ref }}'], ['cancel-in-progress', 'true']]);
 
 /** The reviewed actions: inputs each must set, and inputs it must not have. */
 const ACTIONS = new Map([
@@ -182,9 +192,12 @@ function names(node, word) {
   return Array.isArray(node) && node.some(value => names(value, word));
 }
 
-function triggers(on) {
+function triggers(on, report) {
   if (typeof on === 'string') return [on];
-  if (Array.isArray(on)) return on;
+  if (Array.isArray(on)) {
+    if (on.some(event => typeof event !== 'string')) report('`on` is a list with something other than trigger names; write it as a mapping');
+    return on.filter(event => typeof event === 'string');
+  }
   return isMap(on) ? [...on.keys()] : [];
 }
 
@@ -209,6 +222,23 @@ function runners(job, where, report) {
   return found.length ? found : [runsOn];
 }
 
+/** A job's `container` or one of its services: an image name, or a mapping with `image`. */
+function checkImage(owner, where, report) {
+  if (isMap(owner)) checkKeys(owner, where, report);
+  const image = isMap(owner) ? owner.get('image') : owner;
+  if (typeof image !== 'string' || !PINNED_IMAGE.test(image)) report(`${where}: image is not pinned to a \`@sha256:\` digest`);
+}
+
+/** Holds each command of a script that names a package manager to ALLOWED_NPM. */
+function checkInstalls(run, where, report) {
+  for (const part of run.replace(/\\\n/g, ' ').split(/[\n;&|()`]/)) {
+    const command = part.trim().replace(/ +/g, ' ');
+    if (PACKAGE_MANAGER.test(command) && !ALLOWED_NPM.test(command)) {
+      report(`${where}: \`${command}\` is not \`npm ci --ignore-scripts\` (with only --no-audit or --no-fund), \`npm run\` or \`npm test\``);
+    }
+  }
+}
+
 function checkStep(step, where, report) {
   if (!isMap(step)) return report(`${where}: not a mapping`);
   checkKeys(step, where, report);
@@ -218,6 +248,7 @@ function checkStep(step, where, report) {
   if ((typeof run === 'string') === (typeof uses === 'string')) return report(`${where}: needs one of \`run\` or \`uses\``);
   if (typeof run === 'string') {
     if (hasExpression(run)) report(`${where}: \`\${{ }}\` inside \`run\`; pass it through \`env\``);
+    checkInstalls(run, where, report);
     if (hasExpression(step.get('shell'))) report(`${where}: \`\${{ }}\` inside \`shell\``);
     return;
   }
@@ -248,6 +279,8 @@ function checkJob(job, where, mayWrite, report) {
       report(`${where}: runner \`${runner}\` is not a pinned GitHub image`);
     }
   }
+  if (job.has('container')) checkImage(job.get('container'), `${where} container`, report);
+  for (const [name, service] of section(job, 'services', where, report)) checkImage(service, `${where} service ${name}`, report);
   const allowed = [...section(job, 'permissions', where, report)].every(([scope, access]) =>
     access === 'none' || (scope === 'contents' && (access === 'read' || (mayWrite && access === 'write'))));
   if (!allowed) report(`${where}: \`permissions\` wider than allowed`);
@@ -269,15 +302,21 @@ export function checkWorkflow(text, file) {
   }
   checkKeys(workflow, 'top level', report);
   checkShared(workflow, 'top level', report);
-  if (names(workflow, SCCACHE)) report(`\`${SCCACHE}\` keeps sccache's results in the GitHub Actions cache`);
+  if (names(workflow, SCCACHE)) report(`\`${SCCACHE}*\` keeps sccache's results in the GitHub Actions cache`);
   const on = workflow.get('on');
   if (isMap(on)) checkKeys(on, 'on', report);
-  const events = triggers(on);
+  const events = triggers(on, report);
   if (!events.length) report('no `on` triggers');
   for (const event of events) if (BANNED_TRIGGERS.includes(event.toLowerCase())) report(`trigger \`${event}\``);
   const permissions = section(workflow, 'permissions', 'top level', report);
   if (permissions.size !== 1 || permissions.get('contents') !== 'read') {
     report('top-level `permissions` is not exactly `contents: read`');
+  }
+  if (file !== 'release.yml') {
+    const concurrency = section(workflow, 'concurrency', 'top level', report);
+    for (const [key, value] of CONCURRENCY) {
+      if (concurrency.get(key) !== value) report(`top-level \`concurrency\` without \`${key}: ${value}\``);
+    }
   }
   const jobs = workflow.get('jobs');
   if (!isMap(jobs) || !jobs.size) report('no `jobs`');

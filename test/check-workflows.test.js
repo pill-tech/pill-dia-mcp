@@ -30,6 +30,12 @@ test("this repository's workflows keep every rule", () => {
   assert.deepEqual(checkWorkflow(release, 'release.yml'), []);
 });
 
+const DIGEST = `sha256:${'b'.repeat(64)}`;
+const INSTALL = 'npm ci --ignore-scripts --no-audit --no-fund';
+const CONCURRENCY = 'concurrency:\n  group: ${{ github.workflow }}-${{ github.ref }}\n  cancel-in-progress: true\n';
+/** ci.yml with more keys in its first job. */
+const inJob = more => edit(ci, '    timeout-minutes: 15\n', `    timeout-minutes: 15\n${more}`);
+
 const breaks = [
   ['a tag instead of a SHA', /not pinned to a commit SHA/, edit(ci, /actions\/checkout@\w+/.exec(ci)[0], 'actions/checkout@v7')],
   ['a short SHA', /not pinned to a commit SHA/, edit(ci, /actions\/checkout@\w+/.exec(ci)[0], 'actions/checkout@3d3c42e')],
@@ -74,10 +80,33 @@ const breaks = [
   ...['actions/cache/restore', 'actions/setup-go', 'actions/github-script', 'astral-sh/setup-uv', 'docker/setup-buildx-action',
     'docker/setup-qemu-action', 'oven-sh/setup-bun'].map(name =>
     [`the unreviewed ${name}`, /is not a reviewed action/, edit(ci, 'run: npm test', `uses: ${name}@${SHA}`)]),
-  ["sccache's GitHub cache for a workflow", /SCCACHE_GHA_ENABLED/, edit(ci, 'jobs:\n', 'env:\n  SCCACHE_GHA_ENABLED: "true"\n\njobs:\n')],
-  ["sccache's GitHub cache for a job", /SCCACHE_GHA_ENABLED/, edit(ci, '    timeout-minutes: 15\n', '    timeout-minutes: 15\n    env:\n      SCCACHE_GHA_ENABLED: on\n')],
-  ["sccache's GitHub cache for a step", /SCCACHE_GHA_ENABLED/, edit(ci, 'run: npm test', 'run: npm test\n        env:\n          SCCACHE_GHA_ENABLED: 1')],
-  ["sccache's GitHub cache set by a script", /SCCACHE_GHA_ENABLED/, edit(ci, 'run: npm test', 'run: echo SCCACHE_GHA_ENABLED=true >> "$GITHUB_ENV"')],
+  ["sccache's GitHub cache for a workflow", /`SCCACHE_GHA_\*` keeps/, edit(ci, 'jobs:\n', 'env:\n  SCCACHE_GHA_ENABLED: "true"\n\njobs:\n')],
+  ["sccache's GitHub cache for a job", /`SCCACHE_GHA_\*` keeps/, edit(ci, '    timeout-minutes: 15\n', '    timeout-minutes: 15\n    env:\n      SCCACHE_GHA_ENABLED: on\n')],
+  ["sccache's GitHub cache for a step", /`SCCACHE_GHA_\*` keeps/, edit(ci, 'run: npm test', 'run: npm test\n        env:\n          SCCACHE_GHA_ENABLED: 1')],
+  ["sccache's GitHub cache set by a script", /`SCCACHE_GHA_\*` keeps/, edit(ci, 'run: npm test', 'run: echo SCCACHE_GHA_ENABLED=true >> "$GITHUB_ENV"')],
+  ["sccache's GitHub cache by version alone", /`SCCACHE_GHA_\*` keeps/, inJob('    env:\n      SCCACHE_GHA_VERSION: "1"\n')],
+  ['a mapping in a list of triggers', /`on` is a list with something other than trigger names/,
+    edit(ci, 'on:\n  push:\n    branches: [main]\n  pull_request:\n  workflow_dispatch:\n', 'on:\n  - pull_request\n  - push:\n      branches: [main]\n')],
+  // Job images: everything but a digest can move.
+  ...['node:latest', 'node:24', 'node', `node@sha256:${'b'.repeat(63)}`, '${{ matrix.image }}', '""'].flatMap(image => [
+    [`the container ${image}`, /job test container: image is not pinned/, inJob(`    container: ${image}\n`)],
+    [`the container image ${image}`, /job test container: image is not pinned/, inJob(`    container:\n      image: ${image}\n`)],
+    [`the service image ${image}`, /job test service db: image is not pinned/, inJob(`    services:\n      db:\n        image: ${image}\n`)]
+  ]),
+  ['a container with no value', /container: image is not pinned/, inJob('    container:\n')],
+  ['a container Image', /container: key `Image` is not lower case/, inJob(`    container:\n      image: node@${DIGEST}\n      Image: node:latest\n`)],
+  ['a floating second service', /service cache: image is not pinned/, inJob(`    services:\n      db:\n        image: postgres@${DIGEST}\n      cache:\n        image: redis:8\n`)],
+  ['services from an expression', /`services` is not a mapping/, inJob('    services: ${{ fromJSON(vars.SERVICES) }}\n')],
+  // Package scripts: npm takes the last of repeated flags, and `--flag false` as `--flag=false`.
+  ...['npm ci', 'npm ci --no-audit --no-fund', 'npm install --ignore-scripts', 'npm ci --ignore-scripts=false', 'npm ci --ignore-scripts false',
+    'npm ci --ignore-scripts --no-ignore-scripts', 'npm --prefix sub ci', 'npm  ci', 'npm rebuild', 'npm exec x',
+    'npx x', 'pnpm install', 'yarn', 'cd sub && npm ci', 'echo "$(npm ci)"', 'bash -c "npm ci"', '/usr/bin/npm ci', 'npm test && npm ci',
+    '|\n          npm run build\n          npm ci', '|\n          npm \\\n            ci'].map(run =>
+    [`installing with ${JSON.stringify(run)}`, /is not `npm ci --ignore-scripts`/, edit(ci, INSTALL, run)]),
+  ['no concurrency', /`concurrency` without `group/, edit(ci, CONCURRENCY, '')],
+  ['concurrency as a bare group', /`concurrency` is not a mapping/, edit(ci, CONCURRENCY, 'concurrency: ci\n')],
+  ['concurrency that cancels nothing', /`concurrency` without `cancel-in-progress: true`/, edit(ci, 'cancel-in-progress: true', 'cancel-in-progress: false')],
+  ['one concurrency group for every branch', /`concurrency` without `group/, edit(ci, '-${{ github.ref }}', '')],
   ['an env from an expression', /`env` is not a mapping/, edit(ci, 'run: npm test', 'run: npm test\n        env: ${{ fromJSON(vars.ENV) }}')],
   ['the npm cache', /setup-node with `cache`/, edit(ci, 'package-manager-cache: false', 'package-manager-cache: false\n          cache: npm')],
   ["setup-node's own default cache", /package-manager-cache/, edit(ci, '          package-manager-cache: false\n', '')],
@@ -100,6 +129,25 @@ const breaks = [
 for (const [what, expected, text] of breaks) {
   test(`refuses ${what}`, () => assert.match(checkWorkflow(text, 'ci.yml').join('\n'), expected));
 }
+
+test('allows pinned job images, and npm scripts beside the install', () => {
+  for (const more of [
+    `    container: node@${DIGEST}\n`, `    container:\n      image: ghcr.io/x/node:24@${DIGEST} # 24\n`,
+    `    services:\n      db:\n        image: localhost:5000/postgres@${DIGEST}\n        ports: ["5432:5432"]\n`
+  ]) assert.deepEqual(checkWorkflow(inJob(more), 'ci.yml'), [], more);
+  for (const run of [
+    'npm ci --ignore-scripts', 'npm run build -- --out x', 'npm test && npm run check', 'cat ~/.npmrc npm-debug.log',
+    `|\n          ${INSTALL.replace(' --no-audit', ' \\\n            --no-audit')}\n          npm test`
+  ]) assert.deepEqual(checkWorkflow(edit(ci, INSTALL, run), 'ci.yml'), [], run);
+});
+
+test('both workflows run this check before installing anything', () => {
+  for (const [text, job] of [[ci, 'test'], [release, 'release']]) {
+    const runs = parseWorkflow(text).get('jobs').get(job).get('steps').map(step => step.get('run'));
+    const check = runs.indexOf('bash scripts/check-workflows.sh');
+    assert.ok(check >= 0 && check < runs.indexOf(INSTALL), job);
+  }
+});
 
 test('release.yml may write contents and nothing else', () => {
   const wider = edit(release, '      contents: write\n', '      contents: write\n      packages: write\n');

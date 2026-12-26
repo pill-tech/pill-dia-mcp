@@ -32,6 +32,7 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
+      - run: bash scripts/check-workflows.sh
       - name: Tag matches package.json
         run: test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
       - run: npm ci --ignore-scripts --no-audit --no-fund
