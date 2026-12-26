@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createBridge } from '../src/server.js';
-import { logContext, safeLine } from '../src/toollog.js';
+import { logContext, observed, safeLine } from '../src/toollog.js';
 import { runOsascript } from '../src/dia.js';
 import * as cdp from '../src/cdp.js';
 import { createMappedTab, observeTabTakeovers } from '../src/tabs.js';
@@ -209,6 +209,36 @@ test('all 17 MCP tools registered once; native focus/close/activation and screen
   for(const name of ['tool.call','tab.focus','tab.close','tab.activate','page.screenshot']) outcomes(name);
   assert.ok(lines('tool.call').some(l=>l.error?.tag==='modal_dialog'));
   assert.doesNotMatch(JSON.stringify(samples),/COOKIE_SECRET|SCRIPT_SECRET/);
+});
+test('tab.focus logs whether the focus took and the front app bundle id, never names, titles or warnings', async () => {
+  const focus = async value => {
+    const rows = [];
+    await logContext.run({ write: input => rows.push(input), callId: '123', tool: 'dia_tab_focus' }, () => observed('tabs', 'tab.focus', async () => value, { ids: { tabId: '101' } }));
+    assert.equal(rows.length, 1);
+    const line = safeLine(rows[0], new Date('2026-11-13T12:00:00Z'));
+    assert.equal(line.ok, true); assert.equal(line.ids.tabId, '101');
+    assert.doesNotMatch(JSON.stringify(line), /SECRET|Google Chrome|warning/);
+    return line.props;
+  };
+  const outcome = ({ focused, appFrontmost, windowFrontmost, tabActive, frontmostBundleId }) => ({ focused, appFrontmost, windowFrontmost, tabActive, frontmostBundleId });
+  const taken = { focused: true, appFrontmost: true, windowFrontmost: true, tabActive: true };
+  assert.deepEqual(outcome(await focus({ tabId: '101', profile: 'Alpha', windowId: '100', ...taken, frontmostApp: { name: 'Dia', bundleId: 'company.thebrowser.dia' } })),
+    { ...taken, frontmostBundleId: 'company.thebrowser.dia' });
+  const missed = { focused: false, appFrontmost: false, windowFrontmost: false, tabActive: true };
+  const behind = await focus({ ...missed, title: 'TITLE_SECRET', url: 'https://example.com/?token=URL_SECRET',
+    frontmostApp: { name: 'Google Chrome', bundleId: 'com.google.Chrome', title: 'TITLE_SECRET' }, warning: 'Google Chrome is still the frontmost app WARNING_SECRET' });
+  assert.deepEqual(outcome(behind), { ...missed, frontmostBundleId: 'com.google.Chrome' });
+  for (const key of ['title', 'url', 'frontmostApp', 'name', 'warning']) assert.equal(key in behind, false, key);
+  // No readable front app is null; a value that is not a bundle id is dropped.
+  for (const frontmostApp of [null, undefined, { name: 'NAME_SECRET', bundleId: '' }, { name: 'NAME_SECRET', bundleId: 7 }]) assert.equal((await focus({ ...missed, frontmostApp })).frontmostBundleId, null);
+  for (const bundleId of ['com.example app SECRET', 'https://example.com/?token=SECRET', 'com.example.app\nSECRET', 'a'.repeat(129)]) assert.equal('frontmostBundleId' in await focus({ ...missed, frontmostApp: { bundleId } }), false);
+  // Flags that are not booleans are dropped, and a focus without a result still logs.
+  const odd = await focus({ focused: 'SECRET', appFrontmost: 1, windowFrontmost: null });
+  for (const key of ['focused', 'appFrontmost', 'windowFrontmost', 'tabActive']) assert.equal(key in odd, false, key);
+  assert.equal('frontmostBundleId' in (await focus(undefined) || {}), false);
+  // Only tab.focus carries these fields.
+  const other = safeLine({ component: 'tabs', name: 'tab.close', kind: 'perf', ok: true, props: { ...taken, frontmostBundleId: 'com.google.Chrome' } });
+  for (const key of [...Object.keys(taken), 'frontmostBundleId']) assert.equal(key in (other.props || {}), false, key);
 });
 test('90 second default deadline is recorded even when handler is abandoned; sink failure preserves reply', async t => {
   const handlers=new Map();

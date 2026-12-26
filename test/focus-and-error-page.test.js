@@ -14,7 +14,7 @@ const guardedExecFile = mock.fn(forbidNative);
 guardedExecFile[promisify.custom] = forbidNative;
 childProcess.execFile = guardedExecFile;
 syncBuiltinESMExports();
-const { closeDiaTab, executeDiaJavascript, focusDiaTab, focusDiaProfile, verifyDiaFocus, FOCUS_VERIFY_TIMEOUT_MS, FOCUS_RETRY_AFTER_POLLS, FOCUS_RAISE_ATTEMPTS } = await import("../src/dia.js");
+const { activateDiaApp, closeDiaTab, executeDiaJavascript, focusDiaTab, focusDiaProfile, verifyDiaFocus, OPEN_ACTIVATE_TIMEOUT_MS, FOCUS_VERIFY_TIMEOUT_MS, FOCUS_RETRY_AFTER_POLLS, FOCUS_RAISE_ATTEMPTS } = await import("../src/dia.js");
 const { inventoryCall } = await import("../src/inventory-context.js");
 const { SCRIPT_STEPS } = await import("../src/osascript-metadata.js");
 const { createBridge } = await import("../src/server.js");
@@ -88,8 +88,8 @@ test("verifyDiaFocus: two missed polls trigger the single retry, before the dead
 });
 
 test("verifyDiaFocus: slow frontmost reads still get the activation retry once the same wait has passed in time", async () => {
-  // Each read takes 275 ms (the JXA fallback under load): only one poll fits in
-  // the 500 ms deadline, so a poll count alone would never retry.
+  // Each read takes 275 ms (the JXA fallback under load), so the wait for two
+  // polls has passed in time before a single poll has been counted.
   const c = clock(), order = [];
   let activated = false;
   const frontmost = async () => { order.push("read"); c.sleep(275); c.sleeps.pop(); return activated ? DIA : CHROME; };
@@ -104,8 +104,69 @@ test("verifyDiaFocus: slow frontmost reads still get the activation retry once t
   assert.equal(missed.focused, false); assert.equal(never.mock.callCount(), 1);
   // A first read that already passes the deadline leaves no time for a retry.
   const c3 = clock(), late = mock.fn(async () => {});
-  await verifyDiaFocus({ windowIndex: 1, diaPid: 4242 }, { frontmost: async () => { c3.sleep(600); c3.sleeps.pop(); return CHROME; }, activate: late, ...c3 });
+  await verifyDiaFocus({ windowIndex: 1, diaPid: 4242 }, { frontmost: async () => { c3.sleep(FOCUS_VERIFY_TIMEOUT_MS + 100); c3.sleeps.pop(); return CHROME; }, activate: late, ...c3 });
   assert.equal(late.mock.callCount(), 0);
+});
+
+test("verifyDiaFocus: an activation retry that lands 650 ms later is still seen before the deadline", async () => {
+  assert.equal(FOCUS_VERIFY_TIMEOUT_MS, 1_500);
+  const c = clock();
+  let activatedAt = null;
+  const activate = mock.fn(async () => { activatedAt = c.now(); });
+  const frontmost = async () => activatedAt !== null && c.now() - activatedAt >= 650 ? DIA : CHROME;
+  const result = await verifyDiaFocus({ windowId: "w1", windowIndex: 1, tabActive: true, diaPid: 4242 }, { frontmost, activate, ...c });
+  assert.equal(result.focused, true); assert.equal(result.warning, undefined);
+  assert.equal(activate.mock.callCount(), 1);
+  assert.equal(c.sleeps.reduce((a, b) => a + b, 0), 750, "two polls before the retry, then its 650 ms");
+});
+
+test("activateDiaApp brings a running Dia forward with open -b, without the fallback", async () => {
+  const execute = mock.fn(async () => ({ stdout: "", stderr: "" })), fallback = mock.fn(async () => {}), alive = mock.fn(() => true);
+  const controller = new AbortController();
+  const result = await inventoryCall.run({ signal: controller.signal }, () => activateDiaApp(4242, { execute, fallback, alive }));
+  assert.deepEqual(result, { activated: true, method: "open" });
+  assert.deepEqual(alive.mock.calls.map(call => call.arguments), [[4242]]);
+  assert.equal(OPEN_ACTIVATE_TIMEOUT_MS, 2_000);
+  assert.deepEqual(execute.mock.calls.map(call => call.arguments), [["/usr/bin/open", ["-b", "company.thebrowser.dia"],
+    { timeout: OPEN_ACTIVATE_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 64 * 1024, signal: controller.signal }]]);
+  assert.equal(fallback.mock.callCount(), 0);
+});
+
+test("activateDiaApp never launches a Dia that is not running", async t => {
+  const kill = t.mock.method(process, "kill", () => { throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" }); });
+  const execute = mock.fn(async () => {}), fallback = mock.fn(async () => {});
+  for (const pid of [4242, null, undefined, 0, -1, 1.5, NaN, "4242"]) {
+    assert.deepEqual(await activateDiaApp(pid, { execute, fallback }), { activated: false, skipped: "not_running" }, String(pid));
+  }
+  assert.deepEqual(kill.mock.calls.map(call => call.arguments), [[4242, 0]], "only a real pid is probed, and only with signal 0");
+  assert.equal(execute.mock.callCount(), 0); assert.equal(fallback.mock.callCount(), 0);
+  // A process this user may not signal is still running; any other error is not proof of one.
+  for (const [code, calls] of [["EPERM", 1], ["EINVAL", 0]]) {
+    kill.mock.mockImplementation(() => { throw Object.assign(new Error(code), { code }); });
+    execute.mock.resetCalls();
+    await activateDiaApp(4242, { execute, fallback });
+    assert.equal(execute.mock.callCount(), calls, code);
+  }
+  kill.mock.mockImplementation(() => true);
+  assert.deepEqual(await activateDiaApp(4242, { execute, fallback }), { activated: true, method: "open" });
+});
+
+test("activateDiaApp falls back to AppKit activation when open fails, but not when the tool was cancelled", async () => {
+  const fallback = mock.fn(async () => ({ activated: true })), alive = () => true;
+  assert.deepEqual(await activateDiaApp(4242, { execute: async () => { throw new Error("open failed"); }, fallback, alive }), { activated: true });
+  assert.deepEqual(fallback.mock.calls.map(call => call.arguments), [[4242]]);
+  fallback.mock.resetCalls();
+  // Cancelled while open hangs, and open failing because of the cancellation.
+  for (const stage of ["hangs", "throws"]) {
+    const controller = new AbortController(), cancelled = new Error(`tool cancelled while open ${stage}`);
+    const execute = async () => { controller.abort(cancelled); if (stage === "throws") throw new Error("open killed"); return new Promise(() => {}); };
+    await assert.rejects(inventoryCall.run({ signal: controller.signal }, () => activateDiaApp(4242, { execute, fallback, alive })), cancelled);
+  }
+  // Cancelled before it started: nothing runs at all.
+  const controller = new AbortController(), execute = mock.fn(async () => {});
+  controller.abort(new Error("already cancelled"));
+  await assert.rejects(inventoryCall.run({ signal: controller.signal }, () => activateDiaApp(4242, { execute, fallback, alive })), /already cancelled/);
+  assert.equal(execute.mock.callCount(), 0); assert.equal(fallback.mock.callCount(), 0);
 });
 
 test("verifyDiaFocus: cancelling the tool interrupts an in-flight frontmost read or activation", async () => {
@@ -165,10 +226,10 @@ function workspace(bundleId) {
 // declare const Dia.
 // frontmostBefore: the bundle id NSWorkspace reports as frontmost before the
 // focus script activates Dia; null makes that read fail.
-function jxaFixture({ objc = true, activateFn = true, windowIndex = 2, activeTabAfterFocus = true, indexReadable = true, frontmostBefore = DIA.bundleId } = {}) {
+function jxaFixture({ objc = true, activateFn = true, windowIndex = 2, activeTabAfterFocus = true, focusTakes = () => activeTabAfterFocus, indexReadable = true, frontmostBefore = DIA.bundleId } = {}) {
   const calls = [];
   let index = windowIndex, active = "t1";
-  const tabs = ["t1", "t2"].map(id => ({ id: () => id, focus: () => { calls.push(["focus", id]); if (activeTabAfterFocus) active = id; } }));
+  const tabs = ["t1", "t2"].map(id => ({ id: () => id, focus: () => { calls.push(["focus", id]); if (focusTakes()) active = id; } }));
   const profile = { name: () => "Alpha", tabs: () => tabs, focus: () => calls.push(["profileFocus"]) };
   const window = { id: () => "win-1", profiles: () => [profile], activeTab: () => tabs.find(tab => tab.id() === active) };
   Object.defineProperty(window, "index", {
@@ -515,6 +576,59 @@ test("verifyDiaFocus: a recheck that fails or returns nothing leaves the window 
     if (stage === "hangs") controller.abort(new Error(`tool cancelled while the recheck ${stage}`));
     await assert.rejects(pending, new RegExp(`tool cancelled while the recheck ${stage}`));
   }
+});
+
+test("verifyDiaFocus: an inactive tab in an already-front window is rechecked, and only for a tab focus", async () => {
+  const native = { windowId: "w1", windowIndex: 1, tabActive: false, diaPid: 4242, diaWasFrontmost: true };
+  const verify = (answer, options = {}, state = native) => {
+    const recheck = mock.fn(async () => { if (answer instanceof Error) throw answer; return answer; });
+    return verifyDiaFocus(state, { frontmost: fronts(DIA).frontmost, recheck, ...clock(), ...options }).then(result => ({ result, calls: recheck.mock.callCount() }));
+  };
+  const recovered = await verify({ windowIndex: 1, tabActive: true });
+  assert.equal(recovered.calls, 1); assert.equal(recovered.result.tabActive, true); assert.equal(recovered.result.focused, true);
+  assert.equal(recovered.result.warning, undefined);
+  // Still inactive, or a recheck that failed: not focused.
+  for (const answer of [{ windowIndex: 1, tabActive: false }, null, new Error("osascript failed")]) {
+    const { result, calls } = await verify(answer);
+    assert.equal(calls, 1); assert.equal(result.tabActive, false); assert.equal(result.focused, false);
+  }
+  // A profile focus has no tab to recheck; a closed or unknown window has nothing to refocus.
+  const profile = await verify({ windowIndex: 1, tabActive: true }, { kind: "profile" });
+  assert.equal(profile.calls, 0); assert.equal(profile.result.focused, true);
+  for (const windowIndex of [0, null]) {
+    const { result, calls } = await verify({ windowIndex: 1, tabActive: true }, {}, { ...native, windowIndex });
+    assert.equal(calls, 0, String(windowIndex)); assert.equal(result.focused, false);
+  }
+});
+
+test("focusDiaTab refocuses a tab that did not become active in Dia's front window, without reordering windows", async () => {
+  // focus() takes effect only from the given call on; earlier ones leave t1 active.
+  const focusesTab = from => { let count = 0; return () => ++count >= from; };
+  for (const [from, focuses, runs, focused] of [[2, 2, 1, true], [1 + FOCUS_RAISE_ATTEMPTS + 1, 1 + FOCUS_RAISE_ATTEMPTS + 1, 2, true], [Infinity, 1 + 2 * FOCUS_RAISE_ATTEMPTS, 2, false]]) {
+    const j = jxaFixture({ windowIndex: 1, focusTakes: focusesTab(from) });
+    let scripts = 0;
+    const result = await focusDiaTab("t2", { run: source => { scripts++; return j.run(source); }, frontmost: fronts(DIA).frontmost, ...clock() });
+    const what = `focus works from call ${from}`;
+    assert.equal(j.calls.filter(call => call[0] === "focus").length, focuses, what);
+    assert.equal(scripts, runs, what);
+    assert.ok(!j.calls.some(call => call[0] === "index"), `${what}: the front window is never reordered`);
+    assert.equal(result.windowFrontmost, true, what); assert.equal(result.tabActive, focused, what); assert.equal(result.focused, focused, what);
+    if (!focused) assert.match(result.warning, /this tab did not become the active tab/);
+  }
+});
+
+test("an activation retry through open -b that brings the user's window forward is followed by a re-raise of the target", async () => {
+  const j = multiWindowFixture({ focusRaises: true, frontmostBefore: CHROME.bundleId }), r = recorded(j);
+  let front = CHROME;
+  const execute = mock.fn(async () => { front = DIA; j.raise("user-win"); return { stdout: "", stderr: "" }; });
+  const fallback = mock.fn(async () => {});
+  const result = await focusDiaTab("a2", { run: r.run, frontmost: async () => front, activate: pid => activateDiaApp(pid, { execute, fallback, alive: () => true }), ...clock() });
+  assert.equal(execute.mock.callCount(), 1); assert.equal(fallback.mock.callCount(), 0);
+  assert.deepEqual(r.runs.map(([label]) => label), ["focus tab a2", "refocus tab a2"]);
+  assert.equal(r.runs[1][1].windowIndex, 1);
+  assert.equal(result.focused, true); assert.equal(result.windowId, "agent-win"); assert.equal(result.warning, undefined);
+  assert.deepEqual(j.order(), ["agent-win", "user-win"]);
+  assert.equal(j.USER.active, "u1", "the user's window keeps its tab");
 });
 
 // The focus script activated Dia from another app and read the target at index 1,

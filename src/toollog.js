@@ -111,6 +111,7 @@ export function safeFileExtension(value) {
 const TAB_AGE_SOURCES = new Set(['agent_window', 'new_window']);
 const LONG_LIVED_MEMORY_REASONS = new Set(['frame_pid_mapping_missing', 'frame_window_mapping_missing', 'shared_renderer', 'renderer_identity_unavailable',
   'process_snapshot_unavailable', 'targets_changed', 'trace_byte_cap', 'trace_busy', 'trace_failed']);
+const FOCUS_OUTCOMES = ['focused', 'appFrontmost', 'windowFrontmost', 'tabActive'];
 export function safeLine(input, now = new Date(), { stamp = true } = {}) {
   if (!EVENT_NAMES.has(input.name) || !components.has(input.component) || !['event', 'perf', 'error'].includes(input.kind)) return null;
   const line = { ts: now.toISOString(), tool: 'dia', component: input.component, kind: input.kind, name: input.name };
@@ -252,6 +253,11 @@ export function safeLine(input, now = new Date(), { stamp = true } = {}) {
     const age = input.props?.sharedAgeMs;
     if (age === null || (Number.isFinite(age) && age >= 0)) props.sharedAgeMs = age;
     if (Object.hasOwn(input.props || {}, 'postKillMs')) props.postKillMs = safePostKillMs(input.props.postKillMs);
+  }
+  if (input.name === 'tab.focus') {
+    for (const key of FOCUS_OUTCOMES) if (typeof input.props?.[key] === 'boolean') props[key] = input.props[key];
+    const bundleId = input.props?.frontmostBundleId;
+    if (bundleId === null || (typeof bundleId === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(bundleId))) props.frontmostBundleId = bundleId;
   }
   if (input.name === 'bridge.start') {
     const startedAt = input.props?.startedAt;
@@ -669,10 +675,19 @@ function toolErrorProps(error) {
   const props = errorProps(error);
   return { ...props, causeErrorClass: props.causeErrorClass || props.cdpFailure || props.errorClass || 'other' };
 }
+// A focus that ran but did not take still returns normally, so its outcome is
+// logged: flags and the front app's bundle id, never its name, a title or the warning.
+function focusOutcome(value) {
+  if (!value || typeof value !== 'object') return {};
+  const bundleId = value.frontmostApp?.bundleId;
+  return { ...Object.fromEntries(FOCUS_OUTCOMES.filter(key => typeof value[key] === 'boolean').map(key => [key, value[key]])),
+    frontmostBundleId: typeof bundleId === 'string' && bundleId ? bundleId : null };
+}
 export async function observed(component, name, fn, fields = {}) {
   const started = performance.now();
   try { const value = await fn(); emit(component, name, { kind: 'perf', ...fields,
     ...(name === 'inventory.read' ? { props: { ...fields.props, ...inventoryFallbackMetadata(value) } } : {}),
+    ...(name === 'tab.focus' ? { props: { ...fields.props, ...focusOutcome(value) } } : {}),
     ...(name === 'profile.lookup' ? { props: { ...fields.props, hit: true } } : {}), durationMs: performance.now() - started, ok: true }); return value; }
   catch (error) { emit(component, name, { ...fields, props: { ...fields.props, ...errorProps(error),
     ...(name === 'inventory.read' ? { ...inventoryFallbackMetadata(error), ...automationProcessMetadata(error) } : {}),

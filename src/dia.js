@@ -726,10 +726,12 @@ try { const win = ${windowExpr}; if (win.minimized()) { win.minimized = false; u
 // raises its window inside Dia. Bounded, and a no-op once the window is in front.
 // Only a window anchored by its id is raised: without one, a positional specifier
 // may already name another window once activation reorders them.
+// tabInactiveExpr, when given, reads whether the window's active tab is still not
+// the target: a window already in front is then refocused too, never reordered.
 // Only Dia's own scripting is used: no System Events, so no Accessibility prompt.
 export const FOCUS_RAISE_ATTEMPTS = 3;
 export const FOCUS_RAISE_SETTLE_S = 0.05;
-function jxaRaiseTarget(refocus) {
+function jxaRaiseTarget(refocus, tabInactiveExpr = "") {
   return `
 for (let attempt = 0; attempt < ${FOCUS_RAISE_ATTEMPTS}; attempt++) {
   const win = diaWindowById(targetWindowId, null);
@@ -737,10 +739,12 @@ for (let attempt = 0; attempt < ${FOCUS_RAISE_ATTEMPTS}; attempt++) {
   const index = diaWindowOrder(win, targetWindowId);
   // Only a window known to sit behind another is raised: an unreadable order
   // gives nothing to check a raise against.
-  if (!Number.isInteger(index) || index <= 1) break;
-  try { win.index = 1; } catch (_) {}
-  const raised = diaWindowOrder(win, targetWindowId) === 1;
-  if (!raised) { try { ${refocus} } catch (_) {} }
+  if (!Number.isInteger(index) || index < 1) break;
+  const needsRaise = index > 1;
+  const needsTab = ${tabInactiveExpr || "false"};
+  if (!needsRaise && !needsTab) break;
+  if (needsRaise) { try { win.index = 1; } catch (_) {} }
+  if ((needsRaise && diaWindowOrder(win, targetWindowId) !== 1) || needsTab) { try { ${refocus} } catch (_) {} }
   if (typeof delay === "function") delay(${FOCUS_RAISE_SETTLE_S});
 }`;
 }
@@ -781,7 +785,7 @@ try {
     }
   }
 } catch (_) {}
-${jxaRaiseTarget(refocus)}
+${jxaRaiseTarget(refocus, tabCheck ? JXA_TAB_INACTIVE : "")}
 ${jxaReadFocusTarget(windowExpr, tabCheck, "diaWasFrontmost === true")}`;
 }
 
@@ -808,6 +812,9 @@ if (finalWindow) {
 }
 
 const JXA_TAB_ACTIVE_CHECK = 'try { tabActive = String(finalWindow.activeTab().id()) === wanted; } catch (_) {}';
+// jxaRaiseTarget's win and the script's wanted tab id. An unreadable active tab is
+// not refocused: nothing could tell whether the refocus worked.
+const JXA_TAB_INACTIVE = "(function(){ try { return String(win.activeTab().id()) !== wanted; } catch (_) { return false; } })()";
 
 // Run once Dia is confirmed frontmost, when the focus script's window read may
 // predate Dia's activation: raises the target window again by id and reads it.
@@ -822,14 +829,16 @@ let windowIndex = 0, tabActive = null, windowUnconfirmed = false;
 const target = diaWindowById(targetWindowId, null);
 const found = target ? ${findTarget} : null;
 if (found) {
-  ${jxaRaiseTarget(refocus)}
+  ${jxaRaiseTarget(refocus, tabCheck ? JXA_TAB_INACTIVE : "")}
 }
 ${jxaReadFocusTarget("null", tabCheck)}
 JSON.stringify({ windowIndex, tabActive });
 `;
 }
 
-export const FOCUS_VERIFY_TIMEOUT_MS = 500;
+// Leaves the activation retry (~100 ms in) time to land: macOS took up to ~270 ms
+// to switch apps after an activation request.
+export const FOCUS_VERIFY_TIMEOUT_MS = 1_500;
 export const FOCUS_VERIFY_INTERVAL_MS = 50;
 export const FOCUS_RETRY_AFTER_POLLS = 2;
 const focusSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -839,9 +848,9 @@ const focusSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 // true only when Dia is the frontmost app, the window is Dia's front window and
 // the tab is its window's active tab. frontmost null skips the read (unverified).
 // recheck, when given, runs once Dia is frontmost if the focus script's window
-// read may be stale or showed another Dia window in front: macOS activates Dia
-// after that script returns, and activation can bring Dia's previous front
-// window forward again. The script's index 1 is trusted only when Dia was
+// read may be stale, or showed another Dia window in front or another tab active:
+// macOS activates Dia after that script returns, and activation can bring Dia's
+// previous front window forward again. The script's index 1 is trusted only when Dia was
 // already frontmost before it activated Dia (native.diaWasFrontmost true) and
 // Dia was in front at the first read here: an activation that may still land is
 // rechecked. It raises the target again and returns a fresh
@@ -851,7 +860,7 @@ const focusSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 // the focus script could not anchor by id while Dia was not already frontmost
 // (native.windowUnconfirmed): it skipped the positional read, and with no id
 // there is nothing to recheck.
-export async function verifyDiaFocus(native, { kind = "tab", frontmost = frontmostApp, activate = activateApp, recheck = null, sleep = focusSleep, now = Date.now,
+export async function verifyDiaFocus(native, { kind = "tab", frontmost = frontmostApp, activate = activateDiaApp, recheck = null, sleep = focusSleep, now = Date.now,
   timeoutMs = FOCUS_VERIFY_TIMEOUT_MS, intervalMs = FOCUS_VERIFY_INTERVAL_MS } = {}) {
   const read = async () => {
     if (!frontmost) return null;
@@ -863,7 +872,7 @@ export async function verifyDiaFocus(native, { kind = "tab", frontmost = frontmo
   while (frontmost && !isDiaApp(front)) {
     if (now() >= deadline) break;
     // macOS activates apps asynchronously, so Dia usually comes forward within a
-    // poll or two. Only then pay for one more activation (an osascript start).
+    // poll or two. Only then pay for one more activation (a subprocess).
     // Under load a single frontmost read can outlast those polls (the JXA
     // fallback takes ~275 ms), so the same wait measured in time also counts.
     const waited = polls >= FOCUS_RETRY_AFTER_POLLS || now() - start >= FOCUS_RETRY_AFTER_POLLS * intervalMs;
@@ -882,7 +891,8 @@ export async function verifyDiaFocus(native, { kind = "tab", frontmost = frontmo
   // diaWasFrontmost other than true: Dia's activation by that script may land
   // after its read even when Dia is in front at the first read here.
   // A closed target (index 0) has nothing to raise.
-  const stale = nativeIndex !== 1 || polls > 0 || native?.diaWasFrontmost !== true;
+  const tabUnfocused = kind === "tab" && native?.tabActive === false;
+  const stale = nativeIndex !== 1 || polls > 0 || native?.diaWasFrontmost !== true || tabUnfocused;
   if (recheck && isDiaApp(front) && nativeIndex !== null && nativeIndex !== 0 && stale) {
     let again = null;
     try { again = await withinCall(recheck()); } catch (_) { throwIfCancelled(); }
@@ -920,7 +930,7 @@ function focusWarning({ front, appFrontmost, windowFrontmost, windowUnconfirmed,
 // injected reader, so a test runner never reaches native macOS.
 function focusVerifier(run, { frontmost, activate } = {}) {
   const real = run === runJxa;
-  return { frontmost: frontmost !== undefined ? frontmost : real ? frontmostApp : null, activate: activate !== undefined ? activate : real ? activateApp : null };
+  return { frontmost: frontmost !== undefined ? frontmost : real ? frontmostApp : null, activate: activate !== undefined ? activate : real ? activateDiaApp : null };
 }
 
 export async function focusDiaProfile(profileName, windowId, { run = runJxa, frontmost, activate, sleep, now, verifyTimeoutMs } = {}) {
@@ -1164,6 +1174,29 @@ const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(${Num
 JSON.stringify({ activated: Boolean(app && !app.isNil() && app.activateWithOptions($.NSApplicationActivateIgnoringOtherApps)) });
 `;
   return runJxa(source, `activate app ${pid}`, "activate");
+}
+
+function isPidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (err) { return err?.code === "EPERM"; }
+}
+
+// Brings a running Dia forward through LaunchServices. macOS can ignore
+// activateApp's NSRunningApplication request while another app holds focus, but
+// honours open(1), which needs no Automation or Accessibility permission. open
+// would also launch a Dia that has quit, without its debug port, so a dead pid is
+// skipped. activateApp stays the fallback when open itself fails.
+export const OPEN_ACTIVATE_TIMEOUT_MS = 2_000;
+export async function activateDiaApp(pid, { execute = execFileAsync, fallback = activateApp, alive = isPidAlive, timeoutMs = OPEN_ACTIVATE_TIMEOUT_MS } = {}) {
+  throwIfCancelled();
+  if (!alive(pid)) return { activated: false, skipped: "not_running" };
+  try {
+    await withinCall(execute("/usr/bin/open", ["-b", DIA_BUNDLE_ID], { timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 64 * 1024, signal: inventoryCall.getStore()?.signal }));
+    return { activated: true, method: "open" };
+  } catch (_) {
+    throwIfCancelled();
+    return await fallback(pid);
+  }
 }
 
 export function isDiaApp(app) {
