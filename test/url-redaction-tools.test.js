@@ -1,0 +1,140 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createBridge } from "../src/server.js";
+import * as windows from "../src/windows.js";
+
+// What every tool says about a private address, and that Dia itself still gets the address whole.
+const SECRET = "S3CR3Tvalue";
+const URL_IN = `https://preview.test/app?_token=${SECRET}#k=hpk_public&t=pd_${SECRET}`;
+const URL_OUT = "https://preview.test/app?_token=[redacted]#k=hpk_public&t=[redacted]";
+
+function fixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), "dia-url-redaction-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const handlers = new Map();
+  const f = { navigated: [], navigateError: null, closeError: null, evaluated: undefined, cdpResult: undefined, created: 0,
+    inventory: [{ id: "user", name: "user", activeProfile: "Charlie", activeTabId: "user-tab", profiles: [{ name: "Charlie", index: 1, tabs: [{ id: "user-tab", url: "https://example.test/", title: "Mine" }] }] }],
+    targets: [{ type: "page", targetId: "user-target", browserContextId: "context", url: "https://example.test/", title: "Mine" }] };
+  const tabsOf = () => f.inventory.flatMap(window => window.profiles.flatMap(profile => profile.tabs));
+  const drop = tabId => { for (const window of f.inventory) for (const profile of window.profiles) profile.tabs = profile.tabs.filter(tab => tab.id !== tabId); };
+  const tabId = targetId => targetId.replace("target", "tab");
+  const navigate = async (target, url) => {
+    f.navigated.push(url);
+    if (f.navigateError) throw new Error(f.navigateError);
+    f.targets.find(page => page.targetId === target.targetId).url = url;
+    const tab = tabsOf().find(tab => tab.id === tabId(target.targetId));
+    if (tab) Object.assign(tab, { url, title: url });
+    return {};
+  };
+  const bridge = createBridge({
+    logger: () => {}, sweepOptions: { dir },
+    server: { tool: (name, _description, _schema, handler) => handlers.set(name, handler) },
+    readInventory: async () => ({ inventory: structuredClone(f.inventory) }),
+    tabs: { tabBindings: new Map() },
+    windows: { readRegistry: () => windows.readRegistry(dir), registerWindow: (id, options) => windows.registerWindow(id, { ...options, dir }),
+      registerPendingWindow: (seed, options) => windows.registerPendingWindow(seed, { ...options, dir }),
+      unregisterWindow: id => windows.unregisterWindow(id, dir), unregisterPendingWindow: seed => windows.unregisterPendingWindow(seed, dir) },
+    dia: { frontmostApp: async () => null, getDiaActiveProfile: async () => ({ active: null }),
+      createDiaTab: async (profileName, seed, windowId) => {
+        const id = `new-tab-${++f.created}`;
+        f.inventory.find(window => window.id === windowId).profiles[0].tabs.push({ id, url: seed, title: "" });
+        f.targets.push({ type: "page", targetId: `new-target-${f.created}`, browserContextId: "context", url: seed, title: "" });
+        return { tabId: id, profileName };
+      },
+      closeDiaWindow: async id => { f.inventory = f.inventory.filter(window => window.id !== id); }, closeDiaTab: async id => drop(id),
+      executeDiaJavascript: async tabId => ({ tabId, result: f.executed }) },
+    cdp: { closeDownloadSubscriptions: () => {}, getVersion: async () => ({}), getBrowserContexts: async () => ["context"],
+      getBrowserTargets: async () => structuredClone(f.targets), getWindowForTarget: async () => ({ windowId: 1 }),
+      createWindowTarget: async seed => {
+        const n = f.inventory.length;
+        f.inventory.unshift({ id: `agent-${n}`, name: "agent", activeProfile: "Charlie", activeTabId: `seed-tab-${n}`, profiles: [{ name: "Charlie", index: 1, tabs: [{ id: `seed-tab-${n}`, url: seed, title: "" }] }] });
+        f.targets.push({ type: "page", targetId: `seed-target-${n}`, browserContextId: "context", url: seed, title: "" });
+        return { targetId: `seed-target-${n}` };
+      },
+      closeTarget: async id => { f.targets = f.targets.filter(page => page.targetId !== id); drop(tabId(id)); return { success: true }; },
+      closeTargetViaBrowser: async () => { throw new Error(f.closeError || "close refused"); },
+      navigateTarget: navigate,
+      evaluateTarget: async () => ({ result: { value: f.evaluated } }),
+      callTarget: async (target, method, params) => {
+        if (method === "Page.navigate") return navigate(target, params.url);
+        if (method === "Page.getNavigationHistory") return { currentIndex: 0, entries: [{ id: 1, url: f.targets.find(page => page.targetId === target.targetId)?.url, transitionType: "typed" }] };
+        if (method === "Runtime.evaluate") return { result: { value: params.expression === "1" ? 1 : true } };
+        return f.cdpResult;
+      } }
+  });
+  t.after(() => bridge.stopSweeps());
+  f.run = async (tool, args = {}) => {
+    const result = await handlers.get(tool)(args), text = result.content[0].text;
+    assert.ok(!text.includes("S3CR3T"), `${tool} leaked: ${text}`);
+    return result.isError ? { error: text } : JSON.parse(text);
+  };
+  f.open = async () => {
+    const created = await f.run("dia_window_create", { profileName: "Charlie", url: URL_IN, keepOpen: false });
+    assert.equal(created.error, undefined);
+    return created;
+  };
+  return f;
+}
+
+test("creating and navigating tabs opens the real address and reports it cut", async t => {
+  const f = fixture(t), created = await f.open();
+  assert.equal(created.url, URL_OUT);
+  const tab = await f.run("dia_tab_create", { profileName: "Charlie", url: URL_IN, target: "agent" });
+  assert.equal(tab.url, URL_OUT);
+  const target = { profileName: "Charlie", targetId: created.targetId };
+  assert.equal((await f.run("dia_navigate", { ...target, url: URL_IN })).url, URL_OUT);
+  await f.run("dia_cdp", { ...target, method: "Page.navigate", params: { url: URL_IN } });
+  assert.deepEqual(f.navigated, [URL_IN, URL_IN, URL_IN, URL_IN]);
+});
+
+test("page reads report a private address cut", async t => {
+  const f = fixture(t), { targetId } = await f.open(), target = { profileName: "Charlie", targetId };
+  f.evaluated = { url: URL_IN, title: URL_IN, readyState: "complete", text: `Open ${URL_IN} now` };
+  const state = await f.run("dia_page_state", target);
+  assert.equal(state.result.url, URL_OUT); assert.equal(state.target.url, URL_OUT); assert.equal(state.result.text, `Open ${URL_OUT} now`);
+  f.evaluated = { href: URL_IN, json: JSON.stringify({ url: URL_IN }), byUrl: { [URL_IN]: 1 }, login: "https://user:S3CR3T@h.test/" };
+  assert.deepEqual((await f.run("dia_evaluate", { ...target, expression: "x" })).result.result.value,
+    { href: URL_OUT, json: JSON.stringify({ url: URL_OUT }), byUrl: { [URL_OUT]: 1 }, login: "https://[redacted]@h.test/" });
+  f.cdpResult = { outerHTML: `<a href="https://h.test/?a=1&amp;access_token=${SECRET}&amp;b=2">x</a>` };
+  assert.equal((await f.run("dia_cdp", { ...target, method: "DOM.getOuterHTML", params: {} })).result.outerHTML, '<a href="https://h.test/?a=1&amp;access_token=[redacted]&amp;b=2">x</a>');
+});
+
+test("a script's list, joined with bare commas, loses only its secrets", async t => {
+  const f = fixture(t), { tabId } = await f.open();
+  f.executed = String([`https://a.test/dl?sig=${SECRET}`, "https://b.test/page", `https://c.test/?password=${SECRET}`, "https://d.test/other", "Total 42"]);
+  assert.equal((await f.run("dia_tab_execute", { tabId, javascript: "x" })).result,
+    "https://a.test/dl?sig=[redacted],https://b.test/page,https://c.test/?password=[redacted],https://d.test/other,Total 42");
+});
+
+test("listings report a private address cut, compact and full", async t => {
+  const f = fixture(t), { windowId, tabId } = await f.open();
+  f.inventory.find(window => window.id === windowId).activeTabId = tabId;
+  const compact = await f.run("dia_windows");
+  assert.match(compact.windows.find(row => row.id === windowId).activeTab, /^https:\/\/preview\.test\/app\?_token=/);
+  assert.equal((await f.run("dia_windows", { detail: "full" })).error, undefined);
+  assert.equal((await f.run("dia_profiles")).error, undefined);
+  const full = await f.run("dia_profiles", { detail: "full" });
+  assert.equal(full.profiles.find(row => row.windowId === windowId).tabs.find(tab => tab.id === tabId).url, URL_OUT);
+});
+
+test("recreating a tab reopens the real address, and its cleanup error is cut", async t => {
+  const f = fixture(t), { targetId } = await f.open();
+  f.closeError = `cannot close ${URL_IN}`;
+  const result = await f.run("dia_tab_recreate", { targetId, closeOld: true });
+  assert.equal(result.error, undefined);
+  assert.equal(result.cleanupError, `cannot close ${URL_OUT}`);
+  assert.deepEqual(f.navigated, [URL_IN, URL_IN]);
+});
+
+test("failed navigations report the address cut", async t => {
+  const f = fixture(t), { targetId } = await f.open();
+  f.navigateError = `Cannot navigate to ${URL_IN}`;
+  for (const [tool, args] of [["dia_window_create", {}], ["dia_tab_create", { target: "agent" }], ["dia_navigate", { targetId }], ["dia_cdp", { targetId, method: "Page.navigate", params: { url: URL_IN } }]]) {
+    const { error } = await f.run(tool, { profileName: "Charlie", url: URL_IN, ...args });
+    assert.ok(error?.includes(`Cannot navigate to ${URL_OUT}`), `${tool}: ${error}`);
+  }
+  assert.ok(f.navigated.length === 5 && f.navigated.every(url => url === URL_IN));
+});

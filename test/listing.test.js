@@ -222,6 +222,17 @@ test("compact activeTab never leaks a card number cut at the title limit (title 
   }
 });
 
+test("compact activeTab never leaks part of a URL token cut at the title limit", async () => {
+  for (let prefix = 1; prefix <= 40; prefix++) {
+    const url = `https://h.test/${"p".repeat(prefix)}?_token=S3CR3TS3CR3T&x=1`;
+    for (const tab of [{ id: "t", title: "", url, loading: false }, { id: "t", title: url, url: "https://example.com/", loading: false }]) {
+      const inventory = [{ id: "w", name: "w", activeProfile: "Alpha", activeTabId: "t", frontmost: true, profiles: [{ name: "Alpha", index: 1, tabs: [tab] }] }];
+      const { value } = await bridge({ inventory }).run("dia_windows", {});
+      assert.ok(!value.windows[0].activeTab.includes("S3"), `prefix ${prefix} leaked: ${value.windows[0].activeTab}`);
+    }
+  }
+});
+
 test("compact agent-window and recently-gone labels are redacted before they are cut", async () => {
   const label = `${"L".repeat(72)} ${PAN}`;
   const inventory = [{ id: "agent-1", name: "agent", activeProfile: "Echo", activeTabId: "a1", frontmost: false,

@@ -1,5 +1,5 @@
-// Masks card numbers, CVC/CVV and expiry before tool output reaches an agent.
-// Mirrors android-phone/scripts/ph.py redact(): keep the two rule sets in step. pill-dia-mcp additionally
+// Masks card numbers, CVC/CVV, expiry and secrets in URLs before tool output reaches an agent.
+// The card rules mirror android-phone/scripts/ph.py redact(): keep the two rule sets in step. pill-dia-mcp additionally
 // treats every Unicode horizontal space separator (\p{Zs}) and a tab as a card group separator.
 // Card numbers: a run is ASCII digit groups joined by dashes or horizontal spaces (any Unicode
 // space separator, e.g. the no-break and thin spaces pages put between card groups, or a tab;
@@ -89,10 +89,265 @@ function maskGroups(run) {
   return out;
 }
 
+// Secrets in URLs, cut before the card rules run: sandbox preview keys (`_token=`), credentials in a query or
+// fragment, Pill pairing keys (`t=pd_...`) and download links (`/d/<hub>/<token>`), and `user:pass@`. The preview
+// and download rules mirror pill's link_tokens.rs. Only output is cut; a tab always gets the address it was given.
+// Text is read one logical character at a time, so a parameter is found however it is escaped (`%26`, `%2526`,
+// `\u0026`, `&amp;`), and each character is read a fixed number of times, whatever the input.
+const HIDDEN = "[redacted]";
+const PREVIEW_PARAM = /(?:^|[^a-z0-9])_token$/;
+// Named prefixes only, so pageToken and nextToken stay.
+const SECRET_PARAM = /^(?:token|[a-z0-9_-]*[_-]token|(?:access|auth|id|refresh|session|csrf|api|bearer|preview|download|invite|reset|verify|pair|pairing|oauth)token|api[_-]?key|x[_-]api[_-]key|private[_-]?key|access[_-]?key|secret[_-]?key|client[_-]?secret|api[_-]?secret|oauth[_-]?token[_-]?secret|secret|password|passwd|pwd|auth|authorization|sig|signature|x[_-](?:amz|goog)[_-](?:signature|credential))$/;
+const ASSIGNMENT = /=|%(?:25)*3d|\\(?:u00|x)3d/i;
+// Typed by a person, so it may hold a comma or a bracket. Every other secret is machine-made and may only hold a |, as
+// `id|secret` keys do.
+const TYPED_PARAM = /^(?:password|passwd|pwd|secret|auth|authorization)$/;
+const AMP_ENTITY = /^(?:amp|#0*38|#x0*26);$/i;
+const COLOUR_CODE = /\[[\d;:]*m/y;
+// What stands for a preview key instead of being one: $TOKEN, ${T}, {token}, (\w+), ***, %s, [^&]*.
+const PLACEHOLDER = /\$[\w{(]|\(|\{[\w.-]*\}|\*{2}|%(?![0-9a-f]{2})|\[\^/iy;
+// The same as a whole value in quotes, where a password like "$ecret!" is one.
+const QUOTED_PLACEHOLDER = /^(?:\[redacted\]|\$\w+|\$\{[^{}]*\}|\$\([^()]*\)|\{[\w.-]*\}|\*{2,}|%[a-z]|\[\^.*)$/i;
+// Text between two quotes that is code or markup: "?token="+key+"&x=1", "?token=" class="a", "?token=").concat(key,"b".
+const BETWEEN_QUOTES = /^(?:[\s,;)\]}:>|=?&]|(["'])(?![^"']*\1$)|\/>|\.\w+\(|\+(?:.*\+$|.*[\s,;()[\]:|?}]))/;
+// The longest way to write a quote that is read, four levels of JSON inside JSON. Nested quotes are each searched to
+// their own end, so without a limit deeper and deeper ones would cost more than linear time.
+const LONGEST_QUOTE = 16;
+// What a cut leaves as it is, whatever the parameter: a value already cut, and a template's ${key}.
+const LEFT_VALUE = /\[redacted\]|\$\{[^{}&#"'<>\r\n]*\}/y;
+// Outside a query, a key in quotes of its own, as link_tokens.rs reads one: _token="...", _token=\"...\", _token=$'...'.
+const QUOTED_VALUE = /\$?(\\*)(["'])([\w\-.~%+/=]{8,})\1\2/y;
+const SHELL_QUOTE = /\$\\*["']/y;
+const DOUBLED_LEAST = 16;
+const SLASH = String.raw`(?:/|\\{1,4}(?:/|u002[fF]|x2[fF])|%(?:25){0,3}2[fF])`;
+const DOWNLOAD_LINK = new RegExp(`(${SLASH}d${SLASH}[a-z2-7]{32}${SLASH})[A-Za-z0-9_-]{16,}`, "g");
+const NEXT_ADDRESS = new RegExp(`[a-z][a-z0-9+.-]{0,15}:${SLASH}{2}`, "iy");
+const AUTHORITY = new RegExp(String.raw`(?:https?|wss?|ftps?)(?::|%(?:25){0,3}3a)${SLASH}+`, "gi");
+
+function hexAt(text, at, length) {
+  let value = 0;
+  for (let i = at; i < at + length; i++) {
+    const code = text.charCodeAt(i);
+    const digit = code >= 48 && code <= 57 ? code - 48 : code >= 65 && code <= 70 ? code - 55 : code >= 97 && code <= 102 ? code - 87 : -1;
+    if (digit < 0) return -1;
+    value = value * 16 + digit;
+  }
+  return value;
+}
+
+// The logical character at `at`: its code, where it ends, and how many times it is percent-encoded. Kept in module
+// variables, as an object per character would dominate the cost.
+let unitCode = 0, unitEnd = 0, unitDepth = 0;
+function readUnit(text, at) {
+  unitCode = text.charCodeAt(at);
+  unitEnd = at + 1;
+  unitDepth = 0;
+  if (unitCode === 37) { // %
+    let hex = at + 1, depth = 1;
+    while (text.startsWith("25", hex) && hexAt(text, hex + 2, 2) >= 0) { hex += 2; depth++; }
+    const code = hexAt(text, hex, 2);
+    if (code >= 0) { unitCode = code; unitEnd = hex + 2; unitDepth = depth; }
+  } else if (unitCode === 92) { // A run of backslashes, as JSON inside JSON doubles them.
+    let next = at + 1;
+    while (text.charCodeAt(next) === 92) next++;
+    unitEnd = next;
+    const letter = text[next];
+    if (letter === "u" || letter === "x") {
+      const length = letter === "u" ? 4 : 2, code = hexAt(text, next + 1, length);
+      if (code >= 0) { unitCode = code; unitEnd = next + 1 + length; }
+    } else if (letter === "/" || letter === '"' || letter === "'") { unitCode = letter.charCodeAt(0); unitEnd = next + 1; }
+    else if (letter === "n" || letter === "r" || letter === "t") { unitCode = 10; unitEnd = next + 1; }
+  }
+}
+
+const isNameCode = code => (code >= 97 && code <= 122) || (code >= 65 && code <= 90) || (code >= 48 && code <= 57) || code === 95 || code === 45;
+const isSpace = code => code <= 32 || code === 127 || (code >= 160 && /\s/.test(String.fromCharCode(code)));
+const codes = chars => new Set([...chars].map(char => char.charCodeAt(0)));
+const VALUE_END = codes("&#\"'<>`\\"), ENCODED_VALUE_END = codes("&#\"'<>"), CLOSING = codes(";)|,]}");
+const PIPE = codes("|"), NONE = codes("");
+const AUTHORITY_END = codes("/?#\"'<>`\\");
+const endsValue = () => isSpace(unitCode) || (unitDepth ? ENCODED_VALUE_END : VALUE_END).has(unitCode);
+
+// Where the value at `at` ends. `level` is how many times its own parameter is percent-encoded: `%26` ends the value
+// of `token%3D`, but is part of the value of `token=`. A closing bracket or comma ends the value at once, unless it is
+// one the value may hold: then only with nothing more of the value behind it, or with another address.
+function valueEnd(text, at, level, holds) {
+  while (at < text.length) {
+    readUnit(text, at);
+    let next = unitEnd;
+    if (unitDepth <= level) {
+      if (endsValue()) return at;
+      if (!unitDepth && CLOSING.has(unitCode)) {
+        if (!holds.has(unitCode)) return at;
+        for (; next < text.length; next = unitEnd) {
+          readUnit(text, next);
+          if (unitDepth || !holds.has(unitCode)) break;
+        }
+        if (next >= text.length || (unitDepth <= level && (endsValue() || (!unitDepth && CLOSING.has(unitCode))))) return at;
+        NEXT_ADDRESS.lastIndex = next;
+        if (NEXT_ADDRESS.test(text)) return at;
+      }
+    }
+    at = next;
+  }
+  return at;
+}
+
+function decode(text, at, end) {
+  let out = "";
+  for (; at < end; at = unitEnd) { readUnit(text, at); out += String.fromCharCode(unitCode); }
+  return out;
+}
+
+// A browser writes the quote of `#t="pd_..."` as %22.
+function isPairingKey(text, at) {
+  readUnit(text, at);
+  if (unitCode === 34 || unitCode === 39) at = unitEnd;
+  for (const char of "pd_") {
+    readUnit(text, at);
+    if (String.fromCharCode(unitCode).toLowerCase() !== char) return false;
+    at = unitEnd;
+  }
+  return true;
+}
+
+// The span between the quote at `at` and the one that closes it, written the same way (", \", %22), or null when there
+// is none or when what they hold is no value.
+function quotedSpan(text, at, level) {
+  readUnit(text, at);
+  if (unitDepth > level || (unitCode !== 34 && unitCode !== 39)) return null;
+  const start = unitEnd, open = text.slice(at, start), quote = open.at(-1);
+  if (open.length > LONGEST_QUOTE) return null;
+  let end;
+  if (quote === '"' || quote === "'") {
+    const escapes = open.length - 1;
+    for (end = text.indexOf(quote, start); end >= 0; end = text.indexOf(quote, end + 1)) {
+      let before = 0;
+      while (end - before > start && text.charCodeAt(end - before - 1) === 92) before++;
+      if (before < escapes) return null; // The string around it ends here.
+      if (before === escapes || (!escapes && before % 2 === 0)) break;
+    }
+    end -= escapes;
+  } else end = text.indexOf(open, start);
+  if (end <= start) return null;
+  const raw = text.slice(start, end), value = decode(raw, 0, raw.length);
+  if (/[\r\n]/.test(raw) || !/[\p{L}\p{N}]/u.test(value) || BETWEEN_QUOTES.test(value) || QUOTED_PLACEHOLDER.test(value)) return null;
+  return [start, end];
+}
+
+// The span to cut from the value at `at` of parameter `name`, or null. `inQuery`: the name follows a ? & or #.
+function secretSpan(text, at, name, inQuery, level) {
+  name = name.toLowerCase();
+  const preview = PREVIEW_PARAM.test(name), pairing = name === "t";
+  if (!preview && !(inQuery && (pairing || SECRET_PARAM.test(name)))) return null;
+  SHELL_QUOTE.lastIndex = at;
+  const shell = SHELL_QUOTE.test(text);
+  let start = at;
+  readUnit(text, at);
+  const doubled = at < text.length && unitCode === 61 && unitDepth <= level;
+  if (doubled) start = unitEnd;
+  if (!inQuery) {
+    QUOTED_VALUE.lastIndex = at;
+    const quoted = QUOTED_VALUE.exec(text);
+    if (quoted) {
+      const end = QUOTED_VALUE.lastIndex - quoted[1].length - 1;
+      return [end - quoted[3].length, end];
+    }
+  } else if (!doubled || pairing) {
+    const quoted = quotedSpan(text, shell ? start + 1 : start, level);
+    if (quoted) return pairing && !isPairingKey(text, quoted[0]) ? null : quoted;
+  }
+  if (shell || (pairing && !isPairingKey(text, start))) return null;
+  PLACEHOLDER.lastIndex = start;
+  if (preview && PLACEHOLDER.test(text)) return null;
+  // Text that only starts like a value to leave is still a value.
+  LEFT_VALUE.lastIndex = start;
+  const from = LEFT_VALUE.test(text) ? LEFT_VALUE.lastIndex : start;
+  const end = valueEnd(text, from, level, preview ? NONE : TYPED_PARAM.test(name) ? CLOSING : PIPE);
+  // Outside a query, a short `_token==x` is a comparison.
+  return end === from || (doubled && !inQuery && end - start < DOUBLED_LEAST) ? null : [start, end];
+}
+
+// Where the rest of an `&` written for HTML ends (`amp;`, `#38;`, `#x26;`, and `amp;amp;` when escaped twice), with
+// any of it percent-encoded; `at` when it is a plain `&`.
+function ampersandEnd(text, at) {
+  let entity = "";
+  for (let next = at; next < text.length && entity.length < 8; next = unitEnd) {
+    readUnit(text, next);
+    entity += String.fromCharCode(unitCode);
+    if (unitCode === 59) {
+      if (!AMP_ENTITY.test(entity)) break;
+      at = unitEnd;
+      entity = "";
+    } else if (unitCode !== 35 && !isNameCode(unitCode)) break;
+  }
+  return at;
+}
+
+function redactParams(text) {
+  if (!ASSIGNMENT.test(text)) return text;
+  let out = "", kept = 0, nameAt = 0, escaped = false, inQuery = false, inRoute = false, depth = 0;
+  for (let at = 0, next; at < text.length; at = next) {
+    readUnit(text, at);
+    next = unitEnd;
+    if (isNameCode(unitCode)) { escaped ||= next - at > 1; continue; }
+    const code = unitCode, own = unitDepth;
+    if (code === 61 && nameAt < at) {
+      const name = escaped ? decode(text, nameAt, at) : text.slice(nameAt, at);
+      const span = secretSpan(text, next, name, inQuery, Math.max(depth, own));
+      if (span) {
+        out += text.slice(kept, span[0]) + HIDDEN;
+        kept = next = span[1];
+      }
+    } else if (code === 38) next = ampersandEnd(text, next);
+    else if (code === 27) { // A terminal's colour code shows as nothing.
+      COLOUR_CODE.lastIndex = next;
+      if (COLOUR_CODE.test(text)) next = COLOUR_CODE.lastIndex;
+    }
+    // A hash router's `#/`, `#!` and `#!/` start a fragment's parameters as `#` does.
+    inRoute = code === 35 || (inRoute && nameAt === at && (code === 47 || code === 33));
+    inQuery = code === 63 || code === 38 || inRoute;
+    nameAt = next; escaped = false; depth = own;
+  }
+  return kept ? out + text.slice(kept) : text;
+}
+
+// Everything before the last @ of an address's authority, as a URL parser reads it. An @ further on is an email.
+function redactUserinfo(text) {
+  let out = "", kept = 0, match;
+  AUTHORITY.lastIndex = 0;
+  while ((match = AUTHORITY.exec(text))) {
+    const start = AUTHORITY.lastIndex;
+    let level = 0, end = -1;
+    for (let at = match.index + match[0].search(/[:%]/); at < start; at = unitEnd) { readUnit(text, at); level = Math.max(level, unitDepth); }
+    for (let at = start; at < text.length; at = unitEnd) {
+      readUnit(text, at);
+      if (unitDepth > level) continue;
+      if (isSpace(unitCode) || AUTHORITY_END.has(unitCode) || (level && unitCode === 38)) break;
+      if (unitCode === 64) end = at;
+    }
+    if (end <= start) continue;
+    if (text.slice(start, end) !== HIDDEN) { out += text.slice(kept, start) + HIDDEN; kept = end; }
+    AUTHORITY.lastIndex = end;
+  }
+  return kept ? out + text.slice(kept) : text;
+}
+
+// Userinfo goes first, as a password may hold a parameter; it and the parameters go again after a cut, which can
+// leave an @ or a parameter's name where neither stood before. Cutting twice gives the same text.
+export function redactUrlSecrets(text) {
+  if (typeof text !== "string") return text;
+  const said = redactUserinfo(text);
+  const cut = redactParams(redactParams(said).replace(DOWNLOAD_LINK, `$1${HIDDEN}`));
+  return cut === said ? said : redactUserinfo(cut);
+}
+
+export const isSecretParam = name => PREVIEW_PARAM.test(name.toLowerCase()) || SECRET_PARAM.test(name.toLowerCase());
+
 // One card pass only: a second pass could read a mask's last4 plus the digits after it as a new card.
 export function redactText(text) {
   if (typeof text !== "string") return text;
-  return text
+  return redactUrlSecrets(text)
     .replace(CARD_RUN, (match, uuid, run) => (uuid ? match : maskGroups(run)))
     .replace(CVC_LABEL, (_, label, gap) => `${label}${gap}•••`)
     .replace(EXP_LABEL, (_, label, gap) => `${label}${gap}••/••`);
@@ -106,12 +361,27 @@ function isSensitiveField(values) {
 // (preview.properties[].value). Only RemoteObject type names survive.
 const SAFE_TYPE_KEYS = new Set(["type", "subtype"]);
 const SAFE_TYPE_VALUE = /^[A-Za-z]{1,20}$/;
+// Names for the keys of `out`, a copy of `value`, as a script may key its result by URL. Keys that differ only in what
+// is cut are numbered, past any name `value` already uses, so no row is lost.
+function cutKeys(value, out) {
+  const counts = new Map();
+  return key => {
+    const cut = redactUrlSecrets(key);
+    if (cut === key) return key;
+    let name = cut, count = counts.get(cut) || 1;
+    if (count > 1) name = `${cut} (${count})`;
+    while (Object.hasOwn(value, name) || Object.hasOwn(out, name)) name = `${cut} (${++count})`;
+    counts.set(cut, count + 1);
+    return name;
+  };
+}
+
 function maskSecret(item) {
   if (Array.isArray(item)) return item.map(maskSecret);
   if (item && typeof item === "object") {
-    const out = {};
+    const out = {}, keyFor = cutKeys(item, out);
     for (const [k, v] of Object.entries(item)) {
-      out[k] = SAFE_TYPE_KEYS.has(k) && typeof v === "string" && SAFE_TYPE_VALUE.test(v) ? v : maskSecret(v);
+      out[keyFor(k)] = SAFE_TYPE_KEYS.has(k) && typeof v === "string" && SAFE_TYPE_VALUE.test(v) ? v : maskSecret(v);
     }
     return out;
   }
@@ -130,12 +400,13 @@ export function redactValue(value) {
   if (Array.isArray(value)) return redactArray(value);
   if (value && typeof value === "object") {
     const sensitive = isSensitiveField(Object.entries(value).filter(([k]) => FIELD_ATTRS.has(k)).map(([, v]) => v));
-    const out = {};
+    const out = {}, keyFor = cutKeys(value, out);
     for (const [key, item] of Object.entries(value)) {
-      if (SECRET_KEY.test(key)) out[key] = maskSecret(item);
-      else if (EXP_KEY.test(key) && typeof item === "string" && EXP_VALUE.test(item)) out[key] = "[redacted]";
-      else if (sensitive && key === "value") out[key] = maskSecret(item);
-      else out[key] = redactValue(item);
+      const name = keyFor(key);
+      if (SECRET_KEY.test(key)) out[name] = maskSecret(item);
+      else if (EXP_KEY.test(key) && typeof item === "string" && EXP_VALUE.test(item)) out[name] = "[redacted]";
+      else if (sensitive && key === "value") out[name] = maskSecret(item);
+      else out[name] = redactValue(item);
     }
     return out;
   }

@@ -187,3 +187,39 @@ test('gone window logs roll up by cause and keepOpen, and the report includes la
     byCause: { closed_outside_bridge: { count: 1, keepOpen: 1 } }, labels: ['capture'] });
   assert.match(formatReport(result), /Gone windows: 1 \(keepOpen 1\).*closed_outside_bridge 1.*capture/);
 });
+
+test('reopen tabs never keep a URL secret, in the address or the title', () => {
+  const hub = 'abcdefghijklmnopqrstuvwxyz234567', key = 'S3CR3T'.repeat(4);
+  const urls = [
+    [`https://h.test/p?_token=${key}`, 'https://h.test/p'], [`https://h.test/p?%5ftoken=${key}`, 'https://h.test/p'],
+    [`https://h.test/p?_token=${key}#k=hpk_a&t=pd_${key}`, 'https://h.test/p'], [`https://h.test/p#k=hpk_a&t=pd_${key}`, 'https://h.test/p'],
+    ...['access_token', 'x-session-token', 'api_key', 'apikey', 'client_secret', 'sig', 'signature', 'X-Amz-Signature', 'X-Amz-Credential', 'X-Goog-Signature']
+      .flatMap(name => [[`https://h.test/p?a=1&${name}=${key}`, 'https://h.test/p'], [`https://h.test/p?a=1#${name}=${key}`, 'https://h.test/p?a=1']]),
+    [`https://h.test/p?next=https%3A%2F%2Fi.test%2F%3Ftoken%3D${key}`, 'https://h.test/p'],
+    ...['#/', '#!', '#!/'].flatMap(mark => ['access_token', 'accessToken', 'code'].map(name => [`https://h.test/p${mark}${name}=${key}&x=1`, 'https://h.test/p'])),
+    ...['%26amp%3B', '%26amp;', '&amp%3B', '%26%2338%3B'].map(amp => [`https://h.test/p?a=1${amp}token=${key}`, 'https://h.test/p']),
+    [`https://h.test/p?a=1&#038;token=${key}`, 'https://h.test/p?a=1&'],
+    [`https://h.test/p?next=https%3A%2F%2Fi.test%2F%3Fx%3D1%26amp%3Btoken%3D${key}`, 'https://h.test/p'],
+    [`https://h.test/p?token=12|${key}`, 'https://h.test/p'], [`https://h.test/p#access_token=123|${key}&x=1`, 'https://h.test/p'],
+    [`https://h.test/p?password="${key}!"`, 'https://h.test/p'], [`https://h.test/p#t="pd_${key}"`, 'https://h.test/p'],
+    [`https://h.test/d/${hub}/${key}/a.zip`, `https://h.test/d/${hub}/[redacted]/a.zip`],
+    ['https://h.test/watch?v=abc#t=120', 'https://h.test/watch?v=abc#t=120'], ['https://h.test/?q=1', 'https://h.test/?q=1']
+  ];
+  for (const [url, expected] of urls) {
+    const [tab] = reopenTabs([{ url, title: `${'T'.repeat(180)} ${url}` }]);
+    assert.equal(tab.url, expected);
+    assert.equal(JSON.stringify(tab).includes('S3CR3T'), false, JSON.stringify(tab));
+    assert.ok(tab.title.length <= 200);
+    assert.deepEqual(reopenTabs([tab]), [tab]);
+  }
+  // Cut before the length limit, which could otherwise leave part of a key.
+  const [long] = reopenTabs([{ url: `https://h.test/${'a'.repeat(1980)}/d/${hub}/${key}`, title: '' }]);
+  assert.equal(long.url.includes('S3CR3T'), false);
+});
+
+test('a keepOpen sighting on disk holds no URL secret', t => {
+  const f = fixture(t), tab = { id: 'tab', url: 'https://h.test/app?_token=S3CR3T#k=hpk_a&t=pd_S3CR3T', title: 'h.test/app?_token=S3CR3T' };
+  observeWindows([{ ...page, profiles: [{ name: 'Alpha', tabs: [tab] }] }], { dir: f.dir, now: seen });
+  assert.equal(readFileSync(join(f.dir, `sighting-${page.id}.state`), 'utf8').includes('S3CR3T'), false);
+  assert.deepEqual(f.read()[0].tabs, [{ url: 'https://h.test/app', title: 'h.test/app?_token=[redacted]' }]);
+});

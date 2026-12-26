@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { redactText, redactValue, safeErrorMessage } from "../src/redact.js";
+import { redactText, redactUrlSecrets, redactValue, safeErrorMessage } from "../src/redact.js";
 
 function oldRedactCards(text) {
   return text.replace(/(?<!\d)\d(?:[ -]*\d){12,18}(?!\d)/g, (match) => {
@@ -351,4 +351,265 @@ test("cards split into more than six groups are still masked", () => {
 test("rows of single digits shorter than a card stay unmasked", () => {
   const nine = Array.from({ length: 9 }, (_, i) => String(i + 1)).join(" ");
   assert.equal(redactText(`${nine} 10 11 12`), `${nine} 10 11 12`);
+});
+
+// Secrets in URLs. The preview and download cases follow the corpus of pill's link_tokens.rs.
+const hub = "abcdefghijklmnopqrstuvwxyz234567";
+const linkToken = "Q2FyZHNBcmVQdWJsaWNMaW5rAAAA-_BBBBCCCCDDDDEE";
+
+function assertCut(cases) {
+  for (const [input, expected] of cases) {
+    assert.equal(redactText(input), expected, input);
+    assert.equal(redactText(expected), expected, `cut again: ${input}`);
+    assert.deepEqual(redactValue({ url: input, list: [input] }), { url: expected, list: [expected] });
+    assert.equal(safeErrorMessage(new Error(input)), expected);
+  }
+}
+const assertKept = texts => assertCut(texts.map(text => [text, text]));
+
+test("a preview's _token is cut wherever it is written out", () => {
+  assertCut([
+    ["https://host.example/?_token=abc123", "https://host.example/?_token=[redacted]"],
+    ["curl https://host:7443/f?_token=abc123&x=1", "curl https://host:7443/f?_token=[redacted]&x=1"],
+    ["curl https://h/?a=1&_TOKEN=Abc#top", "curl https://h/?a=1&_TOKEN=[redacted]#top"],
+    ["next=https%3A%2F%2Fa%3F_token%3Ds3cr3t%26x%3D1", "next=https%3A%2F%2Fa%3F_token%3D[redacted]%26x%3D1"],
+    ["u=%5Ftoken%3Dabc%23top and %5ftoken=def", "u=%5Ftoken%3D[redacted]%23top and %5ftoken=[redacted]"],
+    ["x=https://h?_token=a.b-c_d;echo", "x=https://h?_token=[redacted];echo"],
+    ["$(curl https://h?_token=abc)", "$(curl https://h?_token=[redacted])"],
+    ["[it](https://h?_token=abc) now", "[it](https://h?_token=[redacted]) now"],
+    ["curl h?_token=abc|jq .", "curl h?_token=[redacted]|jq ."],
+    ["a?_token=one\nb?_token=two\tc", "a?_token=[redacted]\nb?_token=[redacted]\tc"],
+    ["a?_token=%2Babc&b", "a?_token=[redacted]&b"],
+    ['{"url":"https://h?_token=abc\\u0026x=1"}', '{"url":"https://h?_token=[redacted]\\u0026x=1"}'],
+    ['{"u":"https://h?x=1\\u0026_token=abc"}', '{"u":"https://h?x=1\\u0026_token=[redacted]"}'],
+    ['_token="abc12345" run', '_token="[redacted]" run'],
+    ["_token='abc12345' run", "_token='[redacted]' run"],
+    ['bash -c "_token=\\"abc12345\\" run"', 'bash -c "_token=\\"[redacted]\\" run"'],
+    ["_token=$'abc12345' run", "_token=$'[redacted]' run"],
+    ["_token=abc", "_token=[redacted]"],
+    ["%22_token%3Dabc %27_token=abc %20_token=abc %3b_token=abc", "%22_token%3D[redacted] %27_token=[redacted] %20_token=[redacted] %3b_token=[redacted]"],
+    ["'x=1\\x26_token=abc' 'a\\n_token=abc'", "'x=1\\x26_token=[redacted]' 'a\\n_token=[redacted]'"],
+    ["é_token=abc -_token=abc", "é_token=[redacted] -_token=[redacted]"],
+    ["http https://h _token==abcdef0123456789 x==1", "http https://h _token==[redacted] x==1"],
+    ["https://h/?_token=[redacted]tail", "https://h/?_token=[redacted]"],
+  ]);
+});
+
+test("names that only end like _token, and what stands for a key, are left alone", () => {
+  assertKept([
+    "MAX_TOKEN=4096 make", "NEXT_TOKEN=1 MY_TOKEN=abc12345 ./run --csrf_token=off", "MAX%5ftoken=4096 x%41_token=4096",
+    "'\\u0041_token=4096'", "no token here, _token= alone", 'Q="_token=" && echo "$Q"', "https://h/?_token=&x=1",
+    'curl "https://h/?_token=$TOKEN&x=1" "https://h/?_token=${T}"', "https://h/?_token={token}", "https://h/?_token=***",
+    "sed -E 's/_token=[^&]*/X/' log.txt", "printf '_token=%s' \"$T\"", "print(_token==other)", "https://h/?_token=[redacted]&x=1",
+  ]);
+});
+
+test("sensitive query and fragment parameters are cut, by name", () => {
+  const names = ["token", "_token", "access_token", "id_token", "refresh_token", "session-token", "x-amz-security-token", "one_time_token",
+    "api_key", "apikey", "API-Key", "x-api-key", "private_key", "access_key", "secret_key", "client_secret", "api_secret", "oauth_token_secret",
+    "secret", "password", "passwd", "pwd", "auth", "authorization", "sig", "signature", "X-Amz-Signature", "X-Amz-Credential", "x-goog-signature", "X-Goog-Credential"];
+  for (const name of names) for (const mark of ["?", "?a=1&", "#", "#a=1&", "?a=1&amp;", "?a=1\\u0026", "?a=1\\\\u0026", "?a=1\\x26"]) {
+    assertCut([[`https://h.example/p${mark}${name}=s3cr3t&z=2`, `https://h.example/p${mark}${name}=[redacted]&z=2`]]);
+  }
+  assertCut([
+    ["https://h/?%74oken=abc&access%5ftoken=def", "https://h/?%74oken=[redacted]&access%5ftoken=[redacted]"],
+    ["https://h/cb#access_token=abc&token_type=bearer", "https://h/cb#access_token=[redacted]&token_type=bearer"],
+    ["https://h/in?next=https%3A%2F%2Fa.b%2F%3Fapi_key%3Dabc%26x%3D1&s=2", "https://h/in?next=https%3A%2F%2Fa.b%2F%3Fapi_key%3D[redacted]%26x%3D1&s=2"],
+    ["https://h/in?next=a%253Ftoken%253Dabc%2526x%253D1%26y", "https://h/in?next=a%253Ftoken%253D[redacted]%2526x%253D1%26y"],
+    ["(https://h/?sig=abc), then", "(https://h/?sig=[redacted]), then"],
+  ]);
+  assertKept(["https://h/?password=&sig=", "https://h/?token=[redacted]&x=1", "token=abc", "--password=abc"]);
+});
+
+test("a value is cut whole when it holds escapes or punctuation", () => {
+  assertCut([
+    ["https://h/?password=a%26b%23c%20d&x=1", "https://h/?password=[redacted]&x=1"],
+    ["https://h/?password=a,b;c)d&x=1", "https://h/?password=[redacted]&x=1"],
+    ["https://h/?token=$'abc12345'", "https://h/?token=$'[redacted]'"],
+    ["https://h/?token==abc", "https://h/?token==[redacted]"],
+    ['{"u":"https:\\/\\/h\\/?sig=ab\\/cd\\u002Bef"}', '{"u":"https:\\/\\/h\\/?sig=[redacted]"}'],
+    [`https://h/?token=${visa}`, "https://h/?token=[redacted]"],
+  ]);
+});
+
+test("a pairing key in t= is cut and a timestamp is not", () => {
+  assertCut([
+    ["https://h/?_token=abc#k=hpk_pub&t=pd_secret", "https://h/?_token=[redacted]#k=hpk_pub&t=[redacted]"],
+    ["https://h/#t=PD%5fsecret", "https://h/#t=[redacted]"],
+    ["https://h/#%74=pd_secret", "https://h/#%74=[redacted]"],
+    ["u=https%3A%2F%2Fh%2F%23t%3Dpd_secret%26x", "u=https%3A%2F%2Fh%2F%23t%3D[redacted]%26x"],
+  ]);
+  assertKept(["https://youtube.com/watch?v=abc#t=120", "https://youtube.com/watch?v=abc&t=1m30s", "https://h/#t=pdf"]);
+});
+
+test("a download link's token is cut and the rest of the link kept", () => {
+  assertCut([
+    [`https://relay.example/d/${hub}/${linkToken}/App%20One.ipa`, `https://relay.example/d/${hub}/[redacted]/App%20One.ipa`],
+    [`u=https%3A%2F%2Fr%2Fd%2F${hub}%2f${linkToken}%2Fa.zip`, `u=https%3A%2F%2Fr%2Fd%2F${hub}%2f[redacted]%2Fa.zip`],
+    [`{"u":"https:\\/\\/r\\/d\\/${hub}\\/${linkToken}\\/a.zip"}`, `{"u":"https:\\/\\/r\\/d\\/${hub}\\/[redacted]\\/a.zip"}`],
+    [`/d/${hub}/${"a".repeat(16)} /d/${hub}/${"b".repeat(128)}`, `/d/${hub}/[redacted] /d/${hub}/[redacted]`],
+    [`/d/${hub}/${"a".repeat(16)}%5ftoken=abc`, `/d/${hub}/[redacted]%5ftoken=[redacted]`],
+  ]);
+  assertKept([`https://docs.example/document/d/${"x".repeat(44)}/edit`, `/d/${"a".repeat(31)}/${linkToken}`, `/d/${"a".repeat(33)}/${linkToken}`,
+    `/d/${hub.toUpperCase()}/${linkToken}`, `/d/${hub}/readme.md /d/${hub}/ /d/${hub}`]);
+});
+
+test("userinfo in an address is cut and email addresses are not", () => {
+  assertCut([
+    ["https://user:pass@example.com/p", "https://[redacted]@example.com/p"],
+    ["wss://key@h.example and FTP://u:p@h", "wss://[redacted]@h.example and FTP://[redacted]@h"],
+    ["https://u:p@ss@h.example/", "https://[redacted]@h.example/"],
+    ["https://bot:p-_token=abc@host/r", "https://[redacted]@host/r"],
+    ["u=https%3A%2F%2Fuser%3Apass%40h.example%2Fp", "u=https%3A%2F%2F[redacted]%40h.example%2Fp"],
+    ['"https:\\/\\/u:p@h\\/x"', '"https:\\/\\/[redacted]@h\\/x"'],
+  ]);
+  assertKept(["mailto:a@b.co", "https://example.com/u/a@b.co", "https://example.com?email=a@b.co", "https://example.com/#a@b.co", "user@example.com",
+    "https://example.com a@b.co", "next=https%3A%2F%2Fexample.com&email=a@b.co", "https://[redacted]@example.com/p"]);
+});
+
+test("ordinary addresses keep every parameter", () => {
+  assertKept(["http://127.0.0.1:51180/callback?code=from-history", "https://example.com/2?private=secret", "https://jira.example.com/browse?key=PROJ-1",
+    "https://example.com/?q=token&author=me&design=1&tokens=5&passwords=no", "a && b == c; x = y & z"]);
+  assert.equal(redactText(`https://pay.example.com/confirm?cardnumber=${visa}&cvc=123&token=abc`), "https://pay.example.com/confirm?cardnumber=•••• 1111&cvc=•••&token=[redacted]");
+});
+
+test("object keys that are addresses are cut, and none is lost", () => {
+  assert.deepEqual(redactValue({ "https://h/?_token=a": 1, "https://h/?_token=b": 2, "https://h/": 3 }),
+    { "https://h/?_token=[redacted]": 1, "https://h/?_token=[redacted] (2)": 2, "https://h/": 3 });
+  const cut = "https://h/?_token=[redacted]", a = "https://h/?_token=a", b = "https://h/?_token=b";
+  assert.deepEqual(redactValue({ [cut]: 1, [a]: 2, [b]: 3 }), { [cut]: 1, [`${cut} (2)`]: 2, [`${cut} (3)`]: 3 });
+  assert.deepEqual(redactValue({ [a]: 1, [b]: 2, [cut]: 3 }), { [`${cut} (2)`]: 1, [`${cut} (3)`]: 2, [cut]: 3 });
+  assert.deepEqual(redactValue({ [a]: 1, [b]: 2, [`${cut} (2)`]: 3 }), { [cut]: 1, [`${cut} (3)`]: 2, [`${cut} (2)`]: 3 });
+  assert.deepEqual(redactValue({ [`${cut} (2)`]: 3, [a]: 1, [b]: 2 }), { [`${cut} (2)`]: 3, [cut]: 1, [`${cut} (3)`]: 2 });
+  assert.equal(Object.keys(redactValue({ cvc: { [cut]: 1, [a]: 2, [b]: 3 } }).cvc).length, 3);
+});
+
+test("a hash router's fragment is read like any other", () => {
+  assertCut([
+    ["https://app.test/#/access_token=S3CR3T&token_type=bearer", "https://app.test/#/access_token=[redacted]&token_type=bearer"],
+    ["https://app.test/#!access_token=S3CR3T&x=1", "https://app.test/#!access_token=[redacted]&x=1"],
+    ["https://app.test/#!/id_token=S3CR3T", "https://app.test/#!/id_token=[redacted]"],
+    ["u=https%3A%2F%2Fapp.test%2F%23%2Faccess_token%3DS3CR3T%26x", "u=https%3A%2F%2Fapp.test%2F%23%2Faccess_token%3D[redacted]%26x"],
+    ["https://app.test/#/t=pd_S3CR3T", "https://app.test/#/t=[redacted]"],
+  ]);
+  assertKept(["https://app.test/a/token=abc", "https://app.test/#/route/token=abc", "https://app.test/#/t=120"]);
+});
+
+test("a cut value never takes the text joined to it", () => {
+  for (const separator of [",", ";", "|", ")", "]", "}"]) {
+    const links = Array.from({ length: 43 }, (_, i) => `https://h${i}.test/dl?sig=s3cr3t${i}`);
+    assertCut([[links.join(separator), links.map(link => link.replace(/s3cr3t\d+/, "[redacted]")).join(separator)]]);
+  }
+  assertCut([
+    ["https://a.test/dl?sig=abc,https://b.test/page,https://c.test/other,Total 42", "https://a.test/dl?sig=[redacted],https://b.test/page,https://c.test/other,Total 42"],
+    ["https://a.test/?password=a,b;c)d,https://b.test/page,Total 42", "https://a.test/?password=[redacted],https://b.test/page,Total 42"],
+    ["https://a.test/?pwd=a,b),https:\\/\\/b.test\\/", "https://a.test/?pwd=[redacted]),https:\\/\\/b.test\\/"],
+  ]);
+});
+
+test("an id|secret key is cut whole", () => {
+  assertCut([
+    ["https://app.test/api/user?token=12|KEY", "https://app.test/api/user?token=[redacted]"],
+    ["https://app.test/?access_token=123|KEY&x=1", "https://app.test/?access_token=[redacted]&x=1"],
+    ["https://app.test/#api_token=1|a|b (now)", "https://app.test/#api_token=[redacted] (now)"],
+    ["[https://app.test/?token=12|KEY,next]", "[https://app.test/?token=[redacted],next]"],
+    ["https://app.test/?token=12| next", "https://app.test/?token=[redacted]| next"],
+    ["https://app.test/?token=12|,next", "https://app.test/?token=[redacted]|,next"],
+    ["https://app.test/?_token=abc|jq .", "https://app.test/?_token=[redacted]|jq ."],
+  ]);
+});
+
+test("an & written as an HTML entity is one, however it is encoded", () => {
+  for (const amp of ["&amp;", "&AMP;", "&#38;", "&#038;", "&#x26;", "&amp;amp;", "%26amp%3B", "%26amp;", "&amp%3B", "%26%2338%3B", "%26%23038%3B"]) {
+    assertCut([
+      [`https://h.test/?a=1${amp}token=S3CR3T`, `https://h.test/?a=1${amp}token=[redacted]`],
+      [`https://h.test/#k=hpk_a${amp}t=pd_S3CR3T`, `https://h.test/#k=hpk_a${amp}t=[redacted]`],
+    ]);
+  }
+  assertCut([["https://h.test/?next=https%3A%2F%2Fa.b%2F%3Fx%3D1%26amp%3Btoken%3DS3CR3T%26amp%3By%3D2", "https://h.test/?next=https%3A%2F%2Fa.b%2F%3Fx%3D1%26amp%3Btoken%3D[redacted]%26amp%3By%3D2"]]);
+});
+
+test("a quoted query value is cut whatever it holds, up to its own closing quote", () => {
+  for (const name of ["password", "api_key", "token", "_token"]) for (const value of ["p@ssword!", "key:12345678", "abc1234", "x", "two words", "it's", "a,b;c", "$ecret!"]) {
+    assertCut([[`https://h.test/?${name}="${value}" next`, `https://h.test/?${name}="[redacted]" next`]]);
+  }
+  assertCut([
+    ["https://h.test/#k=hpk_a&t=\"pd_S3CR3T\"", "https://h.test/#k=hpk_a&t=\"[redacted]\""],
+    ["https://h.test/#t='pd_S3CR3T'", "https://h.test/#t='[redacted]'"],
+    ["https://h.test/#t=%22pd_S3CR3T%22&x=1", "https://h.test/#t=[redacted]&x=1"],
+    ["https://h.test/#t==pd_S3CR3T", "https://h.test/#t==[redacted]"],
+    ["https://h.test/?token='ab c'", "https://h.test/?token='[redacted]'"],
+    ["https://h.test/?token=\"'abc'\"", "https://h.test/?token=\"[redacted]\""],
+    ["https://h.test/?token=$'ab:c'", "https://h.test/?token=$'[redacted]'"],
+    ['{"u":"https://h.test/?token=\\"a b\\"","v":"w"}', '{"u":"https://h.test/?token=\\"[redacted]\\"","v":"w"}'],
+    ["n=%3Ftoken%3D%22a:b%22%26x", "n=%3Ftoken%3D%22[redacted]%22%26x"],
+  ]);
+});
+
+test("placeholders, code and markup next to an empty value are left alone", () => {
+  assertKept([
+    ...["$VAR", "${VAR}", "{token}", "***", "%s", "[redacted]"].map(value => `https://h.test/?token="${value}"`),
+    '"/a?token="+user.token+"&x=1"', "'/a?token='+t+'&x=1'", 'f("/a?token=" + t + "&x=1")', '"/a?token=".concat(t,"&x=1")', 'x?"?token=":"none"',
+    'x?"/a?token="+t:"none"', '"/a?token="+t||"x"', '`${"/a?token="+t}`+"x"', `{"u":"https://h.test/?token='","v":"it's"}`,
+    '["https://h.test/?token=","b"]', '{"u":"https://h.test/?token=","v":"w"}', '<a href="/x?token=" class="b">text "q"</a>', '<img src="/x?token="/> "q"',
+    '"https://h.test/?token=\nabc"', "https://h.test/#t=\"120\"", "https://h.test/#t==120",
+    "https://h.test/?token=${t}&x=1", "`/a?token=${encodeURIComponent(t)}`", "rg '_token=(\\w+)' src", "https://h.test/?_token=(\\w+)",
+  ]);
+  assertCut([["https://h.test/?token=${t}tail&x=1", "https://h.test/?token=[redacted]&x=1"]]);
+});
+
+test("a _token after a terminal colour code is cut", () => {
+  assertCut([
+    ["\u001b[1m_token=abc", "\u001b[1m_token=[redacted]"],
+    ["\u001b[m_token=abc \u001b[1;38:5:9m_token=abc", "\u001b[m_token=[redacted] \u001b[1;38:5:9m_token=[redacted]"],
+    ["\\u001b[1m_token=abc", "\\u001b[1m_token=[redacted]"],
+  ]);
+  assertKept(["[1m_token=4096 \u001b[1;xm_token=4096 \u001b[1mMAX_token=4096"]);
+});
+
+test("camelCase token names with a known prefix are cut, and paging tokens are not", () => {
+  for (const name of ["accessToken", "authToken", "idToken", "refreshToken", "sessionToken", "csrfToken", "apiToken", "bearerToken", "previewToken", "downloadToken",
+    "inviteToken", "resetToken", "verifyToken", "pairToken", "pairingToken", "oauthToken", "apiKey", "clientSecret"]) {
+    assertCut([[`https://h.test/#${name}=S3CR3T&x=1`, `https://h.test/#${name}=[redacted]&x=1`]]);
+  }
+  assertKept(["https://h.test/?pageToken=abc&nextToken=def", "https://h.test/?tokenType=bearer"]);
+});
+
+test("cutting URL secrets twice changes nothing, over any mix of the pieces it reads", () => {
+  const pieces = ["_token=", "_TOKEN%3D", "%5ftoken=", "abc12345", "[redacted]", "***", "$", '"', "'", "\\", '\\"', "&", "%26", "%", "%2", "%25", ";", ")", "|", ",", "}", " ", "\n",
+    "https://", "https%3A%2F%2F", "@", "%40", ":", "/", "?", "#", "=", "é", "%3f", "%41", "\\u0026", "\\u0041", "\\n", "MAX", "-", "==", "/d/", "%2Fd%2F", hub, linkToken,
+    `/d/${hub}/${linkToken}`, "d", "_", "token=", "&password=", "?sig%3D", "#t=pd_abc", "t=", "pd_", "&amp;", "%2526", "%253D", "\\/", "\\\\u0026", '_token="abcdefgh"',
+    '?token="', "?password='", '?token=\\"', "?pwd=$'", "%22", "%2522", "\\u0022", "+", "+key+", "${", "${t}", "$VAR", "(", ".concat(", "#/", "#!", "amp;", "%3B", "#38;", "\u001b[1m", "accessToken="];
+  let seed = 0x5eed1234;
+  const next = () => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) >>> 8;
+  for (let i = 0; i < 60_000; i++) {
+    let text = "";
+    for (let n = next() % 9 + 1; n > 0; n--) text += pieces[next() % pieces.length];
+    const once = redactUrlSecrets(text);
+    assert.equal(redactUrlSecrets(once), once, JSON.stringify(text));
+  }
+});
+
+test("adversarial text is cut in linear time", () => {
+  const pieces = ["%25", "%", "\\", "?token=", "?token=,", ",", "?token=%", '_token="', "_token='a_token=", "_token==", "https://", "https%3a%2f%2f", "https%253a%252f%252f",
+    "https://a@", "https:/", "https://https%3a%2f%2f", "&", "&amp;", "=", "%3d", "?token", "/d/", `/d/${hub}/`, "?password=)", "?t=p", "?token=[redacted]", "\\u0026token=",
+    '?token="', '?token="+', "?token='a?token=\"", '?token=\\"', "?password=a,", "?password=a,b", "?token=${", "&amp", "&#0", "%26amp%3B", "#/", "#!", "\u001b[", "\u001b[1m"];
+  const time = (piece, length) => {
+    const text = piece.repeat(Math.ceil(length / piece.length));
+    const started = performance.now();
+    redactUrlSecrets(`${text}!`);
+    return performance.now() - started;
+  };
+  // 400 KB each. Quadratic work on any of these would take many seconds.
+  for (const piece of pieces) {
+    const best = Math.min(time(piece, 400_000), time(piece, 400_000), time(piece, 400_000));
+    assert.ok(best < 1000, `${JSON.stringify(piece)} took ${best} ms`);
+  }
+  // Quotes nested deeper and deeper, closed inside out, and each holding what is no value.
+  for (const [depth, mark, quote] of [[400, () => "=", n => `${"\\".repeat(n)}"`], [250, n => `%${"25".repeat(n)}3D`, n => `%${"25".repeat(n)}22`]]) {
+    const levels = Array.from({ length: depth }, (_, n) => n);
+    const text = levels.map(n => `?token${mark(n)}${quote(n)},x`).join("") + "a".repeat(400_000) + levels.reverse().map(quote).join("");
+    const best = Math.min(time(text, 1), time(text, 1), time(text, 1));
+    assert.ok(best < 1000, `nested ${quote(1)} took ${best} ms for ${text.length} characters`);
+  }
 });
