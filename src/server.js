@@ -295,7 +295,7 @@ async function tabTarget(args, options) {
   // Only another process saw Dia time out: a read that skips the cooldown may still
   // answer, and falls back to a stale state of this process's own, so it cannot repeat.
   const siblingCooldown = Boolean(state.inventorySiblingCooldown) && !options?.mutation;
-  const askDia = () => tabTarget(args, { ...options, reuseInventoryForBoundTab: false, reuse: false });
+  const askDia = () => tabTarget(args, { ...options, reuseInventoryForBoundTab: false, askDespiteSibling: true });
   setLogTarget(state.target);
   let matches = state.inventory.filter(window => window.profiles.some(profile => profile.tabs.some(tab => args.tabId ? tab.id === args.tabId :
     state.profiles.some(row => row.windowId === window.id && row.tabs.some(candidate => candidate.id === tab.id && candidate.targetMatches.some(match => match.targetId === state.target.targetId))))));
@@ -1228,7 +1228,7 @@ function deferOwnWindows() {
 return { server, closeOwnWindows: () => ownerContext.run({ ...owner, closing: true }, closeOwnWindows), deferOwnWindows: () => ownerContext.run({ ...owner, closing: true }, deferOwnWindows), startSweeps: sweeper.start, stopSweeps, armSweeps };
 }
 
-export const VERSION = "0.1.13";
+export const VERSION = "0.1.14";
 
 // Runs the stdio MCP server until stdin closes or a signal arrives.
 export async function main() {

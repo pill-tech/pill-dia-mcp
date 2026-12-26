@@ -148,9 +148,10 @@ test('dia_page_state with breakHang keeps a fresh native read even with a fresh 
 const nativeWindow = (id, url) => ({ id, activeProfile: 'Alpha', activeTabId: `${id}-tab`, profiles: [{ name: 'Alpha', index: 1, tabs: [{ id: `${id}-tab`, url }] }] });
 const CHROMIUM_IDS = { user: 1, agent: 2, sibling: 3, orphan: 4, created: 5 };
 
+const settle = async (turns = 50) => { for (let turn = 0; turn < turns; turn++) await new Promise(resolve => setImmediate(resolve)); };
 // slow: how long a step takes on the clock that dates snapshots and created tabs.
 function createFixture(t, { agents = [], sweep = async () => [], snapshots = false, slow = {}, file = null, listPageBytes } = {}) {
-  let readError;
+  let readError, readGate, targetTurns = 0;
   const clock = { now: 1_000_000 }, take = step => { clock.now += slow[step] || 0; };
   const sweepOptions = isolatedSweep(), { dir } = sweepOptions;
   const handlers = new Map(), rows = [], events = [], baselines = [], bindings = new Map();
@@ -173,7 +174,7 @@ function createFixture(t, { agents = [], sweep = async () => [], snapshots = fal
   }
   const closeWindow = async id => { inventory = inventory.filter(window => window.id !== id); targets = targets.filter(target => target.window !== id); };
   // snapshots: the real reader, whose fresh snapshot the bound-tab lookups may reuse.
-  const readInventory = snapshots ? createInventoryReader({ hotMs: 0, file, now: () => clock.now, log() {}, read: async () => { events.push('read'); if (readError) throw readError; return structuredClone(inventory); } })
+  const readInventory = snapshots ? createInventoryReader({ hotMs: 0, file, now: () => clock.now, log() {}, read: async () => { events.push('read'); await readGate; if (readError) throw readError; return structuredClone(inventory); } })
     : async () => { events.push('read'); return { inventory: structuredClone(inventory) }; };
   const call = async (name, args) => {
     const result = await handlers.get(name)(args);
@@ -192,7 +193,7 @@ function createFixture(t, { agents = [], sweep = async () => [], snapshots = fal
         targets.push({ type: 'page', targetId: 'new-target', url: seed, browserContextId: 'context', window: windowId });
         return { tabId: 'new-tab' };
       } },
-    cdp: { getVersion: async () => ({}), getBrowserContexts: async () => [], getBrowserTargets: async () => structuredClone(targets), getTargets: async () => targets,
+    cdp: { getVersion: async () => ({}), getBrowserContexts: async () => [], getBrowserTargets: async () => { const turns = targetTurns; targetTurns = 0; await settle(turns); return structuredClone(targets); }, getTargets: async () => targets,
       getWindowForTarget: async id => ({ windowId: CHROMIUM_IDS[targets.find(target => target.targetId === id).window], bounds: { windowState: 'normal' } }),
       createWindowTarget: async seed => { events.push('seed'); take('seed'); addWindow('created', seed); return { targetId: 'created-target' }; },
       closeTarget: async id => {
@@ -212,11 +213,13 @@ function createFixture(t, { agents = [], sweep = async () => [], snapshots = fal
   t.after(() => bridge.stopSweeps());
   return { events, baselines, reads: () => events.filter(event => event === 'read').length, leaseHeld: () => leaseHeld,
     age: ms => { clock.now += ms; }, failRead: error => { readError = error; },
+    holdReads: () => { let release; readGate = new Promise(resolve => { release = resolve; }); return () => { readGate = undefined; release(); }; },
+    slowNextTargets: turns => { targetTurns = turns; },
     // Another bridge: what it last read, and when its next read timed out.
     sibling: ({ read, timedOut }) => {
       const rows = inventory.map(window => ({ ...window, profiles: window.profiles.map(profile => ({ ...profile, tabs: profile.tabs.map(tab => ({ title: '', loading: false, ...tab })) })) }));
       if (read !== undefined) writeFileSync(file, JSON.stringify(inventorySnapshot(rows, clock.now - read)), { mode: 0o600 });
-      saveInventoryTimeout({ timeoutAt: clock.now - timedOut, pid: 1 }, inventoryTimeoutFile(file), () => clock.now);
+      if (timedOut !== undefined) saveInventoryTimeout({ timeoutAt: clock.now - timedOut, pid: 1 }, inventoryTimeoutFile(file), () => clock.now);
     },
     idle: id => windows.updateWindowLifecycle(registry.readRegistry().find(entry => entry.windowId === id), { lastUsedAt: 1 }, dir),
     freeze: (id, targetId = `${id}-target`) => windows.updateWindowLifecycle(registry.readRegistry().find(entry => entry.windowId === id),
@@ -528,4 +531,64 @@ for (const tool of ['dia_profiles', 'dia_windows']) test(`a ${tool} cursor conti
   const second = await f.run(tool, { cursor: first.next });
   assert.equal(second.inventory, undefined, 'not stale'); assert.equal(f.reads(), 1);
   assert.doesNotMatch(JSON.stringify(second), /later-tab/);
+});
+
+// Parallel calls: as many as start before the first one's native read ends.
+async function parallel(f, calls) {
+  const release = f.holdReads();
+  const running = calls.map(ids => f.call('dia_evaluate', { ...EVALUATE, ...ids }));
+  await settle();
+  assert.equal(f.reads(), 1, 'one native read for all of them'); release();
+  return (await Promise.all(running)).map(({ result }) => ({ isError: result.isError, text: result.content[0].text }));
+}
+const USER_CALLS = [{ tabId: 'user-tab' }, { targetId: 'user-target' }, { tabId: 'user-tab', targetId: 'user-target' }, { tabId: 'user-tab' }, { targetId: 'user-target' }];
+for (const order of ['in order', 'with the first call slowest']) {
+  test(`parallel calls of a bridge that has not mapped the profile share one read during another's cooldown, ${order}`, async t => {
+    const f = createFixture(t, { snapshots: true, file: sharedFile(t) });
+    f.sibling({ read: 10_000, timedOut: 5000 });
+    if (order !== 'in order') f.slowNextTargets(10);
+    for (const { isError, text } of await parallel(f, USER_CALLS)) {
+      assert.equal(isError, undefined, text); assert.equal(JSON.parse(text).inventory, undefined, 'a joined answer is not stale');
+    }
+    assert.equal(f.reads(), 1); assert.equal(f.events.filter(event => event === 'evaluate user-target').length, 5);
+  });
+  test(`parallel calls of that bridge wait for one timeout, ${order}`, async t => {
+    const f = createFixture(t, { snapshots: true, file: sharedFile(t) });
+    f.sibling({ read: 10_000, timedOut: 5000 }); f.failRead(scriptTimeout());
+    if (order !== 'in order') f.slowNextTargets(10);
+    for (const { isError, text } of await parallel(f, USER_CALLS)) { assert.equal(isError, true); assert.match(text, /could not be mapped/); }
+    assert.equal(f.reads(), 1);
+  });
+}
+
+const FROZEN_CALLS = [...NEW_IDS, ...NEW_IDS].map(([, ids]) => ids);
+test("parallel calls on a frozen window share the read that asks Dia during another bridge's cooldown", async t => {
+  const f = await ownWindow(t); f.freeze('created', 'new-target');
+  for (const { isError, text } of await parallel(f, FROZEN_CALLS)) { assert.equal(isError, undefined, text); assert.equal(JSON.parse(text).inventory, undefined); }
+  assert.equal(f.entry('created').frozen, null); assert.equal(f.events.filter(event => event === 'wake new-target').length, 1);
+  // A joined read does not prove a frozen window: each may confirm it, as without a cooldown.
+  assert.ok(f.reads() <= FROZEN_CALLS.length, String(f.reads()));
+});
+test('parallel calls on a frozen window wait for one timeout', async t => {
+  const f = await ownWindow(t); f.freeze('created', 'new-target'); f.failRead(scriptTimeout());
+  await parallel(f, FROZEN_CALLS);
+  assert.equal(f.reads(), 1); assert.ok(f.entry('created').frozen);
+});
+
+for (const [label, ids] of NEW_IDS) test(`a bound target closed during another bridge's cooldown fails by ${label} at once, never on another page`, async t => {
+  const f = await ownWindow(t);
+  f.closeTarget('new-target'); f.addWindow('other', URL_A); // the same page elsewhere is no substitute
+  for (let call = 0; call < 2; call++) {
+    const { result, props } = await f.call('dia_evaluate', { ...EVALUATE, ...ids });
+    assert.equal(result.isError, true); assert.match(result.content[0].text, /Bound CDP target .*is gone/); assert.equal(props.errorClass, 'target_closed');
+  }
+  assert.deepEqual(f.events, [], 'no native read, no evaluate'); assert.equal(f.bindings.has('new-tab'), true);
+});
+
+test("this bridge's own timeout, another's answer, then another's timeout: an unmapped profile still asks Dia", async t => {
+  const f = createFixture(t, { snapshots: true, file: sharedFile(t) });
+  f.sibling({ read: 10_000 }); f.failRead(scriptTimeout());
+  assert.equal((await f.call('dia_evaluate', { ...EVALUATE, tabId: 'user-tab' })).result.isError, true); assert.equal(f.reads(), 1);
+  f.age(2000); f.sibling({ read: 0 }); f.age(2000); f.sibling({ timedOut: 0 }); f.age(1000); f.failRead(undefined);
+  assert.equal((await f.run('dia_evaluate', { ...EVALUATE, tabId: 'user-tab' })).inventory, undefined); assert.equal(f.reads(), 2);
 });

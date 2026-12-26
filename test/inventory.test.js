@@ -683,6 +683,21 @@ test("a cooldown this process also started itself is not marked as another's", a
   a.at(46_000); assert.equal((await a.read(shared)).inventorySiblingCooldown, true, "its own ended, the other's still holds"); assert.equal(a.reads(), 2);
 });
 
+test("another process's answer after this one's timeout leaves only the later timeout of another", async t => {
+  const { file, a } = await bridges(t), c = cooldownFixture({ file });
+  c.at(33_000); await c.read(); saveInventoryTimeout({ timeoutAt: 35_000, pid: 1 }, inventoryTimeoutFile(file), () => 35_000);
+  a.at(36_000); const cooled = await a.read(shared);
+  assert.deepEqual([cooled.inventorySiblingCooldown, cooled.inventoryAgeMs, a.reads()], [true, 3000, 2]);
+  a.fail(undefined);
+  const asked = await Promise.all([1, 2, 3].map(() => a.read({ ...shared, askDespiteSibling: true })));
+  assert.ok(asked.every(state => !state.inventoryStale)); assert.equal(a.reads(), 3, "parallel callers join one read");
+});
+
+test("askDespiteSibling never skips this process's own cooldown", async t => {
+  const { a } = await bridges(t);
+  assert.equal((await a.read({ ...shared, askDespiteSibling: true })).inventoryStale, true); assert.equal(a.reads(), 2);
+});
+
 test("a cursor page reuse wins over another process's timeout, never over this process's own or a veto", async t => {
   const file = snapshotPath(t), f = cooldownFixture({ file }), page = { ...shared, pageReuseMs: 60_000 };
   await f.read(); saveInventoryTimeout({ timeoutAt: 1500, pid: 1 }, inventoryTimeoutFile(file)); f.at(3000);

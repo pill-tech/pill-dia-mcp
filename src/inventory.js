@@ -66,7 +66,10 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
     if (!Number.isFinite(timeoutCooldownMs) || timeoutCooldownMs <= 0) return null;
     const at = now(), epoch = inventoryEpoch();
     const cooling = timeoutAt => at - timeoutAt >= 0 && at - timeoutAt < timeoutCooldownMs;
-    const own = lastTimeoutEpoch === epoch && cooling(lastTimeoutAt) ? lastTimeoutAt : null;
+    let own = lastTimeoutEpoch === epoch && cooling(lastTimeoutAt) ? lastTimeoutAt : null;
+    // A snapshot newer than this process's timeout proves that Dia answered since. A
+    // cooldown that still holds is then another process's, from a later timeout.
+    if (own !== null && !usableSnapshot().reason && lastGood.readAt > own) { own = null; lastTimeoutAt = undefined; }
     if (epoch === (lastGoodEpoch ?? initialEpoch)) {
       const shared = loadInventoryTimeout(timeoutFile);
       // A record from the future (another process's clock stepped back) proves nothing
@@ -94,7 +97,9 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
   // natively like any shareable read, stale fallback included. reuse: false
   // skips hot, page and in-flight reuse but keeps a shareable read's publishing
   // and stale fallback (a mapper that needs native evidence for a shared read).
-  async function readInventory({ allowStale = false, retry = false, pageReuseMs = 0, pageReuseIf, reuse = true, tool = inventoryCall.getStore()?.tool || "unknown" } = {}) {
+  // askDespiteSibling skips only another process's cooldown: parallel callers still
+  // join one read, and once that times out this process's own cooldown holds.
+  async function readInventory({ allowStale = false, retry = false, pageReuseMs = 0, pageReuseIf, reuse = true, askDespiteSibling = false, tool = inventoryCall.getStore()?.tool || "unknown" } = {}) {
     const call = inventoryCall.getStore();
     const guarded = Boolean(call?.trackMutation) || Number.isInteger(call?.mutationGuardFd);
     const shareable = allowStale && !retry && !guarded;
@@ -195,13 +200,11 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
     };
     const cooldown = shareable && reuse ? activeTimeout() : null;
     // Another process's timeout says nothing about a read this one can still reuse.
-    if (cooldown && !(cooldown.sibling && ownReuse())) {
+    if (cooldown && !(cooldown.sibling && (askDespiteSibling || ownReuse()))) {
       throwIfCancelled();
       const { reason, source, ageMs } = usableSnapshot();
       // A snapshot newer than the timeout proves that Dia answers again.
-      if (!reason && lastGood.readAt > cooldown.at) {
-        if (lastGood.readAt > lastTimeoutAt) lastTimeoutAt = undefined;
-      } else if (!reason) {
+      if (!reason && !(lastGood.readAt > cooldown.at)) {
         log({ tool, durationMs: 0, event: 'timeout', recovered: true, recovery: 'stale_cooldown', source, ageMs });
         const cooled = { inventory: lastGood.inventory, inventoryStale: true, inventoryAgeMs: ageMs, inventoryTimeout: true,
           ...(cooldown.sibling ? { inventorySiblingCooldown: true } : {}) };
@@ -211,11 +214,12 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
     }
     const first = await attempt();
     // A stale page reuse sets the call's stale note; a later fresh native read
-    // in the same call clears it.
+    // in the same call clears it. So does any answer after a sibling's cooldown,
+    // which may come from the read another call of this process started.
     const settled = result => {
       const call = inventoryCall.getStore();
       if (call && result.inventoryStale) call.stale = result;
-      else if (call?.stale && !result.inventoryShared) call.stale = null;
+      else if (call?.stale && (!result.inventoryShared || call.stale.inventorySiblingCooldown)) call.stale = null;
       return result;
     };
     if (!first.error) return settled(first);
@@ -301,11 +305,13 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
   async function readMappedState(options = {}) {
     const previous = mappingInFlight;
     const pending = mapState(options, previous);
-    if (!previous) mappingInFlight = pending;
+    // A call that asks Dia despite a sibling's cooldown may start the read others join,
+    // so they must wait for its mapping, not for an earlier one made from the cooldown.
+    if (!previous || options.askDespiteSibling) mappingInFlight = pending;
     try { return await pending; }
     finally { if (mappingInFlight === pending) mappingInFlight = undefined; }
   }
-  async function mapState({ mutation = false, reusedInventory, preparedInventory, requireMappingProof = true, pageReuseMs = 0, reuse = true }, previousMapping) {
+  async function mapState({ mutation = false, reusedInventory, preparedInventory, requireMappingProof = true, pageReuseMs = 0, reuse = true, askDespiteSibling = false }, previousMapping) {
     // A tool that already read native inventory itself in this call hands it over,
     // so the lookup does not spawn a second AppleScript read. Only a genuine fresh
     // read qualifies: cached, shared or reused inventory always reads again.
@@ -315,7 +321,7 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
     // after a wasted page reuse, targets() call and mapping, so read natively
     // (shareable, with fallback) now instead.
     const state = reusedInventory || (isPreparedInventory(preparedInventory) ? preparedInventory
-      : await inventory({ allowStale: !mutation, retry: mutation, ...(reuse ? {} : { reuse: false }),
+      : await inventory({ allowStale: !mutation, retry: mutation, ...(reuse ? {} : { reuse: false }), ...(askDespiteSibling ? { askDespiteSibling } : {}),
         ...(!mutation && reuse && pageReuseMs > 0 ? { pageReuseMs, pageReuseIf: result => mappingCovers(result.inventory) } : {}) }));
     const cached = isCachedInventory(state);
     // Inventory can finish before its starter proves the native/CDP identity.
@@ -432,7 +438,8 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
         // removed its binding and the fresh inventory offers a URL match.
         targetId ||= reusedBinding.targetId;
       }
-      if (state.inventoryShared) {
+      const proveShared = async () => {
+        if (!state.inventoryShared) return;
         const binding = bindings.get(boundTabId);
         const rows = state.profiles.filter(profile => profile.profile === profileName);
         const proved = rows.length && rows.every(profile => profile.mappingStatus === 'mapped');
@@ -440,15 +447,20 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
         // A new binding proves its target even if the cache predates creation.
         // Unbound tabs need fresh evidence when no earlier mapping proves them.
         if (binding?.profileName !== profileName && (!proved || !tabProved)) state = await readMappedState({ mutation: true });
-      }
+      };
+      await proveShared();
       const resolve = () => resolveFromState(state, { profileName, tabId, targetId, boundTabId });
       if (!state.inventorySiblingCooldown) return resolve();
       try { return resolve(); }
-      catch {
+      catch (error) {
+        // The live target list proves a bound target gone, whatever Dia would answer.
+        // A native read would also prune the binding and offer another page by URL.
+        if (error?.errorClass === 'target_closed') throw error;
         // Only another process saw Dia time out, and its snapshot does not prove this
-        // tab: ask Dia. reuse: false skips the cooldown and keeps the stale fallback,
-        // which is then this process's own, so this cannot repeat.
-        state = await readMappedState({ ...options, reuse: false, requireMappingProof: false });
+        // tab: ask Dia, once for all parallel calls. The stale fallback of that read is
+        // this process's own, so this cannot repeat.
+        state = await readMappedState({ ...options, askDespiteSibling: true, requireMappingProof: false });
+        await proveShared();
         return resolve();
       }
     }, { ids: { tabId, targetId }, props: { profile: profileName } });
