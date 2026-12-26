@@ -422,8 +422,11 @@ export function windowCreationRecords(dir = WINDOW_STATE_DIR) {
 }
 
 export function pendingAgentWindows(registry, now = Date.now()) {
-  // A record's logical owner names another conversation: never list it.
-  return registry.filter(entry => entry.pending).map(({ logicalOwner: _logicalOwner, ...entry }) => ({ ...entry, recordId: `pending-${pendingId(entry.seed)}`, state: entry.state || "pending", reason: entry.reason || "identity_unresolved", ageMs: Math.max(0, now - Date.parse(entry.createdAt)) }));
+  // A record's logical owner names another conversation: never list it. Its
+  // pre-create baseline only serves seed matching, and at ~30 windows weighs
+  // ~40 KB: listed, it would push the whole record out of the page header.
+  return registry.filter(entry => entry.pending).map(({ logicalOwner: _logicalOwner, beforeWindowIds: _beforeWindowIds, beforeTabsByWindow: _beforeTabsByWindow,
+    beforeTabIds: _beforeTabIds, beforeTargetIds: _beforeTargetIds, seedProfiles: _seedProfiles, ...entry }) => ({ ...entry, recordId: `pending-${pendingId(entry.seed)}`, state: entry.state || "pending", reason: entry.reason || "identity_unresolved", ageMs: Math.max(0, now - Date.parse(entry.createdAt)) }));
 }
 
 export function unregisterWindow(windowId, dir = WINDOW_STATE_DIR) {

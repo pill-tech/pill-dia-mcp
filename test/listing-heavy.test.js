@@ -4,10 +4,15 @@
 // running another AppleScript scan of every window and tab.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as windowState from "../src/windows.js";
 import { createBridge } from "../src/server.js";
 import { createInventoryReader, createMappedStateReader, inventoryCall, inventoryNote } from "../src/inventory.js";
 import { markInventoryChanged } from "../src/inventory-context.js";
-import { COMPACT_WINDOWS_BYTES, capCompactRows, pageReuseMs, shapeWindows } from "../src/listing.js";
+import { COMPACT_WINDOWS_BYTES, DEFAULT_PAGE_BYTES, capCompactRows, pageReuseMs, shapeWindows } from "../src/listing.js";
 
 const PROFILES = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf"];
 const PAN = "4111111111111111";
@@ -30,14 +35,14 @@ const LONG_LABEL = i => `Agent task ${i}: checking the billing page for the mont
 const agentEntry = (windowId, profileName, i, label = LONG_LABEL) => ({ windowId, profileName, pid: process.pid, sessionId: undefined, createdAt: new Date().toISOString(),
   label: label(i), ...(i % 2 ? { keepOpen: true } : {}) });
 
-function bridge({ inventory, registry = [], readInventory, listPageBytes, listPageReuseMs, targetsFor = inventory => inventory } = {}) {
+function bridge({ inventory, registry = [], readInventory, listPageBytes, listPageReuseMs, creations = () => [], targetsFor = inventory => inventory } = {}) {
   const handlers = new Map();
   const targets = () => targetsFor(inventory).flatMap(window => window.profiles.flatMap(profile => profile.tabs.slice(0, 1).map(tab =>
     ({ type: "page", targetId: `t-${tab.id}`, browserContextId: `ctx-${profile.name}`, url: tab.url, title: tab.title }))));
   createBridge({ listPageBytes, listPageReuseMs, readInventory: readInventory || (async () => ({ inventory: structuredClone(inventory) })),
     server: { tool: (name, _description, schema, handler) => handlers.set(name, { schema, handler }) },
     windows: { readRegistry: () => registry, registerPendingWindow: () => ({}), unregisterPendingWindow: () => {}, sweepAgentWindows: async () => [],
-      registerWindow: () => {}, unregisterWindow: () => {}, windowCreationRecords: () => [] },
+      registerWindow: () => {}, unregisterWindow: () => {}, windowCreationRecords: creations },
     tabs: { tabBindings: new Map() },
     dia: { frontmostApp: async () => null, getDiaActiveProfile: async () => ({ active: null }) },
     cdp: { getBrowserTargets: async () => targets(),
@@ -532,4 +537,43 @@ test("pageReuseMs reads DIA_LIST_PAGE_REUSE_MS, clamps it and treats empty as un
   assert.equal(pageReuseMs(-1), 60_000); assert.equal(pageReuseMs("nope"), 60_000);
   process.env.DIA_LIST_PAGE_REUSE_MS = ""; assert.equal(pageReuseMs(), 60_000);
   process.env.DIA_LIST_PAGE_REUSE_MS = "0"; assert.equal(pageReuseMs(), 0);
+});
+
+// Each pending record stores the windows, tabs and targets that existed before the
+// creation. Listed, that baseline alone outweighed the page header, so a window
+// left by a timed-out dia_window_create was only ever counted as omitted.
+test("dia_windows detail full lists live pending creations at 35 windows x 15 tabs, without their matching baseline", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "dia-heavy-pending-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const inventory = Array.from({ length: 35 }, (_, w) => {
+    const name = PROFILES[w % PROFILES.length];
+    const tabs = Array.from({ length: 15 }, (_, i) => ({ id: randomUUID().toUpperCase(), url: `https://app${i}.example.com/workspace/${w}/${i}`, title: `Planning board ${w}.${i}`, loading: false }));
+    return { id: randomUUID().toUpperCase(), name: `Window ${w}`, activeProfile: name, activeTabId: tabs[0].id, frontmost: w === 0, profiles: [{ name, index: w % PROFILES.length + 1, tabs }] };
+  });
+  const tabIds = inventory.map(window => window.profiles[0].tabs.map(tab => tab.id));
+  const baseline = { beforeWindowIds: inventory.map(window => window.id), beforeTabsByWindow: inventory.map((window, w) => ({ id: window.id, tabIds: tabIds[w] })), beforeTabIds: tabIds.flat(),
+    beforeTargetIds: tabIds.flat().map(() => randomUUID().replaceAll("-", "").toUpperCase()), seedProfiles: PROFILES.map(profile => ({ profile, browserContextId: `ctx-${profile}` })) };
+  const stored = ["one", "two"].map((id, i) => windowState.registerPendingWindow(`about:blank#dia-agent-window-${id}`, { dir, label: LONG_LABEL(i), profileName: PROFILES[i],
+    seedTargetId: `seed-target-${id}`, logicalOwner: "thr_secret", createdAt: new Date(Date.now() - 60_000 - i).toISOString(), ...baseline }));
+  for (const entry of stored) assert.ok(Buffer.byteLength(JSON.stringify(entry)) > 17_920, "one stored record alone is over the page header's room");
+  const registry = windowState.readRegistry(dir);
+  assert.equal(registry.length, 2);
+  const call = bridge({ inventory, registry, creations: () => windowState.windowCreationRecords(dir) });
+  for (const owner of [undefined, "agent", "this_session"]) {
+    const { bytes, text, value } = await call("dia_windows", { detail: "full", ...(owner ? { owner } : {}) });
+    assert.ok(bytes <= DEFAULT_PAGE_BYTES, `${bytes} bytes with owner ${owner}`);
+    assert.equal(text.includes("thr_secret"), false);
+    for (const list of ["pendingAgentWindows", "agentWindowCreations"]) {
+      assert.equal(value[list].length, 2, `${list} lists both records`);
+      assert.equal(value[`${list}Omitted`], undefined);
+      for (const entry of stored) {
+        const row = value[list].find(row => row.seed === entry.seed);
+        for (const key of [...Object.keys(baseline), "logicalOwner"]) assert.equal(Object.hasOwn(row, key), false, `${list} leaves out ${key}`);
+        for (const key of ["seedTargetId", "profileName", "label", "pid", "createdAt", "keepOpen"]) assert.deepEqual(row[key], entry[key], `${list} keeps ${key}`);
+        assert.equal(row.recordId, `pending-${entry.seed.split("agent-window-")[1]}`);
+        assert.equal(row.state, "pending"); assert.equal(row.reason, "identity_unresolved"); assert.ok(row.ageMs >= 60_000);
+      }
+    }
+  }
+  for (const entry of windowState.readRegistry(dir)) for (const [key, value] of Object.entries(baseline)) assert.deepEqual(entry[key], value, `${key} stays on disk`);
 });

@@ -390,6 +390,27 @@ test('the pending listing never shows another conversation name', () => {
   assert.equal(rows.length, 1); assert.equal(Object.hasOwn(rows[0], 'logicalOwner'), false);
 });
 
+test('the pending listing leaves out the matching baseline that the stored record keeps', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'dia-pending-listing-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const seed = 'about:blank#dia-agent-window-baseline';
+  const baseline = { beforeWindowIds: ['w1'], beforeTabsByWindow: [{ id: 'w1', tabIds: ['t1', 't2'] }], beforeTabIds: ['t1', 't2'], beforeTargetIds: ['target-1'],
+    seedProfiles: [{ profile: 'Alpha', browserContextId: 'ctx-Alpha' }] };
+  windows.registerPendingWindow(seed, { dir, label: 'Invoice export', profileName: 'Alpha', keepOpen: true, logicalOwner: 'thr_secret', createdAt, seedTargetId: 'seed-target', cdpWindowId: 42, ...baseline });
+  const stored = windows.readRegistry(dir);
+  for (const rows of [windows.pendingAgentWindows(stored, now), windows.windowCreationRecords(dir)]) {
+    assert.equal(rows.length, 1);
+    for (const key of [...Object.keys(baseline), 'logicalOwner']) assert.equal(Object.hasOwn(rows[0], key), false, `${key} is not listed`);
+    const { ageMs, ...row } = rows[0];
+    assert.ok(ageMs >= 60_000);
+    const { logicalOwner: _owner, ...operational } = Object.fromEntries(Object.entries(stored[0]).filter(([key]) => !Object.hasOwn(baseline, key)));
+    assert.deepEqual(row, { ...operational, recordId: 'pending-baseline', state: 'pending', reason: 'identity_unresolved' }, 'every other field is listed');
+    assert.equal(row.seedTargetId, 'seed-target'); assert.equal(row.cdpWindowId, 42); assert.equal(row.keepOpen, true); assert.equal(row.label, 'Invoice export');
+  }
+  const [kept] = windows.readRegistry(dir);
+  assert.equal(kept.logicalOwner, 'thr_secret');
+  for (const [key, value] of Object.entries(baseline)) assert.deepEqual(kept[key], value, `${key} stays on disk for matching`);
+});
+
 // A window kept for the user (keepOpen: they navigated in it, or it was handed
 // off) is never closed by a sweep, but past the grace it is theirs: a later turn
 // must not open its tabs there.
