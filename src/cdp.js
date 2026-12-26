@@ -342,17 +342,26 @@ const refusedCdpError = (method, message) => Object.assign(new Error(`dia_cdp re
 // ignores all input until that drag is ended (cancelDragging does not end one it did not
 // start). Input.emulateTouchFromMouseEvent sends the page mouse events that Chromium's own
 // drag handling never sees, so a drag they start would become a macOS one (see sendMouseEvent).
-// The last two groups have no form that is sure to stay in the tab's profile. Without a
-// browserContextId Chromium 159 runs them on its default (last used) profile. With one, a
-// tab's connection rejects the Storage commands, and Chromium 161 rejects createTarget.
+// The Storage cookie commands have no form that is sure to stay in the tab's profile: without
+// a browserContextId Chromium 159 runs them on its default (last used) profile, and a tab's
+// connection rejects one. Target.* works on the whole browser, whichever tab it is sent to:
+// it lists, opens, attaches to and closes tabs of every profile, past the window ownership
+// checks of the dia_tab_* and dia_window_* tools. All of it is refused, future commands too.
 const PROFILE_COOKIE_METHODS = new Set(['Storage.getCookies', 'Storage.setCookies', 'Storage.clearCookies']);
+const TARGET_HINTS = new Map([
+  ['Target.createTarget', 'Chromium can open the new tab in the last used profile instead of the selected tab\'s, and newer versions reject browserContextId here. Use dia_tab_create or dia_window_create.'],
+  ['Target.closeTarget', 'it can close a tab of any profile or window. Use dia_tab_close or dia_window_close.'],
+  ['Target.activateTarget', 'it can activate a tab of any profile or window. Use dia_tab_activate or dia_tab_focus.'],
+  ...['Target.getTargets', 'Target.getTargetInfo', 'Target.getBrowserContexts'].map(method => [method, 'it reads across every profile. Use dia_profiles, dia_windows or dia_page_state.'])
+]);
+const TARGET_HINT = 'Target.* commands act on the whole browser, across profiles, or need an event stream, so they are refused to keep profiles isolated and window ownership intact. Use dia_profiles, dia_windows, dia_page_state, or the dia_tab_* and dia_window_* tools.';
 export function refusedCdpMethodError(method) {
   if (typeof method !== 'string') return null;
   const refused = message => refusedCdpError(method, message);
   if (method === 'Input.setInterceptDrags') return refused('there is no event stream to answer an intercepted drag, so the tab would ignore all input. To drag, send Input.dispatchMouseEvent mousePressed, mouseMoved and mouseReleased: the drag stays inside the page.');
   if (method === 'Input.emulateTouchFromMouseEvent') return refused('a drag it starts would become a macOS drag and block Dia. Use Input.dispatchTouchEvent for touch or Input.dispatchMouseEvent for the mouse.');
   if (PROFILE_COOKIE_METHODS.has(method)) return refused('on a tab Chromium rejects browserContextId for it and without one can use the cookies of its default profile instead. Use Network.getAllCookies, Network.setCookies, Network.setCookie, Network.deleteCookies or Network.clearBrowserCookies: they act on the tab\'s own profile.');
-  if (method === 'Target.createTarget') return refused('Chromium can open the new tab in the last used profile instead of the selected tab\'s, and newer versions reject browserContextId here. Use dia_tab_create or dia_window_create.');
+  if (method.startsWith('Target.')) return refused(TARGET_HINTS.get(method) || TARGET_HINT);
   if (!method.startsWith('Fetch.') && method !== 'Network.setRequestInterception' && method !== 'Security.setOverrideCertificateErrors') return null;
   return refused('it sends one command and returns its reply, with no event stream to answer paused requests or certificate errors, so the tab would stall. To block requests use Network.setBlockedURLs, to add headers Network.setExtraHTTPHeaders, and to accept bad certificates Security.setIgnoreCertificateErrors.');
 }
@@ -368,7 +377,7 @@ export function isBrowserContextScopedCdpMethod(method) {
   return BROWSER_CONTEXT_SCOPED_METHODS.has(method);
 }
 
-const contextIdOf = value => typeof value === 'string' && value.trim() ? value : null;
+const nonEmptyId = value => typeof value === 'string' && value.trim() ? value : null;
 
 // A dia_cdp call may name only its own tab's browserContextId, whatever the method:
 // any other id would act on a profile the caller did not select.
@@ -376,23 +385,33 @@ export function mismatchedCdpContextError(method, params, target, { profileName 
   const requested = params?.browserContextId;
   if (requested === undefined) return null;
   if (typeof requested !== 'string' || !requested.trim()) return refusedCdpError(method, 'params.browserContextId must be a non-empty string. Leave it out to use the selected tab.');
-  if (requested === contextIdOf(target?.browserContextId)) return null;
+  if (requested === nonEmptyId(target?.browserContextId)) return null;
   return refusedCdpError(method, `params.browserContextId does not match the profile of the selected tab (${profileName}).`);
+}
+
+// Nor may it name another tab: Browser.getWindowForTarget, for one, answers for a tab of
+// any profile.
+export function mismatchedCdpTargetError(method, params, target, { profileName } = {}) {
+  const requested = params?.targetId;
+  if (requested === undefined) return null;
+  if (typeof requested !== 'string' || !requested.trim()) return refusedCdpError(method, 'params.targetId must be a non-empty string. Leave it out to use the selected tab.');
+  if (requested === nonEmptyId(target?.targetId)) return null;
+  return refusedCdpError(method, `params.targetId does not match the selected tab (${profileName}).`);
 }
 
 // The params to send for a command of the selected tab, given the reply of
 // Target.getBrowserContexts, or a refusal when a context-scoped command cannot be
 // proven to stay in that tab's profile. Never changes the caller's object.
 export function resolveScopedCdpParams(method, params, target, contexts, { profileName } = {}) {
-  const mismatch = mismatchedCdpContextError(method, params, target, { profileName });
+  const mismatch = mismatchedCdpContextError(method, params, target, { profileName }) || mismatchedCdpTargetError(method, params, target, { profileName });
   if (mismatch) throw mismatch;
   if (!isBrowserContextScopedCdpMethod(method)) return params;
-  const contextId = contextIdOf(target?.browserContextId);
+  const contextId = nonEmptyId(target?.browserContextId);
   const listed = Array.isArray(contexts?.browserContextIds) && contexts.browserContextIds.includes(contextId);
   // Always named, the default profile too: the default can change before the command
   // arrives, or before its connection closes and resets what it set. Chromium then
   // refuses a named profile it no longer finds, but would run an unnamed one elsewhere.
-  if (contextId && (listed || contextId === contextIdOf(contexts?.defaultBrowserContextId))) return { ...params, browserContextId: contextId };
+  if (contextId && (listed || contextId === nonEmptyId(contexts?.defaultBrowserContextId))) return { ...params, browserContextId: contextId };
   throw refusedCdpError(method, `Chromium supports it only in its default profile or a context listed by Target.getBrowserContexts, and ${profileName} is not known to be either. Without browserContextId it would act on the default profile instead, so it is refused to keep profiles isolated.`);
 }
 

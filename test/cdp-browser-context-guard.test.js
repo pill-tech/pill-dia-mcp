@@ -62,7 +62,7 @@ test('Storage cookie commands and Target.createTarget are refused on every tab, 
 });
 
 test('a browserContextId of another profile is refused for any method, before contexts are read', async () => {
-  for (const method of [...SCOPED, ...UNSCOPED, 'Target.activateTarget', 'Page.navigate', 'Page.captureScreenshot']) for (const other of [OTHER, DEFAULT, CREATED, OWN.toLowerCase(), ` ${OWN}`, 'default']) {
+  for (const method of [...SCOPED, ...UNSCOPED, 'Browser.getWindowForTarget', 'Page.navigate', 'Page.captureScreenshot']) for (const other of [OTHER, DEFAULT, CREATED, OWN.toLowerCase(), ` ${OWN}`, 'default']) {
     const b = bridge();
     await refuses(b, method, { browserContextId: other }, /does not match the profile of the selected tab \(Alpha\)/);
     assert.equal(b.contextReads(), 0, method);
@@ -70,7 +70,7 @@ test('a browserContextId of another profile is refused for any method, before co
 });
 
 test('a blank or non-string browserContextId is refused', async () => {
-  for (const method of ['Browser.grantPermissions', 'Network.getAllCookies', 'Target.activateTarget']) for (const bad of ['', '   ', null, 123, false, [OWN], { id: OWN }]) {
+  for (const method of ['Browser.grantPermissions', 'Network.getAllCookies', 'Browser.getWindowForTarget']) for (const bad of ['', '   ', null, 123, false, [OWN], { id: OWN }]) {
     const b = bridge({ contextId: DEFAULT });
     await refuses(b, method, { browserContextId: bad }, /must be a non-empty string/);
     assert.equal(b.contextReads(), 0);
@@ -132,7 +132,7 @@ test('other methods are sent as given and never read contexts', async () => {
     assert.equal(resolveScopedCdpParams(method, params, {}, null), params);
   }
   const b = bridge(), params = { targetId: 'abc', browserContextId: OWN };
-  assert.ok(!(await b.call('Target.activateTarget', params)).isError);
+  assert.ok(!(await b.call('Browser.getWindowForTarget', params)).isError);
   assert.deepEqual(b.sent.map(sent => sent.params), [params], 'the tab\'s own id passes through');
 });
 
