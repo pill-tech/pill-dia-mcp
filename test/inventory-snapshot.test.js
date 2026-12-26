@@ -211,6 +211,10 @@ test('a timeout record is private, atomic and never regresses', t => {
   assert.equal(fs.statSync(file).ino, inode); assert.deepEqual(loadInventoryTimeout(file), { timeoutAt: 20000, pid: 7 });
   saveInventoryTimeout({ timeoutAt: 20001, pid: 8 }, file);
   assert.deepEqual(loadInventoryTimeout(file), { timeoutAt: 20001, pid: 8 });
+  saveInventoryTimeout({ timeoutAt: 15000, pid: 9 }, file, () => 20001);
+  assert.deepEqual(loadInventoryTimeout(file), { timeoutAt: 20001, pid: 8 }, 'dated now, not after');
+  saveInventoryTimeout({ timeoutAt: 15000, pid: 9 }, file, () => 20000);
+  assert.deepEqual(loadInventoryTimeout(file), { timeoutAt: 15000, pid: 9 }, 'a record from the future blocks no new one');
 });
 
 const badTimeouts = [['partial', '{"timeoutAt":'], ['null', null], ['array', []], ['no pid', { timeoutAt: 1 }], ['text date', { timeoutAt: '1', pid: 1 }],

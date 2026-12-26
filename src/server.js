@@ -292,6 +292,10 @@ function createdWindowRow(windowId, tabId, profileName, inventory) {
 
 async function tabTarget(args, options) {
   const state = await resolveTabTarget(args, options);
+  // Only another process saw Dia time out: a read that skips the cooldown may still
+  // answer, and falls back to a stale state of this process's own, so it cannot repeat.
+  const siblingCooldown = Boolean(state.inventorySiblingCooldown) && !options?.mutation;
+  const askDia = () => tabTarget(args, { ...options, reuseInventoryForBoundTab: false, reuse: false });
   setLogTarget(state.target);
   let matches = state.inventory.filter(window => window.profiles.some(profile => profile.tabs.some(tab => args.tabId ? tab.id === args.tabId :
     state.profiles.some(row => row.windowId === window.id && row.tabs.some(candidate => candidate.id === tab.id && candidate.targetMatches.some(match => match.targetId === state.target.targetId))))));
@@ -325,10 +329,10 @@ async function tabTarget(args, options) {
     else if (proven.length || state.inventory.some(window => window.profiles.some(profile => profile.tabs.some(tab => tab.id === provenTab)))) provenTab = undefined;
   }
   // Revalidate cached native identity before waking a frozen renderer.
-  if ((state.inventoryShared || state.inventoryReused) && !options?.mutation && readRegistry().some(entry => entry.frozen &&
+  if ((state.inventoryShared || state.inventoryReused || siblingCooldown) && !options?.mutation && readRegistry().some(entry => entry.frozen &&
     (matches.some(window => window.id === entry.windowId) || entry.frozen.targetIds?.includes(state.target.targetId) ||
       [...tabBindings.values()].some(binding => binding.targetId === state.target.targetId && binding.windowId === entry.windowId)))) {
-    return tabTarget(args, { ...options, mutation: true });
+    return siblingCooldown ? askDia() : tabTarget(args, { ...options, mutation: true });
   }
   if (!state.inventoryStale && matches.length === 1) {
     const window = matches[0];
@@ -336,6 +340,10 @@ async function tabTarget(args, options) {
     const tab = args.tabId || provenTab || (candidates.length === 1 ? candidates[0].id : undefined);
     const lease = await touchWindow(window.id, createdWindow ? [...state.inventory, createdWindow] : state.inventory, tab ? { tabId: tab, targetId: state.target.targetId } : undefined, { cached: Boolean(state.inventoryShared || state.inventoryReused) });
     if (lease === 'fresh') return tabTarget(args, { ...options, mutation: true });
+  } else if (siblingCooldown && matches.length === 1) {
+    // The use still counts, without the tab: this snapshot may place it wrongly. Giving
+    // the window up would keep this process from ever idle-freezing it again.
+    if (await touchWindow(matches[0].id, state.inventory, undefined, { cached: true }) === 'fresh') return askDia();
   } else if (state.inventoryStale && matches.length === 1) lifecycle.unavailable(matches[0].id);
   return state;
 }

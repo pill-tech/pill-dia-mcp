@@ -605,7 +605,7 @@ async function bridges(t, options = {}) {
 
 test("another process's timeout cools this one down without a native read, until it expires", async t => {
   const { b } = await bridges(t);
-  assert.deepEqual(await b.read(shared), { inventory, inventoryStale: true, inventoryAgeMs: 31_000, inventoryTimeout: true });
+  assert.deepEqual(await b.read(shared), { inventory, inventoryStale: true, inventoryAgeMs: 31_000, inventoryTimeout: true, inventorySiblingCooldown: true });
   assert.equal(b.reads(), 0); assert.equal(b.logs.at(-1).recovery, "stale_cooldown"); assert.equal(b.logs.at(-1).source, "shared_file");
   b.at(45_999); await b.read(shared); assert.equal(b.reads(), 0);
   b.at(46_000); assert.equal((await b.read(shared)).inventoryStale, false); assert.equal(b.reads(), 1);
@@ -642,7 +642,7 @@ test("a window or tab change here ignores another process's timeout until a nati
   markInventoryChanged(); b.fail(undefined); b.at(33_000); await b.read(shared); assert.equal(b.reads(), 2);
 });
 
-test("a timeout of a read that began before another process's newer snapshot starts no cooldown", async t => {
+test("a timeout of a read that began before another process's newer snapshot cools down this process alone", async t => {
   const file = snapshotPath(t); let time = 1000; const calls = [];
   const slow = createInventoryReader({ hotMs: 0, file, now: () => time, log() {}, read: () => { const call = Promise.withResolvers(); calls.push(call); return call.promise; } });
   const pending = slow(shared); const c = cooldownFixture({ file });
@@ -650,7 +650,12 @@ test("a timeout of a read that began before another process's newer snapshot sta
   time = 26_000; calls[0].reject(timeout());
   assert.equal((await pending).inventoryStale, true);
   assert.equal(existsSync(inventoryTimeoutFile(file)), false);
-  const next = slow(shared); assert.equal(calls.length, 2, "nor one of its own"); calls[1].resolve(inventory); await next;
+  time = 40_999;
+  const cooled = await slow(shared);
+  assert.equal(calls.length, 1, "it does not wait for another timeout at once");
+  assert.equal(cooled.inventoryAgeMs, 31_999, "from the other process's snapshot"); assert.equal(cooled.inventorySiblingCooldown, undefined);
+  c.at(27_000); assert.equal((await c.read(shared)).inventoryStale, false); assert.equal(c.reads(), 2, "nor does the other process");
+  time = 41_000; const next = slow(shared); assert.equal(calls.length, 2); calls[1].resolve(inventory); await next;
 });
 
 test("a cooldown of 0 disables the shared one too, and a cooled-down process without a snapshot still reads", async t => {
@@ -666,6 +671,27 @@ test("a shared timeout from the future neither starts a cooldown nor hides this 
   saveInventoryTimeout({ timeoutAt: 900_000, pid: 1 }, inventoryTimeoutFile(file));
   const reads = a.reads(); a.at(31_500); await a.read(shared); assert.equal(a.reads(), reads, "its own cooldown holds");
   assert.equal((await b.read(shared)).inventoryStale, false); assert.equal(b.reads(), 1);
+  a.at(50_000); await a.read(shared);
+  assert.deepEqual(loadInventoryTimeout(inventoryTimeoutFile(file)), { timeoutAt: 50_000, pid: process.pid }, "the next timeout replaces it");
+});
+
+test("a cooldown this process also started itself is not marked as another's", async t => {
+  const { a, b } = await bridges(t);
+  assert.equal((await a.read(shared)).inventorySiblingCooldown, undefined);
+  b.at(40_000); b.fail(timeout()); await b.read({ allowStale: true, reuse: false });
+  assert.equal((await b.read(shared)).inventorySiblingCooldown, undefined);
+  a.at(46_000); assert.equal((await a.read(shared)).inventorySiblingCooldown, true, "its own ended, the other's still holds"); assert.equal(a.reads(), 2);
+});
+
+test("a cursor page reuse wins over another process's timeout, never over this process's own or a veto", async t => {
+  const file = snapshotPath(t), f = cooldownFixture({ file }), page = { ...shared, pageReuseMs: 60_000 };
+  await f.read(); saveInventoryTimeout({ timeoutAt: 1500, pid: 1 }, inventoryTimeoutFile(file)); f.at(3000);
+  const kept = await f.read(page);
+  assert.deepEqual([kept.inventoryShared, kept.inventoryStale, kept.inventoryAgeMs], [true, false, 2000]);
+  for (const options of [shared, { ...page, pageReuseMs: 2000 }, { ...page, pageReuseIf: () => false }]) assert.equal((await f.read(options)).inventorySiblingCooldown, true);
+  assert.equal(f.reads(), 1);
+  f.fail(timeout()); await f.read({ ...shared, reuse: false }); assert.equal(f.reads(), 2);
+  assert.equal((await f.read(page)).inventoryStale, true); assert.equal(f.reads(), 2);
 });
 
 test("a hot snapshot still answers, not stale, when another process times out right after it", async t => {

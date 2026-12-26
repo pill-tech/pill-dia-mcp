@@ -4,10 +4,13 @@
 // create tools reuse the one they decided with.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fstatSync, openSync, rmSync } from 'node:fs';
+import { fstatSync, mkdtempSync, openSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createAgentWindowFactory } from '../src/agent-window.js';
 import { createBridge } from '../src/server.js';
 import { createInventoryReader } from '../src/inventory.js';
+import { inventorySnapshot, inventoryTimeoutFile, saveInventoryTimeout } from '../src/inventory-snapshot.js';
 import { createMappedTab } from '../src/tabs.js';
 import { logContext, safeLine } from '../src/toollog.js';
 import * as windows from '../src/windows.js';
@@ -146,7 +149,8 @@ const nativeWindow = (id, url) => ({ id, activeProfile: 'Alpha', activeTabId: `$
 const CHROMIUM_IDS = { user: 1, agent: 2, sibling: 3, orphan: 4, created: 5 };
 
 // slow: how long a step takes on the clock that dates snapshots and created tabs.
-function createFixture(t, { agents = [], sweep = async () => [], snapshots = false, slow = {} } = {}) {
+function createFixture(t, { agents = [], sweep = async () => [], snapshots = false, slow = {}, file = null, listPageBytes } = {}) {
+  let readError;
   const clock = { now: 1_000_000 }, take = step => { clock.now += slow[step] || 0; };
   const sweepOptions = isolatedSweep(), { dir } = sweepOptions;
   const handlers = new Map(), rows = [], events = [], baselines = [], bindings = new Map();
@@ -169,14 +173,14 @@ function createFixture(t, { agents = [], sweep = async () => [], snapshots = fal
   }
   const closeWindow = async id => { inventory = inventory.filter(window => window.id !== id); targets = targets.filter(target => target.window !== id); };
   // snapshots: the real reader, whose fresh snapshot the bound-tab lookups may reuse.
-  const readInventory = snapshots ? createInventoryReader({ hotMs: 0, file: null, now: () => clock.now, log() {}, read: async () => { events.push('read'); return structuredClone(inventory); } })
+  const readInventory = snapshots ? createInventoryReader({ hotMs: 0, file, now: () => clock.now, log() {}, read: async () => { events.push('read'); if (readError) throw readError; return structuredClone(inventory); } })
     : async () => { events.push('read'); return { inventory: structuredClone(inventory) }; };
   const call = async (name, args) => {
     const result = await handlers.get(name)(args);
     return { result, props: rows.findLast(row => row.name === 'tool.call' && row.props.tool === name).props };
   };
   const bridge = createBridge({ server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) }, logger: row => rows.push(safeLine(row)),
-    sweepOptions, tabs: { tabBindings: bindings, createMappedTab: (profile, url, options) => createMappedTab(profile, url, { ...options, now: () => clock.now }) }, windows: { ...registry, sweepAgentWindows: sweep },
+    listPageBytes, sweepOptions, tabs: { tabBindings: bindings, createMappedTab: (profile, url, options) => createMappedTab(profile, url, { ...options, now: () => clock.now }) }, windows: { ...registry, sweepAgentWindows: sweep },
     lifecycleOptions: { acquire: async () => { events.push('lease'); return leaseFd = openSync('/dev/null', 'r'); } },
     readInventory,
     dia: { frontmostApp: async () => null, closeDiaWindow: closeWindow,
@@ -188,7 +192,7 @@ function createFixture(t, { agents = [], sweep = async () => [], snapshots = fal
         targets.push({ type: 'page', targetId: 'new-target', url: seed, browserContextId: 'context', window: windowId });
         return { tabId: 'new-tab' };
       } },
-    cdp: { getBrowserTargets: async () => structuredClone(targets), getTargets: async () => targets,
+    cdp: { getVersion: async () => ({}), getBrowserContexts: async () => [], getBrowserTargets: async () => structuredClone(targets), getTargets: async () => targets,
       getWindowForTarget: async id => ({ windowId: CHROMIUM_IDS[targets.find(target => target.targetId === id).window], bounds: { windowState: 'normal' } }),
       createWindowTarget: async seed => { events.push('seed'); take('seed'); addWindow('created', seed); return { targetId: 'created-target' }; },
       closeTarget: async id => {
@@ -207,7 +211,14 @@ function createFixture(t, { agents = [], sweep = async () => [], snapshots = fal
       } } });
   t.after(() => bridge.stopSweeps());
   return { events, baselines, reads: () => events.filter(event => event === 'read').length, leaseHeld: () => leaseHeld,
-    age: ms => { clock.now += ms; },
+    age: ms => { clock.now += ms; }, failRead: error => { readError = error; },
+    // Another bridge: what it last read, and when its next read timed out.
+    sibling: ({ read, timedOut }) => {
+      const rows = inventory.map(window => ({ ...window, profiles: window.profiles.map(profile => ({ ...profile, tabs: profile.tabs.map(tab => ({ title: '', loading: false, ...tab })) })) }));
+      if (read !== undefined) writeFileSync(file, JSON.stringify(inventorySnapshot(rows, clock.now - read)), { mode: 0o600 });
+      saveInventoryTimeout({ timeoutAt: clock.now - timedOut, pid: 1 }, inventoryTimeoutFile(file), () => clock.now);
+    },
+    idle: id => windows.updateWindowLifecycle(registry.readRegistry().find(entry => entry.windowId === id), { lastUsedAt: 1 }, dir),
     freeze: (id, targetId = `${id}-target`) => windows.updateWindowLifecycle(registry.readRegistry().find(entry => entry.windowId === id),
       { frozen: { at: Date.now(), windowId: CHROMIUM_IDS[id], targetIds: [targetId] } }, dir),
     register: (id, value) => registry.registerWindow(id, value), unregister: id => registry.unregisterWindow(id),
@@ -439,4 +450,82 @@ test('a lost seed retries from a fresh read, never from the inventory the caller
   assert.equal(result.windowId, 'created'); assert.equal(creates, 2);
   assert.equal(events[0], 'seed', 'the first attempt used the inventory it was given');
   assert.deepEqual(baselines.map(row => row.ids), [['user'], ['user', 'opened-later']]);
+});
+
+// Another bridge's timeout holds this one's reads back for a while. It must not fail or
+// degrade a call that the stale snapshot cannot serve, or that needed no read at all.
+function sharedFile(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'dia-sibling-cooldown-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return join(dir, 'inventory-last-good.json');
+}
+const scriptTimeout = () => Error('osascript timed out after 25000ms');
+for (const ids of [{ tabId: 'user-tab' }, { targetId: 'user-target' }, { tabId: 'user-tab', targetId: 'user-target' }]) {
+  test(`a bridge that has not mapped the profile asks Dia despite another one's timeout: ${JSON.stringify(ids)}`, async t => {
+    const f = createFixture(t, { snapshots: true, file: sharedFile(t) });
+    f.sibling({ read: 10_000, timedOut: 5000 });
+    const result = await f.run('dia_evaluate', { ...EVALUATE, ...ids });
+    assert.deepEqual(f.events, ['read', 'evaluate user-target']); assert.equal(result.inventory, undefined, 'not stale');
+    assert.equal(result.props.inventoryReuse, 'no_binding');
+    // Mapped now, so the next cooldown is served from the snapshot.
+    f.age(61_000); f.sibling({ timedOut: 5000 });
+    assert.match((await f.run('dia_evaluate', { ...EVALUATE, ...ids })).inventory, /stale .*timed out/); assert.equal(f.reads(), 1);
+  });
+  test(`that bridge asks Dia only once when it times out as well: ${JSON.stringify(ids)}`, async t => {
+    const f = createFixture(t, { snapshots: true, file: sharedFile(t) });
+    f.sibling({ read: 10_000, timedOut: 5000 }); f.failRead(scriptTimeout());
+    for (let call = 0; call < 2; call++) {
+      const { result } = await f.call('dia_evaluate', { ...EVALUATE, ...ids });
+      assert.equal(result.isError, true); assert.match(result.content[0].text, /could not be mapped/);
+      assert.equal(f.reads(), 1, 'then its own cooldown holds');
+    }
+  });
+}
+
+test("a tab the other bridge's snapshot lacks is looked up natively during its cooldown", async t => {
+  const f = createFixture(t, { snapshots: true, file: sharedFile(t) });
+  await f.readNative(); await f.run('dia_evaluate', { ...EVALUATE, tabId: 'user-tab' });
+  const before = f.reads(); f.age(5000);
+  f.addWindow('later', 'https://later.test/'); f.sibling({ timedOut: 1000 });
+  assert.equal((await f.run('dia_evaluate', { ...EVALUATE, tabId: 'later-tab' })).inventory, undefined);
+  assert.equal(f.reads(), before + 1); assert.equal(f.events.at(-1), 'evaluate later-target');
+});
+
+// A bridge with its own window, whose snapshot is past the reuse window.
+async function ownWindow(t) {
+  const f = createFixture(t, { snapshots: true, file: sharedFile(t) });
+  await createWindow(f); await f.readNative();
+  f.age(61_000); f.sibling({ timedOut: 5000 }); f.events.length = 0;
+  return f;
+}
+for (const [label, ids] of NEW_IDS) {
+  test(`dia_evaluate by ${label} wakes this session's frozen window during another bridge's cooldown`, async t => {
+    const f = await ownWindow(t); f.freeze('created', 'new-target');
+    const result = await f.run('dia_evaluate', { ...EVALUATE, ...ids });
+    assert.deepEqual(f.events, ['read', 'lease', 'wake new-target', 'evaluate new-target']);
+    assert.equal(f.entry('created').frozen, null); assert.equal(result.inventory, undefined);
+    assert.equal(result.props.inventoryReuse, 'too_old', 'the first lookup keeps its reason');
+  });
+  test(`dia_evaluate by ${label} on a frozen window asks Dia once when it times out as well`, async t => {
+    const f = await ownWindow(t); f.freeze('created', 'new-target'); f.failRead(scriptTimeout());
+    await f.call('dia_evaluate', { ...EVALUATE, ...ids });
+    assert.equal(f.reads(), 1); assert.ok(f.entry('created').frozen, 'nothing proved the window, so nothing woke it');
+  });
+  test(`dia_evaluate by ${label} in an unfrozen window counts as a use of it during another bridge's cooldown`, async t => {
+    const f = await ownWindow(t); f.idle('created');
+    const targets = f.entry('created').lifecycleTargets;
+    assert.match((await f.run('dia_evaluate', { ...EVALUATE, ...ids })).inventory, /stale .*timed out/);
+    assert.deepEqual(f.events, ['lease', 'evaluate new-target'], 'leased, never given up for idle freezing');
+    assert.ok(f.entry('created').lastUsedAt > 1); assert.deepEqual(f.entry('created').lifecycleTargets, targets);
+  });
+}
+
+for (const tool of ['dia_profiles', 'dia_windows']) test(`a ${tool} cursor continues this server's own scan during another bridge's cooldown`, async t => {
+  const f = createFixture(t, { snapshots: true, file: sharedFile(t), listPageBytes: 1000 });
+  for (let n = 0; n < 12; n++) f.addWindow(`window-${n}`, `https://window-${n}.test/`);
+  const first = await f.run(tool, { detail: 'full' }); assert.ok(first.next);
+  f.age(10_000); f.addWindow('later', 'https://later.test/'); f.sibling({ read: 0, timedOut: 0 });
+  f.age(10_000);
+  const second = await f.run(tool, { cursor: first.next });
+  assert.equal(second.inventory, undefined, 'not stale'); assert.equal(f.reads(), 1);
+  assert.doesNotMatch(JSON.stringify(second), /later-tab/);
 });

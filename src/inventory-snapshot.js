@@ -88,13 +88,14 @@ export function loadInventoryTimeout(file = inventoryTimeoutFile()) {
 }
 
 // Best effort, without the snapshot's kernel lock: two timeouts racing here are
-// milliseconds apart, so either one starts the same cooldown.
-export function saveInventoryTimeout(record, file = inventoryTimeoutFile()) {
+// milliseconds apart, so either one starts the same cooldown. A record dated after
+// now (a clock that stepped back) is replaced, or it would block new ones until then.
+export function saveInventoryTimeout(record, file = inventoryTimeoutFile(), now = Date.now) {
   if (!file || !validTimeout(record)) return;
   let temporary;
   try {
     const existing = loadInventoryTimeout(file);
-    if (existing && existing.timeoutAt >= record.timeoutAt) return;
+    if (existing && existing.timeoutAt >= record.timeoutAt && existing.timeoutAt <= now()) return;
     fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
     fs.writeFileSync(temporary, JSON.stringify({ timeoutAt: record.timeoutAt, pid: record.pid }), { flag: 'wx', mode: 0o600 });

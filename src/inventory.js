@@ -56,30 +56,24 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
   // lastAnswerAt: when a native read here last succeeded, even one too old for lastGood.
   // Bridges share one Dia, so a timeout is also published in timeoutFile, and another
   // process's timeout cools this one down too, unless this process has since read
-  // natively or changed a window or tab (see activeTimeoutAt).
+  // natively or changed a window or tab (see activeTimeout).
   let lastTimeoutAt, lastTimeoutEpoch, lastAnswerAt;
   const initialEpoch = inventoryEpoch();
-  // The timeout a shareable read is still cooling down from, or null.
-  const activeTimeoutAt = () => {
+  // The timeout a shareable read is still cooling down from, or null. sibling: only
+  // another process saw it, so Dia may well answer this one: a caller that cannot use
+  // the stale fallback may still ask.
+  const activeTimeout = () => {
     if (!Number.isFinite(timeoutCooldownMs) || timeoutCooldownMs <= 0) return null;
     const at = now(), epoch = inventoryEpoch();
-    let effective = lastTimeoutEpoch === epoch ? lastTimeoutAt : undefined;
+    const cooling = timeoutAt => at - timeoutAt >= 0 && at - timeoutAt < timeoutCooldownMs;
+    const own = lastTimeoutEpoch === epoch && cooling(lastTimeoutAt) ? lastTimeoutAt : null;
     if (epoch === (lastGoodEpoch ?? initialEpoch)) {
       const shared = loadInventoryTimeout(timeoutFile);
       // A record from the future (another process's clock stepped back) proves nothing
       // and must not hide this process's own timeout. An answer in the same millisecond counts.
-      if (shared && shared.timeoutAt <= at && !(lastAnswerAt >= shared.timeoutAt)) effective = Math.max(effective ?? shared.timeoutAt, shared.timeoutAt);
+      if (shared && cooling(shared.timeoutAt) && !(lastAnswerAt >= shared.timeoutAt)) return { at: Math.max(own ?? 0, shared.timeoutAt), sibling: own === null };
     }
-    if (effective === undefined) return null;
-    const since = at - effective;
-    return since >= 0 && since < timeoutCooldownMs ? effective : null;
-  };
-  // A sibling process can time out right after this one read: the hot snapshot still
-  // answers without AppleScript, and is not stale.
-  const isHot = () => {
-    if (!lastFresh || lastFreshEpoch !== inventoryEpoch()) return false;
-    const age = now() - lastFresh.readAt;
-    return age >= 0 && age < hotMs;
+    return own === null ? null : { at: own, sibling: false };
   };
   // The newest last-good snapshot, this process's or the shared file's, if young enough.
   const usableSnapshot = () => {
@@ -104,6 +98,13 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
     const call = inventoryCall.getStore();
     const guarded = Boolean(call?.trackMutation) || Number.isInteger(call?.mutationGuardFd);
     const shareable = allowStale && !retry && !guarded;
+    // How this process's last fresh read can answer without AppleScript, or null.
+    const ownReuse = () => {
+      const age = lastFresh ? now() - lastFresh.readAt : Infinity;
+      if (!shareable || !reuse || lastFreshEpoch !== inventoryEpoch() || age < 0) return null;
+      if (age < hotMs) return 'hot';
+      return Number.isFinite(pageReuseMs) && age < pageReuseMs && (!pageReuseIf || pageReuseIf(lastFresh)) ? 'page' : null;
+    };
     const fresh = async () => {
       const started = now();
       const epoch = inventoryEpoch();
@@ -149,13 +150,9 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
             readStarted = inFlightStarted;
             result = await withinCall(inFlight);
           } else {
-            const age = lastFresh ? now() - lastFresh.readAt : Infinity;
-            const reusable = shareable && reuse && lastFreshEpoch === inventoryEpoch() && age >= 0;
-            if (reusable && age < hotMs) {
-              fields.props.shared = 'hot';
-              result = lastFresh;
-            } else if (reusable && Number.isFinite(pageReuseMs) && age < pageReuseMs && (!pageReuseIf || pageReuseIf(lastFresh))) {
-              fields.props.shared = 'page';
+            const kept = ownReuse();
+            if (kept) {
+              fields.props.shared = kept;
               result = lastFresh;
             } else if (shareable) {
               // Only read-only work is published. Native work retains its starter's
@@ -186,26 +183,28 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
         // after it stale, and never moves lastFailed back past a newer failure.
         if (isScriptError(error) && !(lastFailed?.at > readStarted)) lastFailed = { at: readStarted, timeout: isScriptTimeout(error) };
         // Not lastFresh: a read that just succeeded sets that only once its snapshot is saved.
-        // Nor one another process has answered since: that must not start a cooldown for all of them.
-        if (isScriptTimeout(error) && !(lastGood?.readAt > readStarted || lastAnswerAt > readStarted) && !(loadInventorySnapshot(file)?.readAt > readStarted)) {
+        if (isScriptTimeout(error) && !(lastGood?.readAt > readStarted || lastAnswerAt > readStarted)) {
           lastTimeoutAt = now();
           lastTimeoutEpoch = inventoryEpoch();
-          saveInventoryTimeout({ timeoutAt: lastTimeoutAt, pid: process.pid }, timeoutFile);
+          // Dia answered another process meanwhile: cool down here, but not everywhere.
+          if (!(loadInventorySnapshot(file)?.readAt > readStarted)) saveInventoryTimeout({ timeoutAt: lastTimeoutAt, pid: process.pid }, timeoutFile, now);
         }
         if (error.bulkFallback || /bulk_to_walk/.test(error.message)) logFailure({ tool, durationMs: now() - started, event: "bulk_to_walk", recovered: false }, error);
         return { error, durationMs: now() - started };
       }
     };
-    const timeoutAt = shareable && reuse && !isHot() ? activeTimeoutAt() : null;
-    if (timeoutAt !== null) {
+    const cooldown = shareable && reuse ? activeTimeout() : null;
+    // Another process's timeout says nothing about a read this one can still reuse.
+    if (cooldown && !(cooldown.sibling && ownReuse())) {
       throwIfCancelled();
       const { reason, source, ageMs } = usableSnapshot();
       // A snapshot newer than the timeout proves that Dia answers again.
-      if (!reason && lastGood.readAt > timeoutAt) {
+      if (!reason && lastGood.readAt > cooldown.at) {
         if (lastGood.readAt > lastTimeoutAt) lastTimeoutAt = undefined;
       } else if (!reason) {
         log({ tool, durationMs: 0, event: 'timeout', recovered: true, recovery: 'stale_cooldown', source, ageMs });
-        const cooled = { inventory: lastGood.inventory, inventoryStale: true, inventoryAgeMs: ageMs, inventoryTimeout: true };
+        const cooled = { inventory: lastGood.inventory, inventoryStale: true, inventoryAgeMs: ageMs, inventoryTimeout: true,
+          ...(cooldown.sibling ? { inventorySiblingCooldown: true } : {}) };
         if (call) call.stale = cooled;
         return cooled;
       }
@@ -442,33 +441,45 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
         // Unbound tabs need fresh evidence when no earlier mapping proves them.
         if (binding?.profileName !== profileName && (!proved || !tabProved)) state = await readMappedState({ mutation: true });
       }
-      const cached = isCachedInventory(state);
-      const profiles = state.profiles;
-      const binding = bindings.get(boundTabId);
-      if (!cached && tabId && profiles.some(profile => profile.profile === profileName) && !profiles.some(profile => profile.profile === profileName && profile.tabs.some(tab => tab.id === tabId))) {
-        throw tabLookupError(`Unknown tab ${tabId} in Dia profile ${profileName}`, 'unknown_tab_id');
+      const resolve = () => resolveFromState(state, { profileName, tabId, targetId, boundTabId });
+      if (!state.inventorySiblingCooldown) return resolve();
+      try { return resolve(); }
+      catch {
+        // Only another process saw Dia time out, and its snapshot does not prove this
+        // tab: ask Dia. reuse: false skips the cooldown and keeps the stale fallback,
+        // which is then this process's own, so this cannot repeat.
+        state = await readMappedState({ ...options, reuse: false, requireMappingProof: false });
+        return resolve();
       }
-      if (!tabId && targetId && !state.targetInfos.some(target => target.type === "page" && target.targetId === targetId)) {
-        throw tabLookupError(`Bound CDP target ${targetId} (tab ${boundTabId || "unknown"}) is gone`, boundTabId ? 'target_closed' : 'target_not_found', boundTabId);
-      }
-      if (cached && binding?.profileName === profileName) {
-        const live = state.targetInfos.find(t => t.type === "page" && t.targetId === binding.targetId && (t.browserContextId || "default") === binding.browserContextId);
-        if (!live) throw tabLookupError(tabId ? `Bound CDP target for tab ${tabId} is gone` : `Bound CDP target ${targetId} (tab ${boundTabId || "unknown"}) is gone`, 'target_closed');
-        if (targetId && targetId !== live.targetId) throw new Error(`Target ${targetId} does not match tab ${tabId}`);
-        return { ...state, tab: tabId ? { id: tabId } : null, target: live };
-      }
-      const profile = resolvePageProfile(profiles, profileName);
-      if (cached && tabId) {
-        const tab = profile.tabs.find(t => t.id === tabId);
-        if (!tab) throw tabLookupError(`Unknown tab ${tabId} in Dia profile ${profileName}`, 'unknown_tab_id');
-        const candidates = state.targetInfos.filter(target => target.type === "page" &&
-          (target.browserContextId || "default") === profile.browserContextId &&
-          tab.targetMatches.some(match => match.targetId === target.targetId) && (!targetId || target.targetId === targetId));
-        if (candidates.length !== 1 || (!targetId && profile.tabs.some(other => other.id !== tabId && other.targetMatches.some(match => match.targetId === candidates[0].targetId)))) throw new Error(`Tab ${tabId} in profile ${profileName} does not resolve to exactly one live CDP page target; provide targetId for shared native matches`);
-        return { ...state, profile, tab, target: candidates[0] };
-      }
-      return { ...state, profile, ...resolveTabTarget({ profile, targetInfos: state.targetInfos, tabId, targetId, bindings, history }) };
     }, { ids: { tabId, targetId }, props: { profile: profileName } });
+  }
+  function resolveFromState(state, { profileName, tabId, targetId, boundTabId }) {
+    const cached = isCachedInventory(state);
+    const profiles = state.profiles;
+    const binding = bindings.get(boundTabId);
+    if (!cached && tabId && profiles.some(profile => profile.profile === profileName) && !profiles.some(profile => profile.profile === profileName && profile.tabs.some(tab => tab.id === tabId))) {
+      throw tabLookupError(`Unknown tab ${tabId} in Dia profile ${profileName}`, 'unknown_tab_id');
+    }
+    if (!tabId && targetId && !state.targetInfos.some(target => target.type === "page" && target.targetId === targetId)) {
+      throw tabLookupError(`Bound CDP target ${targetId} (tab ${boundTabId || "unknown"}) is gone`, boundTabId ? 'target_closed' : 'target_not_found', boundTabId);
+    }
+    if (cached && binding?.profileName === profileName) {
+      const live = state.targetInfos.find(t => t.type === "page" && t.targetId === binding.targetId && (t.browserContextId || "default") === binding.browserContextId);
+      if (!live) throw tabLookupError(tabId ? `Bound CDP target for tab ${tabId} is gone` : `Bound CDP target ${targetId} (tab ${boundTabId || "unknown"}) is gone`, 'target_closed');
+      if (targetId && targetId !== live.targetId) throw new Error(`Target ${targetId} does not match tab ${tabId}`);
+      return { ...state, tab: tabId ? { id: tabId } : null, target: live };
+    }
+    const profile = resolvePageProfile(profiles, profileName);
+    if (cached && tabId) {
+      const tab = profile.tabs.find(t => t.id === tabId);
+      if (!tab) throw tabLookupError(`Unknown tab ${tabId} in Dia profile ${profileName}`, 'unknown_tab_id');
+      const candidates = state.targetInfos.filter(target => target.type === "page" &&
+        (target.browserContextId || "default") === profile.browserContextId &&
+        tab.targetMatches.some(match => match.targetId === target.targetId) && (!targetId || target.targetId === targetId));
+      if (candidates.length !== 1 || (!targetId && profile.tabs.some(other => other.id !== tabId && other.targetMatches.some(match => match.targetId === candidates[0].targetId)))) throw new Error(`Tab ${tabId} in profile ${profileName} does not resolve to exactly one live CDP page target; provide targetId for shared native matches`);
+      return { ...state, profile, tab, target: candidates[0] };
+    }
+    return { ...state, profile, ...resolveTabTarget({ profile, targetInfos: state.targetInfos, tabId, targetId, bindings, history }) };
   }
   return { readMappedState, tabTarget };
 }
