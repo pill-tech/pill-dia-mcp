@@ -2,7 +2,7 @@
 // than by matching lines. Node built-ins only, so it runs before anything is installed.
 //
 // Node has no YAML parser, so this reads the plain subset the workflows use and refuses
-// everything else (anchors, tags, flow maps, quoted keys, multi-line scalars, ...): a file it
+// everything else (anchors, tags, flow maps, quoted keys, folded `>` blocks, ...): a file it
 // can't read for certain fails the check instead of passing it.
 //
 // Rules, for every workflow:
@@ -15,8 +15,8 @@
 //   - every `uses` is one of the reviewed ACTIONS below, pinned to a 40-character commit SHA
 //     and with the inputs listed there (`persist-credentials: false` for actions/checkout)
 //   - no `${{ }}` inside `run` or `shell`
-//   - a `run` installs packages only with `npm ci --ignore-scripts`, so no dependency's own
-//     script runs; besides that it may only call `npm run` and `npm test`
+//   - a `run` or `shell` installs packages only with `npm ci --ignore-scripts`, so no
+//     dependency's own script runs; besides that it may only call `npm run <script>` and `npm test`
 //   - every workflow but release.yml has the CONCURRENCY block, so a new push cancels the old run
 //   - no GitHub Actions cache: many actions turn one on by default, so an action is refused
 //     until its own cache rules are added to ACTIONS; sccache's GitHub backend is refused too
@@ -79,7 +79,8 @@ export function parseWorkflow(text) {
   }
 
   function value(raw, indent) {
-    if (/^[|>][+-]?(?: +#.*| *)$/.test(raw)) return blockScalar(indent);
+    // Not `>`: it joins lines, so a rule reading line by line would see other commands than run.
+    if (/^\|[+-]?(?: +#.*| *)$/.test(raw)) return blockScalar(indent);
     const parsed = raw.startsWith('[') ? flowList(raw) : scalar(raw);
     at++;
     if (parsed !== null) return parsed;
@@ -140,9 +141,10 @@ const BANNED_TRIGGERS = ['pull_request_target', 'workflow_run'];
 const PINNED_IMAGE = /^\w[\w.:/-]*@sha256:[0-9a-f]{64}$/;
 // Any of these variables turns the cache on: SCCACHE_GHA_VERSION does without SCCACHE_GHA_ENABLED.
 const SCCACHE = 'SCCACHE_GHA_';
-const PACKAGE_MANAGER = /(?<![\w.@-])(?:npm|npx|pnpm|yarn)(?![\w/-])/;
-// Only these flags: npm lets a later one, even shortened, undo `--ignore-scripts`.
-const ALLOWED_NPM = /^npm (?:(?:run|test)(?: .*)?|ci --ignore-scripts(?: --no-audit| --no-fund)*)$/;
+const PACKAGE_MANAGER = /(?<![\w.@-])(?:npm|npx|pnpm|pnpx|yarn|yarnpkg)(?![\w/-])/;
+// Only these flags: npm lets a later one, even shortened, undo `--ignore-scripts`. The script's
+// name comes right after `run`, and isn't `env`: npm's own script of that name runs any command.
+const ALLOWED_NPM = /^npm (?:run (?!env(?: |$))\w[\w:.-]*(?: .*)?|test(?: .*)?|ci --ignore-scripts(?: --no-audit| --no-fund)*)$/;
 const CONCURRENCY = new Map([['group', '${{ github.workflow }}-${{ github.ref }}'], ['cancel-in-progress', 'true']]);
 
 /** The reviewed actions: inputs each must set, and inputs it must not have. */
@@ -176,7 +178,7 @@ function section(owner, key, where, report) {
 /** What a workflow and a job both may set for their steps. */
 function checkShared(owner, where, report) {
   const run = section(section(owner, 'defaults', where, report), 'run', `${where} defaults`, report);
-  if (hasExpression(run.get('shell'))) report(`${where}: \`\${{ }}\` inside \`shell\``);
+  checkShell(run.get('shell'), where, report);
   checkEnv(owner, where, report);
 }
 
@@ -234,9 +236,16 @@ function checkInstalls(run, where, report) {
   for (const part of run.replace(/\\\n/g, ' ').split(/[\n;&|()`]/)) {
     const command = part.trim().replace(/ +/g, ' ');
     if (PACKAGE_MANAGER.test(command) && !ALLOWED_NPM.test(command)) {
-      report(`${where}: \`${command}\` is not \`npm ci --ignore-scripts\` (with only --no-audit or --no-fund), \`npm run\` or \`npm test\``);
+      report(`${where}: \`${command}\` is not \`npm ci --ignore-scripts\` (with only --no-audit or --no-fund), \`npm run <script>\` or \`npm test\``);
     }
   }
+}
+
+/** A `shell` is a command too. */
+function checkShell(shell, where, report) {
+  if (typeof shell !== 'string') return;
+  if (hasExpression(shell)) report(`${where}: \`\${{ }}\` inside \`shell\``);
+  checkInstalls(shell, `${where} shell`, report);
 }
 
 function checkStep(step, where, report) {
@@ -249,7 +258,7 @@ function checkStep(step, where, report) {
   if (typeof run === 'string') {
     if (hasExpression(run)) report(`${where}: \`\${{ }}\` inside \`run\`; pass it through \`env\``);
     checkInstalls(run, where, report);
-    if (hasExpression(step.get('shell'))) report(`${where}: \`\${{ }}\` inside \`shell\``);
+    checkShell(step.get('shell'), where, report);
     return;
   }
   if (!PINNED_ACTION.test(uses)) report(`${where}: \`uses: ${uses}\` is not pinned to a commit SHA`);

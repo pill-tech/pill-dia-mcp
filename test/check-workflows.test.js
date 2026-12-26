@@ -97,12 +97,23 @@ const breaks = [
   ['a container Image', /container: key `Image` is not lower case/, inJob(`    container:\n      image: node@${DIGEST}\n      Image: node:latest\n`)],
   ['a floating second service', /service cache: image is not pinned/, inJob(`    services:\n      db:\n        image: postgres@${DIGEST}\n      cache:\n        image: redis:8\n`)],
   ['services from an expression', /`services` is not a mapping/, inJob('    services: ${{ fromJSON(vars.SERVICES) }}\n')],
-  // Package scripts: npm takes the last of repeated flags, and `--flag false` as `--flag=false`.
+  // Package installs: npm takes the last of repeated flags, and `--flag false` as `--flag=false`.
   ...['npm ci', 'npm ci --no-audit --no-fund', 'npm install --ignore-scripts', 'npm ci --ignore-scripts=false', 'npm ci --ignore-scripts false',
     'npm ci --ignore-scripts --no-ignore-scripts', 'npm --prefix sub ci', 'npm  ci', 'npm rebuild', 'npm exec x',
-    'npx x', 'pnpm install', 'yarn', 'cd sub && npm ci', 'echo "$(npm ci)"', 'bash -c "npm ci"', '/usr/bin/npm ci', 'npm test && npm ci',
+    'npm run', 'npm run env npm ci', 'npm run env', 'npm run -s env npm ci', 'npm run "env" npm ci',
+    'npx x', 'pnpm install', 'pnpx x', 'yarn', 'yarnpkg install', 'cd sub && npm ci', 'echo "$(npm ci)"', 'bash -c "npm ci"', '/usr/bin/npm ci', 'npm test && npm ci',
     '|\n          npm run build\n          npm ci', '|\n          npm \\\n            ci'].map(run =>
     [`installing with ${JSON.stringify(run)}`, /is not `npm ci --ignore-scripts`/, edit(ci, INSTALL, run)]),
+  ...['npm exec x {0}', 'npx x {0}'].flatMap(shell => [
+    [`the step shell ${shell}`, /step \d+ shell: `.*\{0\}` is not/, edit(ci, 'run: npm test', `run: npm test\n        shell: ${shell}`)],
+    [`the job default shell ${shell}`, /job test shell: `.*\{0\}` is not/, inJob(`    defaults:\n      run:\n        shell: ${shell}\n`)],
+    [`the workflow default shell ${shell}`, /top level shell: `.*\{0\}` is not/, edit(ci, 'jobs:\n', `defaults:\n  run:\n    shell: ${shell}\n\njobs:\n`)]
+  ]),
+  // YAML joins a folded block's lines, so these run as the one-line commands refused above.
+  ...['--no-ignore-scripts', '--ignore-scripts=false'].map(flag =>
+    [`a folded install with ${flag}`, /can't be read: line \d+: unsupported value: >-/, edit(ci, INSTALL, `>-\n          npm ci --ignore-scripts\n          ${flag}`)]),
+  ...['>', '>-', '>+', '> # note'].map(mark =>
+    [`a folded block ${mark}`, /can't be read: line \d+: unsupported value: >/, edit(ci, 'run: npm test', `run: ${mark}\n          npm test`)]),
   ['no concurrency', /`concurrency` without `group/, edit(ci, CONCURRENCY, '')],
   ['concurrency as a bare group', /`concurrency` is not a mapping/, edit(ci, CONCURRENCY, 'concurrency: ci\n')],
   ['concurrency that cancels nothing', /`concurrency` without `cancel-in-progress: true`/, edit(ci, 'cancel-in-progress: true', 'cancel-in-progress: false')],
@@ -136,7 +147,7 @@ test('allows pinned job images, and npm scripts beside the install', () => {
     `    services:\n      db:\n        image: localhost:5000/postgres@${DIGEST}\n        ports: ["5432:5432"]\n`
   ]) assert.deepEqual(checkWorkflow(inJob(more), 'ci.yml'), [], more);
   for (const run of [
-    'npm ci --ignore-scripts', 'npm run build -- --out x', 'npm test && npm run check', 'cat ~/.npmrc npm-debug.log',
+    'npm ci --ignore-scripts', 'npm run env-check', 'npm run check:strings', 'npm test\n        shell: bash -e {0}', 'npm run build -- --out x', 'npm test && npm run check', 'cat ~/.npmrc npm-debug.log',
     `|\n          ${INSTALL.replace(' --no-audit', ' \\\n            --no-audit')}\n          npm test`
   ]) assert.deepEqual(checkWorkflow(edit(ci, INSTALL, run), 'ci.yml'), [], run);
 });
@@ -164,7 +175,7 @@ test('release.yml may write contents only while tag pushes alone start it', () =
 });
 
 test('reads block scalars, comments and lists as YAML does', () => {
-  const parsed = parseWorkflow("a: b#c # note\nlist:\n- 'it''s'\n- k: v\n  n: >-\n    one\n\n    two # kept\n  m: [x, \"y\"]\nempty:\n");
+  const parsed = parseWorkflow("a: b#c # note\nlist:\n- 'it''s'\n- k: v\n  n: |-\n    one\n\n    two # kept\n  m: [x, \"y\"]\nempty:\n");
   assert.equal(parsed.get('a'), 'b#c');
   assert.equal(parsed.get('empty'), null);
   const [text, entry] = parsed.get('list');
