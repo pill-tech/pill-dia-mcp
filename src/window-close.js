@@ -25,15 +25,20 @@ export function assertMayCloseWindow(owner, windowId, ownerPid, { force = false 
 export const isScriptFailure = error => isScriptErrorNumber(error?.errorNumber) || errorTag(error) === 'osascript_timeout' ||
   (SCRIPT_ERROR_CLASSES.has(error?.errorClass) && (error.errorClass !== 'other' || ['bulk_read', 'inventory_walk', 'close'].includes(error.step)));
 
+const validAnchor = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+
 export async function closeWindowTargets(entry, { bindings, targets, getWindowForTarget, closeTarget, assertOwner, window, inventory, onUnproven = () => {}, onClosed = () => {} }) {
   const pages = await withinCall(targets());
   const known = provenWindowTargets(entry, { pages, bindings, window, inventory });
   const seed = pages.find(page => page.targetId === entry.seedTargetId);
-  // Creation normally closes the seed. A surviving recorded target may have
-  // been dragged, so its current location cannot establish the original window.
-  const seedLocation = entry.frozen?.windowId == null && seed ? await withinCall(getWindowForTarget(seed.targetId)) : undefined;
-  const anchor = entry.frozen?.windowId ?? seedLocation?.windowId;
-  if (!Number.isInteger(anchor)) return { reason: 'window_unresolved', closedTargets: 0, knownTargets: known.size, selectedTargets: 0 };
+  // Only three sources can name the original CDP window: the ID recorded at
+  // freeze, the ID the creation seed proved before it was closed, or a creation
+  // seed that is still live. Any other surviving target may have been dragged
+  // into a user's window, so its current location is never an anchor.
+  const recordedAnchor = validAnchor(entry.frozen?.windowId) ?? validAnchor(entry.cdpWindowId);
+  const seedLocation = recordedAnchor === undefined && seed ? await withinCall(getWindowForTarget(seed.targetId)) : undefined;
+  const anchor = recordedAnchor ?? validAnchor(seedLocation?.windowId);
+  if (anchor === undefined) return { reason: 'window_unresolved', closedTargets: 0, knownTargets: known.size, selectedTargets: 0 };
   // Every page is inspected, not just known ones, so foreign tabs sharing the
   // anchor are reported as target_unproven (wiki target-ownership-proof).
   const pageTargets = pages.filter(page => page.type === 'page');

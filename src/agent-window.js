@@ -13,7 +13,7 @@ import { sweepFailureMetadata } from "./sweep-metadata.js";
 import { recoverPendingCreation, pendingRecoveryHint } from './pending-creation.js';
 
 export function createAgentWindowFactory({ readInventory, readRegistry, sweepAgentWindows,
-  closeDiaWindow, createWindowTarget, closeTarget, getBrowserTargets, registerWindow, registerPendingWindow, unregisterPendingWindow, unregisterWindow = () => {}, resolvePendingWindows, getWindowForTarget, observeTargets = async () => ({ events: [], stop() {} }), findSeedWindows, wait = delay, attempts = Infinity, pollTimeoutMs = 15_000, now = () => performance.now() }) {
+  closeDiaWindow, createWindowTarget, closeTarget, getBrowserTargets, registerWindow, registerPendingWindow, unregisterPendingWindow, unregisterWindow = () => {}, resolvePendingWindows, getWindowForTarget, observeTargets = async () => ({ events: [], stop() {} }), findSeedWindows, wait = delay, attempts = Infinity, pollTimeoutMs = 15_000, seedLookupMs = 2000, now = () => performance.now() }) {
   const timedWrite = fn => (...args) => windowPhase('registryWrite', () => fn(...args));
   registerWindow = timedWrite(registerWindow);
   registerPendingWindow = timedWrite(registerPendingWindow);
@@ -25,6 +25,18 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
     return result;
   };
   const recover = entry => recoverPendingCreation(entry, { readInventory, readRegistry, getBrowserTargets, registerWindow: registerRecovered, registerPendingWindow, unregisterWindow, closeDiaWindow, closeTarget, getWindowForTarget });
+  // The seed is normally closed right after creation, so its CDP window ID must
+  // be read while it is live. The create succeeds without it, so this lookup
+  // never starts a Dia restart and never waits out the caller's own deadline.
+  const readSeedWindowId = async targetId => {
+    if (typeof getWindowForTarget !== 'function' || !targetId) return undefined;
+    try {
+      const call = inventoryCall.getStore(), limit = AbortSignal.timeout(seedLookupMs);
+      const signal = call?.signal ? AbortSignal.any([call.signal, limit]) : limit;
+      const info = await inventoryCall.run({ ...call, signal, noAutoHeal: true }, () => withinCall(getWindowForTarget(targetId)));
+      return Number.isSafeInteger(info?.windowId) && info.windowId >= 0 ? info.windowId : undefined;
+    } catch (_) { throwIfCancelled(); return undefined; }
+  };
   return async function createAgentWindow({ profileName, label = "", keepOpen = false, retry = 0, excludeWindowIds = [], initialInventory }) {
     const diagnostics = { profile: profileName, attempts: 0, pollMs: 0, inventoryReadMinMs: 0, inventoryReadMaxMs: 0, beforeWindows: 0, beforeTabs: 0, afterWindows: 0, afterTabs: 0, matchMethod: "none", cleanup: "not_needed", polls: [] };
     const ids = {};
@@ -205,6 +217,10 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
       });
       let created;
       let window;
+      let matchedCdpWindowId;
+      // Every later claim and cleanup record is built from pending, so the
+      // anchor recorded here also survives a failed cleanup.
+      const recordAnchor = cdpWindowId => { if (cdpWindowId !== undefined) pending.cdpWindowId = cdpWindowId; };
       try {
         created = await windowPhase('seedOpen', () => creation.result);
         ids.targetId = created.targetId;
@@ -264,7 +280,7 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
             target = pages.find(target => target.targetId === created.targetId);
             const match = await withinCall(matchAgentSeed(lastInventory, entry, pages, getWindowForTarget)).catch(() => ({ matches: [], method: "none" }));
             throwIfCancelled();
-            if (match.matches.length === 1) { window = match.matches[0].window; diagnostics.matchMethod = match.method; break; }
+            if (match.matches.length === 1) { window = match.matches[0].window; diagnostics.matchMethod = match.method; matchedCdpWindowId = match.cdpWindowId; break; }
             if (now() - started >= pollTimeoutMs || attempt + 1 >= attempts) break;
             await withinCall(wait(Math.min(150 * 2 ** Math.min(attempt, 3), 1000, pollTimeoutMs - (now() - started))));
           }
@@ -282,6 +298,11 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
             diagnostics.targetEvents = trace.events.filter(event => !pending.beforeTargetIds.includes(event.targetId) || event.event !== 'created');
             diagnostics.targetEventsUnavailable = Boolean(trace.unavailable);
             diagnostics.newNativeWindows = newWindows.map(window => ({ windowId: window.id, profiles: window.profiles.map(profile => ({ profile: profile.name, tabs: profile.tabs.map(tab => ({ tabId: tab.id, url: tab.url })) })) }));
+            // A baseline window that gained a tab may be the one holding the seed,
+            // under a stripped URL too. Its CDP window is the user's, never an anchor.
+            const seedMayBeInExistingWindow = lastInventory.some(window => pending.beforeWindowIds?.includes(window.id) &&
+              window.profiles.some(profile => profile.tabs.some(tab => !pending.beforeTabIds?.includes(tab.id))));
+            if (diagnostics.seedState === 'seed' && !seedMayBeInExistingWindow) recordAnchor(await readSeedWindowId(created.targetId));
             registerPendingWindow(seed, { ...pending, seedTargetId: created.targetId, reason: diagnostics.diagnosis });
             if (diagnostics.seedState === 'gone' && newWindows.length <= 1 && !seedInExistingWindow) {
               diagnostics.cleanup = 'pending_preserved';
@@ -304,6 +325,8 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
           }
           throwIfCancelled();
         } finally { endPoll(); }
+        // Before the ownership check: nothing may await between it and the claim.
+        recordAnchor(matchedCdpWindowId ?? await readSeedWindowId(created.targetId));
         const current = readRegistry().find(entry => !entry.pending && entry.windowId === window.id);
         if (current && (!ownerMatches(current, pending) || current.createdAt !== pending.createdAt)) {
           diagnostics.cleanup = "pending_preserved";

@@ -91,6 +91,7 @@ export function readRegistry(dir = WINDOW_STATE_DIR, { strict = false } = {}) {
     // Only undo our compatibility bit on the exact inode we patched. A real
     // keep-open handoff uses rename and must remain protected in new readers.
     if (owner) Object.assign(owner, { recoveredFromPending: true, seed: owner.seed || marker.seed, seedTargetId: owner.seedTargetId || marker.seedTargetId,
+      ...cdpWindowIdOf(validCdpWindowId(owner.cdpWindowId) ?? marker.cdpWindowId),
       ...(marker.legacyKeepOpenFile === owner[registryFile] && !marker.keepOpen ? { keepOpen: false } : {}),
       ...(marker.closing ? { closing: true } : {}), ...(marker.keepOpen ? { keepOpen: true } : {}) });
   }
@@ -153,6 +154,11 @@ export function updateWindowLifecycle(entry, patch, dir = WINDOW_STATE_DIR) {
   return state;
 }
 
+// The Chromium window ID the creation seed proved. It lets a close find the
+// window's own targets after the seed is gone; anything malformed is dropped.
+const validCdpWindowId = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+const cdpWindowIdOf = value => validCdpWindowId(value) === undefined ? {} : { cdpWindowId: value };
+
 const pendingId = seed => /^about:blank#dia-agent-window-([A-Za-z0-9-]+)$/.exec(seed || "")?.[1];
 
 // Old readers need protection in the owner file itself. Patch only its boolean,
@@ -205,7 +211,7 @@ function ownerStart(options, pid, createdAt) {
 export function registerWindow(windowId, options = {}) {
   // A copied legacy owner has an explicit pid and must remain a stdio owner.
   const inherited = Object.hasOwn(options, 'pid') ? {} : currentOwner();
-  const { label = "", profileName = "", keepOpen = false, pid = currentOwner().pid, sessionId = inherited.sessionId, daemonStartedAt = inherited.daemonStartedAt, logicalOwner: requestedLogicalOwner = inherited.logicalOwner, createdAt = new Date().toISOString(), bridgeBuild = pid === process.pid ? getLogBuild() : null, recoveredFromPending = false, adopted = false, closing = false, seed = null, seedTargetId = null, dir = WINDOW_STATE_DIR, exclusive = false, preserveOwner = false } = options;
+  const { label = "", profileName = "", keepOpen = false, pid = currentOwner().pid, sessionId = inherited.sessionId, daemonStartedAt = inherited.daemonStartedAt, logicalOwner: requestedLogicalOwner = inherited.logicalOwner, createdAt = new Date().toISOString(), bridgeBuild = pid === process.pid ? getLogBuild() : null, recoveredFromPending = false, adopted = false, closing = false, seed = null, seedTargetId = null, cdpWindowId, dir = WINDOW_STATE_DIR, exclusive = false, preserveOwner = false } = options;
   // pid stays the creator's for the window's whole life, also when a later
   // turn of the same logical owner uses it: sidecar files key on it.
   const logicalOwner = logicalOwnerOf(requestedLogicalOwner);
@@ -214,6 +220,7 @@ export function registerWindow(windowId, options = {}) {
   if (ownerStartTime !== undefined) entry.ownerStartTime = ownerStartTime;
   if (bridgeBuild) entry.bridgeBuild = bridgeBuild;
   if (seed || seedTargetId) Object.assign(entry, { seed, seedTargetId });
+  Object.assign(entry, cdpWindowIdOf(cdpWindowId));
   if (closing) Object.assign(entry, { closing: true, seed, seedTargetId });
   // A recovered page may be an interrupted payment challenge. Only an explicit
   // window close can dispose of it; automatic orphan cleanup must preserve it.
@@ -239,7 +246,8 @@ export function registerWindow(windowId, options = {}) {
   if (retained?.retainedAfterConflict) entry.keepOpen = true;
   if (recovery?.recoveryMarker) {
     if (ownerMatches(entry, recovery) && entry.createdAt === recovery.createdAt && (!entry.seed || entry.seed === recovery.seed)) {
-      Object.assign(entry, { recoveredFromPending: true, seed: recovery.seed, seedTargetId: recovery.seedTargetId });
+      Object.assign(entry, { recoveredFromPending: true, seed: recovery.seed, seedTargetId: recovery.seedTargetId,
+        ...cdpWindowIdOf(entry.cdpWindowId ?? recovery.cdpWindowId) });
       if (recovery.keepOpen) entry.keepOpen = true;
     } else entry.keepOpen = true;
   }
@@ -268,7 +276,7 @@ export function retainConflictedWindow(windowId, entry, dir = WINDOW_STATE_DIR) 
 
 export function registerPendingWindow(seed, options = {}) {
   const inherited = Object.hasOwn(options, 'pid') ? {} : currentOwner();
-  const { label = "", profileName = "", keepOpen = false, pid = currentOwner().pid, sessionId = inherited.sessionId, daemonStartedAt = inherited.daemonStartedAt, logicalOwner: requestedLogicalOwner = inherited.logicalOwner, createdAt = new Date().toISOString(), seedTargetId = null, beforeWindowIds, beforeTabsByWindow, beforeTabIds, beforeTargetIds, seedProfiles, closing = false, windowId = null, state = "pending", reason = null, dir = WINDOW_STATE_DIR } = options;
+  const { label = "", profileName = "", keepOpen = false, pid = currentOwner().pid, sessionId = inherited.sessionId, daemonStartedAt = inherited.daemonStartedAt, logicalOwner: requestedLogicalOwner = inherited.logicalOwner, createdAt = new Date().toISOString(), seedTargetId = null, cdpWindowId, beforeWindowIds, beforeTabsByWindow, beforeTabIds, beforeTargetIds, seedProfiles, closing = false, windowId = null, state = "pending", reason = null, dir = WINDOW_STATE_DIR } = options;
   const id = pendingId(seed);
   if (!id) throw new Error("Invalid agent window seed");
   const ownerStartTime = ownerStart(options, pid, createdAt);
@@ -278,13 +286,13 @@ export function registerPendingWindow(seed, options = {}) {
     // Old bridge processes must not mistake history for live pending ownership.
     mkdirSync(dir, { recursive: true });
     const file = join(dir, `creation-${id}.state`), temp = `${file}.${randomUUID()}.tmp`;
-    const entry = { pending: true, seed, seedTargetId, pid, ...owner, label, profileName, keepOpen, createdAt, state, reason };
+    const entry = { pending: true, seed, seedTargetId, ...cdpWindowIdOf(cdpWindowId), pid, ...owner, label, profileName, keepOpen, createdAt, state, reason };
     try { writeFileSync(temp, JSON.stringify(entry), { mode: 0o600 }); renameSync(temp, file); }
     finally { rmSync(temp, { force: true }); }
     unregisterPendingWindow(seed, dir);
     return entry;
   }
-  const entry = { pending: true, state, reason, seed, seedTargetId, pid, ...owner, label, profileName, keepOpen: Boolean(keepOpen), createdAt, beforeWindowIds, beforeTabsByWindow, beforeTabIds, beforeTargetIds, seedProfiles, ...(closing ? { closing: true, ...(windowId ? { windowId: String(windowId) } : {}) } : {}) };
+  const entry = { pending: true, state, reason, seed, seedTargetId, ...cdpWindowIdOf(cdpWindowId), pid, ...owner, label, profileName, keepOpen: Boolean(keepOpen), createdAt, beforeWindowIds, beforeTabsByWindow, beforeTabIds, beforeTargetIds, seedProfiles, ...(closing ? { closing: true, ...(windowId ? { windowId: String(windowId) } : {}) } : {}) };
   mkdirSync(dir, { recursive: true, mode: 0o700 }); rememberOwner(entry, dir);
   return writeEntry(`pending-${id}`, entry, dir);
 }
@@ -364,7 +372,7 @@ export async function resolvePendingWindows(windows, registry, { targets = async
     if (!entry.pending || entry.state === "abandoned" || (entry.closing && entryAlive(entry, { alive: ownerAlive, dir: WINDOW_STATE_DIR }))) { result.push(entry); continue; }
     // A native cleanup ID is stronger than a URL that another window can copy.
     const nativeMatches = nativePendingMatches(windows, entry, registry);
-    const { matches } = !promote ? { matches: [] } : nativeMatches ? { matches: nativeMatches } :
+    const { matches, cdpWindowId: matchedCdpWindowId } = !promote ? { matches: [] } : nativeMatches ? { matches: nativeMatches } :
       await matchAgentSeed(windows, entry, pages, getWindowForTarget).catch(() => ({ matches: [] }));
     throwIfCancelled();
     if (entry.closing && entryAlive(entry, { alive: ownerAlive, dir: WINDOW_STATE_DIR })) { result.push(entry); continue; }
@@ -393,10 +401,12 @@ export async function resolvePendingWindows(windows, registry, { targets = async
     }
     if (!current || !ownerMatches(current, entry) || current.createdAt !== entry.createdAt) { result.push(entry); continue; }
     const recoveredFromPending = true;
+    // A recorded creation-time ID wins; otherwise keep the one this match proved.
+    const anchor = validCdpWindowId(current.cdpWindowId) === undefined ? cdpWindowIdOf(matchedCdpWindowId) : {};
     // Register first: a crash between the writes leaves duplicate ownership,
     // rather than an agent window that looks like the owner's.
-    const promoted = existing ? register(windowId, { ...current, recoveredFromPending, preserveOwner: true }) :
-      registerIfAbsent(windowId, { ...current, recoveredFromPending, closing });
+    const promoted = existing ? register(windowId, { ...current, ...anchor, recoveredFromPending, preserveOwner: true }) :
+      registerIfAbsent(windowId, { ...current, ...anchor, recoveredFromPending, closing });
     if (!promoted) { result.push(entry); continue; }
     unregisterPending(entry.seed);
     result.push(promoted);

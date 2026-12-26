@@ -42,5 +42,5 @@ export async function matchAgentSeed(windows, entry, targets, getWindowForTarget
   const oldWindows = new Set(locations.filter(location => entry.beforeTargetIds.includes(location.targetId)).map(location => location.windowId));
   const newLocations = locations.filter(location => !oldWindows.has(location.windowId));
   if (new Set(newLocations.map(location => location.windowId)).size !== 1 || newLocations.length !== 1 || newLocations[0].targetId !== target.targetId) return { matches: [], method: 'none' };
-  return { matches: tabs, method: 'cdp_window_id' };
+  return { matches: tabs, method: 'cdp_window_id', cdpWindowId: newLocations[0].windowId };
 }

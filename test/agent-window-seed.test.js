@@ -14,6 +14,8 @@ import { createMappedTab } from '../src/tabs.js';
 import { createInventoryReader } from '../src/inventory.js';
 import { setImmediate as yieldEventLoop } from 'node:timers/promises';
 import { ownerContext } from '../src/session-owner.js';
+import { inventoryCall } from '../src/inventory-context.js';
+import { closeWindowTargets } from '../src/window-close.js';
 import { createFocusIntent } from '../src/focus-intent.js';
 
 const page = (id, url, profile = 'Alpha') => ({ id, profiles: [{ name: profile, tabs: [{ id: `${id}-tab`, url }] }] });
@@ -1178,6 +1180,121 @@ for (const failure of ['native profile tab create fails', 'profile tab target ne
   assert.deepEqual(runs[1], runs[0]);
   assert.match(runs[0].text, failure === 'native profile tab create fails' ? /profile failed; agent window closed/ : /did not become unique.*agent window closed/);
   assert.deepEqual(runs[0].closed, ['agent', 'seed-target']);
+});
+
+// The seed's CDP window ID is recorded while the seed is live, so a close after
+// the seed is gone can still tell the window's own targets from foreign ones.
+const agentEntry = f => f.registry.readRegistry().find(row => !row.pending && row.windowId === 'agent');
+const quietly = (deps, args) => logContext.run({ write: () => {} }, () => createAgentWindowFactory(deps)({ profileName: 'Alpha', ...args }));
+const resolvePending = async (f, options = {}) => windows.resolvePendingWindows((await f.readInventory()).inventory, f.registry.readRegistry(), { targets: f.targets,
+  getWindowForTarget: f.deps.getWindowForTarget, register: f.registry.registerWindow, unregisterPending: f.registry.unregisterPendingWindow, refreshRegistry: f.registry.readRegistry, ...options });
+
+for (const [path, nativeUrl, narrow, seedReads] of [['narrow exact_seed', 'seed', true, 1], ['full exact_seed', 'seed', false, 1], ['cdp_window_id', 'about:blank', false, 1]]) test(`create records the seed's CDP window: ${path}`, async t => {
+  const f = fixture(t, { nativeUrl });
+  let reads = 0;
+  const locate = f.deps.getWindowForTarget;
+  const created = await quietly({ ...f.deps, ...(narrow ? { findSeedWindows: narrowMirror(f) } : {}),
+    getWindowForTarget: async id => { if (id === 'seed-target') { reads++; assert.ok(f.seed, 'read while the seed is live'); } return locate(id); } });
+  assert.equal(reads, seedReads, 'a match that already resolved the ID is not read again');
+  assert.equal(agentEntry(f).cdpWindowId, 2);
+  await created.closeSeed();
+  f.registry.registerWindow('agent', { ...agentEntry(f), keepOpen: true });
+  assert.equal(agentEntry(f).keepOpen, true); assert.equal(agentEntry(f).cdpWindowId, 2);
+});
+
+for (const [failure, getWindowForTarget] of [['throws', async () => { throw Error('CDP unavailable'); }], ['is absent', undefined],
+  ['returns no window', async () => ({})], ['returns an invalid window', async () => ({ windowId: -1 })]]) test(`create succeeds without an anchor when the window lookup ${failure}`, async t => {
+  const f = fixture(t, { nativeUrl: 'seed' });
+  assert.equal((await quietly({ ...f.deps, getWindowForTarget })).windowId, 'agent');
+  assert.equal(Object.hasOwn(agentEntry(f), 'cdpWindowId'), false);
+});
+
+test('a stalled window lookup is abandoned without healing Dia or failing the create', async t => {
+  const f = fixture(t, { nativeUrl: 'seed' });
+  let call;
+  // Keeps the process alive: the abort timer itself does not.
+  const alive = setInterval(() => {}, 1000); t.after(() => clearInterval(alive));
+  const created = await quietly({ ...f.deps, seedLookupMs: 20, getWindowForTarget: () => { call = inventoryCall.getStore(); return new Promise(() => {}); } });
+  assert.equal(created.windowId, 'agent');
+  assert.equal(call.noAutoHeal, true); assert.equal(call.signal.aborted, true);
+  assert.equal(Object.hasOwn(agentEntry(f), 'cdpWindowId'), false);
+});
+
+test('cancelling the call during the window lookup still cancels the create', async t => {
+  const f = fixture(t, { nativeUrl: 'seed' }), controller = new AbortController();
+  const running = inventoryCall.run({ signal: controller.signal }, () => quietly({ ...f.deps,
+    getWindowForTarget: () => { controller.abort(Error('tool deadline')); return new Promise(() => {}); } }));
+  await assert.rejects(running, /tool deadline/);
+  assert.equal(agentEntry(f), undefined);
+});
+
+test('registry records keep only a valid cdpWindowId', t => {
+  const f = fixture(t), seed = 'about:blank#dia-agent-window-valid';
+  for (const cdpWindowId of [-1, 1.5, NaN, Infinity, '2', null, undefined]) {
+    assert.equal(Object.hasOwn(f.registry.registerWindow('agent', { cdpWindowId }), 'cdpWindowId'), false);
+    assert.equal(Object.hasOwn(f.registry.registerPendingWindow(seed, { cdpWindowId }), 'cdpWindowId'), false);
+  }
+  assert.equal(f.registry.registerWindow('agent', { cdpWindowId: 0 }).cdpWindowId, 0);
+  for (const state of ['pending', 'closed', 'adopted']) assert.equal(f.registry.registerPendingWindow(seed, { cdpWindowId: 2, state }).cdpWindowId, 2);
+});
+
+for (const source of ['recorded while unresolved', 'proved by the recovery match']) test(`pending recovery keeps the anchor: ${source}`, async t => {
+  const f = fixture(t, { hide: true });
+  const recorded = source === 'recorded while unresolved';
+  await assert.rejects(quietly({ ...f.deps, ...(recorded ? {} : { getWindowForTarget: undefined }) }), /pending/);
+  assert.equal(f.registry.readRegistry()[0].cdpWindowId, recorded ? 2 : undefined);
+  f.hide = false; f.nativeUrl = recorded ? 'seed' : '';
+  await resolvePending(f);
+  assert.equal(agentEntry(f).recoveredFromPending, true); assert.equal(agentEntry(f).cdpWindowId, 2);
+  windows.claimRecoveredWindow('Alpha', (await f.readInventory()).inventory, { read: f.registry.readRegistry, register: f.registry.registerWindow });
+  assert.equal(agentEntry(f).adopted, true); assert.equal(agentEntry(f).cdpWindowId, 2);
+});
+
+test('a recovery marker supplies the anchor its owner record lacks', async t => {
+  const f = fixture(t, { hide: true });
+  await assert.rejects(quietly(f.deps), /pending/);
+  const [pending] = f.registry.readRegistry();
+  f.registry.registerWindow('agent', { ...pending, cdpWindowId: undefined });
+  f.hide = false; f.nativeUrl = 'seed';
+  await resolvePending(f);
+  assert.equal(agentEntry(f).cdpWindowId, 2, 'merged on read');
+  f.registry.registerWindow('agent', { ...agentEntry(f), cdpWindowId: undefined });
+  assert.equal(agentEntry(f).cdpWindowId, 2, 'merged on rewrite');
+});
+
+for (const nativeUrl of ['seed', 'about:blank']) test(`a seed that may sit in a preexisting window records no anchor: native URL ${nativeUrl}`, async t => {
+  const f = fixture(t, { hide: true });
+  f.deps.createWindowTarget = async seed => {
+    f.seed = seed;
+    f.inventory = [page('owner', 'https://owner.test/')];
+    f.inventory[0].profiles[0].tabs.push({ id: 'seed-tab-in-owner-window', url: nativeUrl === 'seed' ? seed : nativeUrl });
+    return { targetId: 'seed-target' };
+  };
+  await assert.rejects(quietly({ ...f.deps, getWindowForTarget: async () => ({ windowId: 1 }) }), /pending/);
+  const [entry] = f.registry.readRegistry();
+  assert.equal(entry.pending, true); assert.equal(Object.hasOwn(entry, 'cdpWindowId'), false);
+});
+
+test('a window whose cleanup failed after creation keeps its anchor', async t => {
+  const f = fixture(t, { nativeUrl: 'seed' });
+  const created = await quietly({ ...f.deps, closeDiaWindow: async () => { throw Error('native close failed'); },
+    // The seed closes but another tab keeps the window, so cleanup re-registers ownership.
+    closeTarget: async id => { f.inventory.push(page('agent', 'https://kept.test/')); return f.deps.closeTarget(id); } });
+  await assert.rejects(created.creation.close(), /ownership retained/);
+  assert.equal(agentEntry(f).recoveredFromPending, true); assert.equal(agentEntry(f).cdpWindowId, 2);
+});
+
+test('after the seed is closed, a scriptless close removes only the window\'s proven tab', async t => {
+  const f = fixture(t, { nativeUrl: 'seed' });
+  const created = await quietly(f.deps);
+  await created.closeSeed(); f.closed.length = 0;
+  f.extraTargets = [{ type: 'page', targetId: 'own', url: 'https://own.test/' }, { type: 'page', targetId: 'foreign', url: 'https://foreign.test/' }];
+  const entry = { ...agentEntry(f), lifecycleTargets: [{ tabId: 'own-tab', targetId: 'own' }] }, skipped = [];
+  const result = await closeWindowTargets(entry, { bindings: new Map(), targets: async () => (await f.targets()).filter(row => !f.closed.includes(row.targetId)),
+    getWindowForTarget: async id => ({ windowId: id === 'owner-target' ? 1 : 2 }), closeTarget: f.deps.closeTarget, assertOwner() {}, onUnproven: row => skipped.push(row) });
+  assert.deepEqual(f.closed, ['own']);
+  assert.equal(result.closedTargets, 1); assert.equal(result.selectedTargets, 1);
+  assert.deepEqual(skipped.map(row => [row.targetId, row.reason]), [['foreign', 'target_unproven']]);
 });
 
 // #94 R2: the focus guard's settle starts when the native profile tab create
