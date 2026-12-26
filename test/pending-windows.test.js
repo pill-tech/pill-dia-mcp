@@ -31,7 +31,7 @@ function bridge(t, { hotMs = 0 } = {}) {
   t.after(() => { release.resolve(); closeRelease.resolve(); });
   const f = { ...state, inventory: [page("user", "https://owner.test/")], targets: [], failRead: false, failClose: false, holdRead: false, holdCreate: false,
     closedTargets: [], closedWindows: [], tabs: 0, creates: 0, mainIds: [], reached: reached.promise, release: release.resolve, closeReached: closeReached.promise, closeRelease: closeRelease.resolve };
-  const readInventory = createInventoryReader({ hotMs, wait: async () => {}, log: () => {}, read: async () => {
+  const readInventory = createInventoryReader({ hotMs, file: null, wait: async () => {}, log: () => {}, read: async () => {
     if (f.failRead || f.readFailures > 0) { if (f.readFailures > 0) f.readFailures--; throw new Error("osascript timed out after 15000ms"); }
     if (f.holdRead && f.seed) { reached.resolve(); await release.promise; }
     return f.inventory;

@@ -8,7 +8,7 @@ import { runInNewContext } from "node:vm";
 import { zipInventory, JXA_INVENTORY, JXA_INVENTORY_WALK, BULK_RETRY_MAX_FIRST_MS } from "../src/dia.js";
 import { createInventoryReader, createMappedStateReader, inventoryCall, inventoryNote } from "../src/inventory.js";
 import { logInventory, markInventoryChanged } from "../src/inventory-context.js";
-import { inventorySnapshot } from "../src/inventory-snapshot.js";
+import { inventorySnapshot, inventoryTimeoutFile, loadInventoryTimeout, saveInventoryTimeout } from "../src/inventory-snapshot.js";
 
 const inventory = [{ id: "w", name: "window", activeProfile: "Alpha", activeTabId: "native", profiles: [{ name: "Alpha", index: 1, tabs: [{ id: "native", title: "page", url: "https://example.test/", loading: false }] }] }];
 const target = { type: "page", targetId: "live", browserContextId: "alpha", url: "https://example.test/" };
@@ -175,7 +175,7 @@ test("a previously mapped explicit target survives navigation, while dead target
 
 test("failed bulk-to-walk plus timeout logs each event once without exposing the error payload", async () => {
   const logs = []; const error = timeout(); error.bulkFallback = true;
-  const read = createInventoryReader({ hotMs: 0, read: async () => { throw error; }, log: v => logs.push(v) });
+  const read = createInventoryReader({ hotMs: 0, file: null, read: async () => { throw error; }, log: v => logs.push(v) });
   await assert.rejects(read({ tool: "dia_windows" }), e => e === error);
   assert.deepEqual(logs.map(l => l.event), ["bulk_to_walk", "timeout"]);
   assert.ok(logs.every(l => l.recovered === false));
@@ -184,7 +184,7 @@ test("failed bulk-to-walk plus timeout logs each event once without exposing the
 test("targetId alone uses a live creation binding absent from the cached dormant profile", async () => {
   let error;
   const dormant = [{ id: "w", profiles: [{ name: "Alpha", index: 1, tabs: [] }] }];
-  const inventory = createInventoryReader({ hotMs: 0, read: async () => { if (error) throw error; return dormant; }, log: () => {} });
+  const inventory = createInventoryReader({ hotMs: 0, file: null, read: async () => { if (error) throw error; return dormant; }, log: () => {} });
   await inventory(); error = timeout();
   const bindings = new Map([["new-tab", { profileName: "Alpha", targetId: "live", browserContextId: "alpha" }]]);
   const state = createMappedStateReader({ inventory, targets: async () => [target], bindings });
@@ -199,7 +199,7 @@ for (const siblingRefresh of [false, true]) test(`stale URLs cannot establish ne
     { name: "Alpha", index: 1, tabs: [{ id: "p", url: "https://example.test/p" }] },
     { name: "Charlie", index: 2, tabs: [{ id: "e", url: "https://example.test/e" }] }
   ] }];
-  const inventory = createInventoryReader({ hotMs: 0, read: async () => { if (error) throw error; return structuredClone(old); }, log: () => {} });
+  const inventory = createInventoryReader({ hotMs: 0, file: null, read: async () => { if (error) throw error; return structuredClone(old); }, log: () => {} });
   let pages = [
     { type: "page", targetId: "alpha-target", browserContextId: "alpha", url: "https://example.test/p" },
     { type: "page", targetId: "charlie-target", browserContextId: "charlie", url: "https://example.test/e" }
@@ -258,7 +258,7 @@ for (const [name, change] of collectionRaces) test(`bulk inventory verifies coll
 test("stale shared native target matches still require an explicit targetId", async () => {
   let error;
   const duplicated = structuredClone(inventory); duplicated[0].profiles[0].tabs.push({ ...duplicated[0].profiles[0].tabs[0], id: "other-native" });
-  const read = createInventoryReader({ hotMs: 0, read: async () => { if (error) throw error; return duplicated; }, log: () => {} });
+  const read = createInventoryReader({ hotMs: 0, file: null, read: async () => { if (error) throw error; return duplicated; }, log: () => {} });
   const state = createMappedStateReader({ inventory: read, targets: async () => [target], bindings: new Map() });
   await state.readMappedState(); error = timeout();
   await assert.rejects(state.tabTarget({ profileName: "Alpha", tabId: "native" }), /provide targetId/);
@@ -269,7 +269,7 @@ test("deadline during retry still logs the first inventory timeout exactly once"
   const logs = []; let reads = 0, retryStarted;
   const started = new Promise(resolve => retryStarted = resolve);
   const first = timeout(); const controller = new AbortController();
-  const read = createInventoryReader({ hotMs: 0, read: async () => { if (++reads === 1) throw first; retryStarted(); return new Promise(() => {}); }, wait: async () => {}, log: line => logs.push(line) });
+  const read = createInventoryReader({ hotMs: 0, file: null, read: async () => { if (++reads === 1) throw first; retryStarted(); return new Promise(() => {}); }, wait: async () => {}, log: line => logs.push(line) });
   await inventoryCall.run({ tool: "dia_window_create", signal: controller.signal }, async () => {
     const running = read({ retry: true }); await started; controller.abort(new Error("deadline"));
     await assert.rejects(running, /deadline/);
@@ -591,4 +591,92 @@ test("0.1.12 M6: another process's snapshot newer than the timeout ends the cool
   await f.read(shared); assert.equal(f.reads(), 3, "that probe timed out: cooling down again");
   put(32_500, "newest"); f.at(33_000); f.fail(undefined);
   assert.equal((await f.read(shared)).inventoryStale, false); assert.equal(f.reads(), 4);
+});
+
+// Two or more bridges, one Dia: readers sharing a file stand in for processes.
+async function bridges(t, options = {}) {
+  const file = snapshotPath(t), a = cooldownFixture({ file }), b = cooldownFixture({ file, ...options });
+  await a.read(); a.at(31_000); a.fail(timeout());
+  assert.equal((await a.read(shared)).inventoryStale, true);
+  assert.deepEqual(loadInventoryTimeout(inventoryTimeoutFile(file)), { timeoutAt: 31_000, pid: process.pid });
+  b.at(32_000);
+  return { file, a, b };
+}
+
+test("another process's timeout cools this one down without a native read, until it expires", async t => {
+  const { b } = await bridges(t);
+  assert.deepEqual(await b.read(shared), { inventory, inventoryStale: true, inventoryAgeMs: 31_000, inventoryTimeout: true });
+  assert.equal(b.reads(), 0); assert.equal(b.logs.at(-1).recovery, "stale_cooldown"); assert.equal(b.logs.at(-1).source, "shared_file");
+  b.at(45_999); await b.read(shared); assert.equal(b.reads(), 0);
+  b.at(46_000); assert.equal((await b.read(shared)).inventoryStale, false); assert.equal(b.reads(), 1);
+});
+
+test("mutations, retries and reuse: false ignore another process's timeout", async t => {
+  const { b } = await bridges(t);
+  await b.read(); assert.equal(b.reads(), 1);
+  const other = await bridges(t); await other.b.read({ retry: true }); assert.equal(other.b.reads(), 1);
+  const third = await bridges(t); await third.b.read({ allowStale: true, reuse: false }); assert.equal(third.b.reads(), 1);
+});
+
+test("a third process's success after the shared timeout ends the cooldown for all", async t => {
+  const { file, a, b } = await bridges(t), c = cooldownFixture({ file });
+  await b.read(shared); assert.equal(b.reads(), 0);
+  c.at(33_000); await c.read(); b.at(34_000); a.at(34_000); a.fail(undefined);
+  assert.equal((await b.read(shared)).inventoryStale, false); assert.equal(b.reads(), 1);
+  assert.equal((await a.read(shared)).inventoryStale, false); assert.equal(a.reads(), 3);
+});
+
+test("a process that read natively after the shared timeout is not cooled down by it", async t => {
+  const { b } = await bridges(t); await b.read();
+  b.at(33_000); assert.equal((await b.read(shared)).inventoryStale, false); assert.equal(b.reads(), 2);
+  const tie = await bridges(t); tie.b.at(31_000); await tie.b.read();
+  tie.b.at(31_001); assert.equal((await tie.b.read(shared)).inventoryStale, false, "nor by one in the same millisecond");
+});
+
+test("a window or tab change here ignores another process's timeout until a native read shows it", async t => {
+  const { b } = await bridges(t);
+  await b.read(shared); assert.equal(b.reads(), 0);
+  markInventoryChanged();
+  b.fail(timeout()); await b.read(shared); assert.equal(b.reads(), 1, "the shared snapshot cannot show the change");
+  await b.read(shared); assert.equal(b.reads(), 1, "its own timeout cools it down");
+  markInventoryChanged(); b.fail(undefined); b.at(33_000); await b.read(shared); assert.equal(b.reads(), 2);
+});
+
+test("a timeout of a read that began before another process's newer snapshot starts no cooldown", async t => {
+  const file = snapshotPath(t); let time = 1000; const calls = [];
+  const slow = createInventoryReader({ hotMs: 0, file, now: () => time, log() {}, read: () => { const call = Promise.withResolvers(); calls.push(call); return call.promise; } });
+  const pending = slow(shared); const c = cooldownFixture({ file });
+  c.at(9000); await c.read();
+  time = 26_000; calls[0].reject(timeout());
+  assert.equal((await pending).inventoryStale, true);
+  assert.equal(existsSync(inventoryTimeoutFile(file)), false);
+  const next = slow(shared); assert.equal(calls.length, 2, "nor one of its own"); calls[1].resolve(inventory); await next;
+});
+
+test("a cooldown of 0 disables the shared one too, and a cooled-down process without a snapshot still reads", async t => {
+  const { b } = await bridges(t, { timeoutCooldownMs: 0 });
+  assert.equal((await b.read(shared)).inventoryStale, false); assert.equal(b.reads(), 1);
+  const file = snapshotPath(t), alone = cooldownFixture({ file });
+  saveInventoryTimeout({ timeoutAt: 900, pid: 1 }, inventoryTimeoutFile(file));
+  assert.equal((await alone.read(shared)).inventoryStale, false); assert.equal(alone.reads(), 1);
+});
+
+test("a shared timeout from the future neither starts a cooldown nor hides this process's own", async t => {
+  const { file, a, b } = await bridges(t);
+  saveInventoryTimeout({ timeoutAt: 900_000, pid: 1 }, inventoryTimeoutFile(file));
+  const reads = a.reads(); a.at(31_500); await a.read(shared); assert.equal(a.reads(), reads, "its own cooldown holds");
+  assert.equal((await b.read(shared)).inventoryStale, false); assert.equal(b.reads(), 1);
+});
+
+test("a hot snapshot still answers, not stale, when another process times out right after it", async t => {
+  const file = snapshotPath(t), f = cooldownFixture({ file, hotMs: 2000 });
+  await f.read(); saveInventoryTimeout({ timeoutAt: 1500, pid: 1 }, inventoryTimeoutFile(file));
+  f.at(2500); const hot = await f.read(shared);
+  assert.equal(hot.inventoryShared, true); assert.equal(hot.inventoryStale, false);
+  f.at(3000); assert.equal((await f.read(shared)).inventoryStale, true); assert.equal(f.reads(), 1);
+});
+
+test("file: null keeps timeouts to this process", async () => {
+  const f = cooldownFixture(); await f.read(); f.fail(timeout()); await f.read(shared);
+  const g = cooldownFixture(); await g.read(shared); assert.equal(g.reads(), 1);
 });

@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createBridge } from "../src/server.js";
 import { createInventoryReader } from "../src/inventory.js";
+import { createMappedTab } from "../src/tabs.js";
 
 const timeout = () => new Error("Unable to read profile inventory through Dia scripting: osascript timed out after 15000ms");
 const skippedIdentity = () => Object.assign(new Error("Unable to read profile inventory through Dia scripting: execution error: Error: Error: bulk_failed:identity_changed (-2700)"),
@@ -29,7 +30,7 @@ function fixture({ toolTimeoutMs, inventoryFactory = initial, hotMs = 0 } = {}) 
   const handlers = new Map();
   createBridge({ readInventory, toolTimeoutMs, server: { tool: (name, _description, _schema, handler) => handlers.set(name, handler) },
     windows: { registerPendingWindow: () => ({}), unregisterPendingWindow: () => {}, readRegistry: () => [], sweepAgentWindows: async () => [], registerWindow: () => { calls.registered = (calls.registered || 0) + 1; }, unregisterWindow: () => { calls.unregistered = (calls.unregistered || 0) + 1; } },
-    tabs: { tabBindings: bindings },
+    tabs: { tabBindings: bindings, createMappedTab: (profile, url, options) => createMappedTab(profile, url, { ...options, now: () => time }) },
     dia: { frontmostApp: async () => null, getDiaActiveProfile: async () => assert.fail("extra AppleScript read"),
       createDiaTab: async (profileName, url) => { calls.tabs++; nativeSeed = url; return { tabId: "created", profileName, url }; },
       closeDiaWindow: async id => calls.nativeCloses.push(id), focusDiaTab: async () => { calls.focus++; return { focused: true }; }, focusDiaProfile: async () => { calls.focus++; return { focused: true }; }, closeDiaTab: async () => { calls.nativeCloses.push("tab"); return { closed: true }; } },
@@ -51,7 +52,7 @@ function fixture({ toolTimeoutMs, inventoryFactory = initial, hotMs = 0 } = {}) 
 
 for (const tool of ["dia_profiles", "dia_windows", "dia_page_state", "dia_evaluate"]) {
   test(`${tool} returns live CDP results/cached inventory marked stale inside TTL`, async () => {
-    const f = fixture(); await f.readInventory(); f.time(60000); f.fail(timeout());
+    const f = fixture(); await f.readInventory(); f.time(60001); f.fail(timeout());
     const result = await f.run(tool, { profileName: "Alpha", tabId: "tab", expression: "1" });
     assert.equal(result.error, undefined); assert.match(result.inventory, /stale \(60s\).*timed out/);
     if (tool === "dia_profiles") assert.deepEqual(result.active, { windowId: "user-window", profile: "Alpha", tabId: "tab" });

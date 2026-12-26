@@ -6,6 +6,8 @@ import { contextMemoryFile } from './context-memory.js';
 import { emit, getLogBuild } from './toollog.js';
 
 export const inventorySnapshotFile = (env = process.env) => join(dirname(contextMemoryFile(env)), 'inventory-last-good.json');
+// When any bridge last saw an AppleScript read time out, beside the snapshot they share.
+export const inventoryTimeoutFile = (snapshotFile = inventorySnapshotFile()) => snapshotFile ? join(dirname(snapshotFile), 'inventory-timeout.json') : null;
 const writeIntervalMs = 5000;
 const lastAttempt = new Map();
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -21,6 +23,8 @@ function validSnapshot(value) {
         Array.isArray(profile.tabs) && profile.tabs.every(tab => object(tab) && text(tab.id) && text(tab.title) &&
           text(tab.url) && typeof tab.loading === 'boolean')));
 }
+const validTimeout = value => object(value) && Number.isSafeInteger(value.timeoutAt) && value.timeoutAt >= 0 &&
+  Number.isSafeInteger(value.pid) && value.pid > 0;
 const debug = outcome => emit('inventory', 'inventory.snapshot', { props: { outcome } });
 
 export function loadInventorySnapshot(file = inventorySnapshotFile()) {
@@ -64,6 +68,39 @@ export async function saveInventorySnapshot(snapshot, file = inventorySnapshotFi
     try { if (temporary) fs.unlinkSync(temporary); } catch { /* Already renamed, or best-effort cleanup. */ }
     try { if (guard !== undefined && guard !== null) fs.closeSync(guard); } catch { /* Best-effort lock cleanup. */ }
   }
+}
+
+export function loadInventoryTimeout(file = inventoryTimeoutFile()) {
+  if (!file) return null;
+  let fd;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || (stat.mode & 0o777) !== 0o600) { debug('unsafe_file'); return null; }
+    const value = JSON.parse(fs.readFileSync(fd, 'utf8'));
+    if (!validTimeout(value)) { debug('invalid_snapshot'); return null; }
+    return { timeoutAt: value.timeoutAt, pid: value.pid };
+  } catch (error) {
+    // No file is the normal state, checked on every read-only call: not worth a line.
+    if (error.code !== 'ENOENT') debug(error instanceof SyntaxError ? 'invalid_snapshot' : 'read_failed');
+    return null;
+  } finally { try { if (fd !== undefined) fs.closeSync(fd); } catch { /* Best-effort cooldown read. */ } }
+}
+
+// Best effort, without the snapshot's kernel lock: two timeouts racing here are
+// milliseconds apart, so either one starts the same cooldown.
+export function saveInventoryTimeout(record, file = inventoryTimeoutFile()) {
+  if (!file || !validTimeout(record)) return;
+  let temporary;
+  try {
+    const existing = loadInventoryTimeout(file);
+    if (existing && existing.timeoutAt >= record.timeoutAt) return;
+    fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
+    fs.writeFileSync(temporary, JSON.stringify({ timeoutAt: record.timeoutAt, pid: record.pid }), { flag: 'wx', mode: 0o600 });
+    fs.renameSync(temporary, file);
+  } catch { debug('write_failed'); }
+  finally { try { if (temporary) fs.unlinkSync(temporary); } catch { /* Already renamed, or best-effort cleanup. */ } }
 }
 
 export const inventorySnapshot = (inventory, readAt) => ({ readAt, pid: process.pid, build: getLogBuild(), inventory });

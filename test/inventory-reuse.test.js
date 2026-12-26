@@ -26,7 +26,7 @@ function fixture(options = {}) {
     observe: () => observes++, prune: () => prunes++, ...options });
   const context = { evaluatePhases: createEvaluatePhases(), write() {} };
   return { read, reader, bindings, context, lookup: (input = args, opts = reuse) => logContext.run(context, () => reader.tabTarget(input, opts)),
-    age: ms => now += ms, pages: value => pages = value, inventory: next => value = next, fail: next => error = next,
+    now: () => now, age: ms => now += ms, pages: value => pages = value, inventory: next => value = next, fail: next => error = next,
     stats: () => ({ reads, targetReads, observes, prunes }) };
 }
 
@@ -36,7 +36,9 @@ test('bound live tab reuses this process snapshot, checks CDP every time, and ne
   assert.deepEqual(f.context.inventoryReuse, { inventoryReuse: 'reused', inventoryAgeMs: 50 });
   assert.equal((await f.lookup({ profileName: 'Alpha', targetId: 'abc' })).target, target);
   assert.deepEqual(f.stats(), { reads: 1, targetReads: 2, observes: 0, prunes: 0 });
-  f.age(20_000); await f.lookup();
+  f.age(59_950); await f.lookup();
+  assert.deepEqual(f.context.inventoryReuse, { inventoryReuse: 'reused', inventoryAgeMs: 60_000 }, 'the default window');
+  f.age(1); await f.lookup();
   assert.equal(f.context.inventoryReuse.inventoryReuse, 'too_old');
   assert.equal(f.stats().reads, 2);
 });
@@ -61,7 +63,7 @@ for (const [name, setup, reason, input = args] of [
   ['native profile changed', f => f.inventory([{ id: '123', profiles: [{ name: 'Charlie', tabs: native()[0].profiles[0].tabs }] }]), 'not_in_snapshot']
 ]) test(`${name} uses the normal inventory read`, async () => {
   const f = fixture(); setup(f); await f.read();
-  if (name === 'too old') f.age(20_001);
+  if (name === 'too old') f.age(60_001);
   if (name === 'backwards clock') f.age(-1);
   await f.lookup(input).catch(() => {});
   assert.equal(f.context.inventoryReuse.inventoryReuse, reason);
@@ -92,6 +94,53 @@ for (const [name, setup] of [
   await f.lookup().catch(() => {});
   assert.equal(f.context.inventoryReuse.inventoryReuse, 'not_in_snapshot');
   assert.equal(f.stats().reads, 2); assert.equal(f.stats().prunes, 1);
+});
+
+// The same, dated on the reader's clock.
+const createdNow = (f, extra = {}) => { created(f); Object.assign(f.bindings.get('456'), { createdAt: f.now(), ...extra }); };
+test('a snapshot older than the bound tab ages from the native create, and reuse never moves that date', async () => {
+  const f = fixture(); f.inventory(withoutTab()); await f.read(); f.age(70_000); createdNow(f);
+  for (const [step, age] of [[0, 0], [1300, 1300], [58_700, 60_000]]) {
+    f.age(step); assert.equal((await f.lookup()).inventoryAgeMs, age);
+    assert.deepEqual(f.context.inventoryReuse, { inventoryReuse: 'reused', inventoryAgeMs: age });
+  }
+  assert.equal(f.stats().reads, 1);
+  f.age(1); await f.lookup().catch(() => {});
+  assert.equal(f.context.inventoryReuse.inventoryReuse, 'too_old'); assert.equal(f.stats().reads, 2);
+});
+
+test('a clock that stepped back past the create never reuses the older snapshot', async () => {
+  const f = fixture(); f.inventory(withoutTab()); await f.read(); f.age(5000); createdNow(f); f.age(-1);
+  await f.lookup().catch(() => {});
+  assert.equal(f.context.inventoryReuse.inventoryReuse, 'too_old'); assert.equal(f.stats().reads, 2);
+});
+
+for (const [name, createdAt] of [['missing', undefined], ['not a number', NaN], ['before the snapshot', 999]]) test(`a creation date ${name} leaves the snapshot its own age`, async () => {
+  const f = fixture(); f.inventory(withoutTab()); await f.read(); f.age(60_000); createdNow(f, { createdAt });
+  assert.equal((await f.lookup()).inventoryAgeMs, 60_000);
+  f.age(1); await f.lookup().catch(() => {});
+  assert.equal(f.context.inventoryReuse.inventoryReuse, 'too_old');
+});
+
+test('a snapshot read after the tab was created keeps its own age and must list the tab', async () => {
+  const f = fixture(); await f.read(); f.age(10_000); createdNow(f, { newWindow: true }); f.age(1000); await f.read(); f.age(60_000);
+  assert.equal((await f.lookup()).inventoryAgeMs, 60_000, 'from its read, not from the create');
+  f.age(1); await f.lookup(); assert.equal(f.context.inventoryReuse.inventoryReuse, 'too_old');
+  f.inventory(withoutTab()); await f.read();
+  delete f.context.inventoryReuse; // a tool call keeps its first miss
+  await f.lookup().catch(() => {});
+  assert.equal(f.context.inventoryReuse.inventoryReuse, 'not_in_snapshot');
+});
+
+for (const [name, newWindow, inventory, reason] of [
+  ['a new window', true, () => [{ ...withoutTab()[0], id: '789' }], 'reused'],
+  ['an existing window', false, () => [{ ...withoutTab()[0], id: '789' }], 'not_in_snapshot'],
+  ['a window with no flag', undefined, () => [{ ...withoutTab()[0], id: '789' }], 'not_in_snapshot'],
+  ['a new window of an unknown profile', true, () => [{ id: '789', profiles: [{ name: 'Charlie', index: 1, tabs: [] }] }], 'not_in_snapshot']
+]) test(`a snapshot without the window of a tab made in ${name}: ${reason}`, async () => {
+  const f = fixture(); f.inventory(inventory()); await f.read(); createdNow(f, { newWindow });
+  await f.lookup().catch(() => {});
+  assert.equal(f.context.inventoryReuse.inventoryReuse, reason); assert.equal(f.stats().reads, reason === 'reused' ? 1 : 2);
 });
 
 test('an older read that finishes last does not hide a newer one', async () => {
@@ -161,9 +210,12 @@ test('createMappedTab dates its binding from the native create, before its targe
   const f = fixture(); f.bindings.clear(); f.inventory(withoutTab());
   let seed, lookups = 0;
   const before = inventoryEpoch();
-  await createMappedTab('Alpha', target.url, { bindings: f.bindings, windowId: '123', wait: async () => {}, navigate: async () => ({}), checkNavigation: async () => ({}),
+  let clock = 5000;
+  await createMappedTab('Alpha', target.url, { bindings: f.bindings, windowId: '123', now: () => clock, wait: async () => { clock += 100; }, navigate: async () => { clock += 9000; return {}; }, checkNavigation: async () => ({}),
     create: async (_profile, url) => { seed = url; return { tabId: '456' }; },
     targets: async () => { if (++lookups === 1) { await f.read(); return []; } return [{ ...target, url: seed }]; } });
+  assert.equal(f.bindings.get('456').createdAt, 5000, 'before target polling and navigation');
+  assert.equal(Object.hasOwn(f.bindings.get('456'), 'newWindow'), false);
   assert.ok(f.bindings.get('456').createdEpoch > before, 'even when create itself marks no change');
   assert.equal(f.read.freshSnapshot().inventoryEpoch, f.bindings.get('456').createdEpoch);
   await f.lookup().catch(() => {});

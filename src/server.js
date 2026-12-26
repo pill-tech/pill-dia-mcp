@@ -279,17 +279,31 @@ async function readActiveProfile(windowId) {
 
 const { readMappedState, tabTarget: resolveTabTarget } = createMappedStateReader({ inventory: readInventory, freshSnapshot: () => readInventorySource.freshSnapshot?.(), targets: getBrowserTargets, bindings: tabBindings, history: tabHistory, prune: pruneTabBindings, memoryStore, observe: inventory => tabsDefaults.observeTabTakeovers(inventory, readRegistry(), tabBindings) });
 
+// A window made for this tab after the snapshot was read, as the snapshot would list
+// it: only while the registry still holds it as this session's own live window.
+function createdWindowRow(windowId, tabId, profileName, inventory) {
+  const registry = readRegistry();
+  if (!registry.some(entry => !entry.pending && !entry.closing && !entry.closeRequested && !entry.frozen &&
+    entry.windowId === windowId && ownerMatches(entry, owner) && entry.profileName === profileName)) return null;
+  const window = { id: windowId, profiles: [{ name: profileName, tabs: [{ id: tabId }] }] };
+  // A close in progress can be marked on a sibling record of the same creation.
+  return classifyWindows([...inventory, window], registry).find(row => row.id === windowId)?.closing ? null : window;
+}
+
 async function tabTarget(args, options) {
   const state = await resolveTabTarget(args, options);
   setLogTarget(state.target);
   let matches = state.inventory.filter(window => window.profiles.some(profile => profile.tabs.some(tab => args.tabId ? tab.id === args.tabId :
     state.profiles.some(row => row.windowId === window.id && row.tabs.some(candidate => candidate.id === tab.id && candidate.targetMatches.some(match => match.targetId === state.target.targetId))))));
-  let provenTab;
+  let provenTab, createdWindow;
   if (state.inventoryShared || state.inventoryReused) {
     const bound = [...tabBindings].filter(([tabId, binding]) => binding.targetId === state.target.targetId && (!args.tabId || tabId === args.tabId));
     const ids = new Set(bound.map(([, binding]) => binding.windowId).filter(Boolean));
     if (ids.size === 1) {
-      const window = state.inventory.find(window => ids.has(window.id));
+      let window = state.inventory.find(window => ids.has(window.id));
+      if (!window && state.inventoryReused && bound.length === 1 && bound[0][1].newWindow) {
+        window = createdWindow = createdWindowRow([...ids][0], bound[0][0], args.profileName, state.inventory);
+      }
       if (!window) return tabTarget(args, { ...options, mutation: true });
       matches = [window];
       if (bound.length === 1) provenTab = bound[0][0];
@@ -320,7 +334,7 @@ async function tabTarget(args, options) {
     const window = matches[0];
     const candidates = state.profiles.filter(row => row.windowId === window.id).flatMap(row => row.tabs).filter(tab => tab.targetMatches.some(match => match.targetId === state.target.targetId));
     const tab = args.tabId || provenTab || (candidates.length === 1 ? candidates[0].id : undefined);
-    const lease = await touchWindow(window.id, state.inventory, tab ? { tabId: tab, targetId: state.target.targetId } : undefined, { cached: Boolean(state.inventoryShared || state.inventoryReused) });
+    const lease = await touchWindow(window.id, createdWindow ? [...state.inventory, createdWindow] : state.inventory, tab ? { tabId: tab, targetId: state.target.targetId } : undefined, { cached: Boolean(state.inventoryShared || state.inventoryReused) });
     if (lease === 'fresh') return tabTarget(args, { ...options, mutation: true });
   } else if (state.inventoryStale && matches.length === 1) lifecycle.unavailable(matches[0].id);
   return state;
@@ -519,7 +533,7 @@ async function createAgentTab({ profileName, url, label, keepOpen, excludeWindow
   try {
     throwIfCancelled();
     window.creation.resource.profileTabStarted = true;
-    const tab = await createMappedTab(profileName, url, { windowId: window.windowId, onNativeCreated, create: (profile, seed) => { assertWindowNotClosing(window.windowId, readRegistry()); return createDiaTab(profile, seed, window.windowId); } });
+    const tab = await createMappedTab(profileName, url, { windowId: window.windowId, newWindow: !window.adopted, onNativeCreated, create: (profile, seed) => { assertWindowNotClosing(window.windowId, readRegistry()); return createDiaTab(profile, seed, window.windowId); } });
     throwIfCancelled();
     succeeded = true;
     await recordCreatedTab(window.windowId, profileName, tab);

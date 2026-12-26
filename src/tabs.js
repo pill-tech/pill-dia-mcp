@@ -36,14 +36,15 @@ export function pruneTabBindings(inventory, targets, bindings = tabBindings, his
 
 export async function createMappedTab(profileName, url, {
   create = createDiaTab, targets = getBrowserTargets, navigate = navigateTarget,
-  wait = delay, bindings = tabBindings, attempts = 20, close = closeDiaTab, windowId, checkNavigation = checkTargetNavigation, history, onNativeCreated
+  wait = delay, bindings = tabBindings, attempts = 20, close = closeDiaTab, windowId, checkNavigation = checkTargetNavigation, history, onNativeCreated,
+  newWindow = false, now = Date.now
 } = {}) {
   // Native and CDP IDs are unrelated. A unique blank seed gives exact identity,
   // even when the requested URL already exists in another tab or profile.
   const seed = `about:blank#dia-bridge-${randomUUID()}`;
   throwIfCancelled();
   const endProfile = startWindowPhase('profileTab');
-  let created, createdEpoch, target, browserContextId;
+  let created, createdEpoch, createdAt, target, browserContextId;
   try {
     const creation = trackCreation(() => observed("tabs", "tab.create", () => create(profileName, seed), { props: { profile: profileName }, ids: { windowId } }), {
       kind: "tab", identity: windowId ? { windowId } : {},
@@ -55,6 +56,7 @@ export async function createMappedTab(profileName, url, {
     // between already sees this tab, so its snapshot must not count as older.
     markInventoryChanged();
     createdEpoch = inventoryEpoch();
+    createdAt = now();
     // The native create is the only step here that can bring Dia forward.
     onNativeCreated?.();
     history?.record(created.tabId);
@@ -68,7 +70,9 @@ export async function createMappedTab(profileName, url, {
     if (!target) throw new Error(`Created Dia tab ${created.tabId} in profile ${profileName}, but its CDP target did not become unique. The blank tab remains open; do not repeat tab creation blindly.`);
     Object.assign(creation.resource.identity, { targetId: target.targetId });
     browserContextId = target.browserContextId || "default";
-    bindings.set(created.tabId, { profileName, targetId: target.targetId, browserContextId, windowId, tabId: created.tabId, createdEpoch });
+    bindings.set(created.tabId, { profileName, targetId: target.targetId, browserContextId, windowId, tabId: created.tabId, createdEpoch, createdAt,
+      // The window was made for this tab, so no snapshot older than the tab lists it.
+      ...(newWindow ? { newWindow: true } : {}) });
   } finally { endProfile(); }
   let downloadStarted = false;
   try {

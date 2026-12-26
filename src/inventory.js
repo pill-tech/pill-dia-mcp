@@ -8,7 +8,8 @@ import { getBrowserTargets, resolvePageProfile, resolveProfileContexts, resolveT
 import { pruneTabBindings, tabBindings } from "./tabs.js";
 
 import { recordInventoryCounts, inventoryFallbackMetadata } from "./osascript-metadata.js";
-import { inventorySnapshotFile, loadInventorySnapshot, saveInventorySnapshot, inventorySnapshot } from './inventory-snapshot.js';
+import { inventorySnapshotFile, loadInventorySnapshot, saveInventorySnapshot, inventorySnapshot,
+  inventoryTimeoutFile, loadInventoryTimeout, saveInventoryTimeout } from './inventory-snapshot.js';
 
 const isScriptError = error => /osascript|Dia scripting|invalid JSON/.test(error?.message || "");
 // JXA skips its in-process identity retry once the first bulk pass ran past
@@ -26,7 +27,7 @@ export function inventoryNote(state) {
 
 export function createInventoryReader({ read = getDiaInventory, now = Date.now, wait = delay, log = logInventory,
   staleMs = Number(process.env.DIA_INVENTORY_STALE_MS) || 1_800_000,
-  hotMs = Number(process.env.DIA_INVENTORY_HOT_MS ?? 2000), file = inventorySnapshotFile(),
+  hotMs = Number(process.env.DIA_INVENTORY_HOT_MS ?? 2000), file = inventorySnapshotFile(), timeoutFile = inventoryTimeoutFile(file),
   timeoutCooldownMs = Number(process.env.DIA_INVENTORY_TIMEOUT_COOLDOWN_MS ?? 15_000) } = {}) {
   const logFailure = (fields, error) => log({ ...fields, step: error?.step || 'read_inventory',
     errorClass: error?.errorClass || (isScriptTimeout(error) ? 'apple_event_timeout' : 'other'),
@@ -53,11 +54,32 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
   // the first one after a window or tab change here, which the snapshot cannot show, or
   // after another process's newer snapshot, which proves that Dia answers again.
   // lastAnswerAt: when a native read here last succeeded, even one too old for lastGood.
+  // Bridges share one Dia, so a timeout is also published in timeoutFile, and another
+  // process's timeout cools this one down too, unless this process has since read
+  // natively or changed a window or tab (see activeTimeoutAt).
   let lastTimeoutAt, lastTimeoutEpoch, lastAnswerAt;
-  const coolingDown = () => {
-    if (lastTimeoutAt === undefined || lastTimeoutEpoch !== inventoryEpoch() || !Number.isFinite(timeoutCooldownMs) || timeoutCooldownMs <= 0) return false;
-    const since = now() - lastTimeoutAt;
-    return since >= 0 && since < timeoutCooldownMs;
+  const initialEpoch = inventoryEpoch();
+  // The timeout a shareable read is still cooling down from, or null.
+  const activeTimeoutAt = () => {
+    if (!Number.isFinite(timeoutCooldownMs) || timeoutCooldownMs <= 0) return null;
+    const at = now(), epoch = inventoryEpoch();
+    let effective = lastTimeoutEpoch === epoch ? lastTimeoutAt : undefined;
+    if (epoch === (lastGoodEpoch ?? initialEpoch)) {
+      const shared = loadInventoryTimeout(timeoutFile);
+      // A record from the future (another process's clock stepped back) proves nothing
+      // and must not hide this process's own timeout. An answer in the same millisecond counts.
+      if (shared && shared.timeoutAt <= at && !(lastAnswerAt >= shared.timeoutAt)) effective = Math.max(effective ?? shared.timeoutAt, shared.timeoutAt);
+    }
+    if (effective === undefined) return null;
+    const since = at - effective;
+    return since >= 0 && since < timeoutCooldownMs ? effective : null;
+  };
+  // A sibling process can time out right after this one read: the hot snapshot still
+  // answers without AppleScript, and is not stale.
+  const isHot = () => {
+    if (!lastFresh || lastFreshEpoch !== inventoryEpoch()) return false;
+    const age = now() - lastFresh.readAt;
+    return age >= 0 && age < hotMs;
   };
   // The newest last-good snapshot, this process's or the shared file's, if young enough.
   const usableSnapshot = () => {
@@ -164,16 +186,24 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
         // after it stale, and never moves lastFailed back past a newer failure.
         if (isScriptError(error) && !(lastFailed?.at > readStarted)) lastFailed = { at: readStarted, timeout: isScriptTimeout(error) };
         // Not lastFresh: a read that just succeeded sets that only once its snapshot is saved.
-        if (isScriptTimeout(error) && !(lastGood?.readAt > readStarted || lastAnswerAt > readStarted)) { lastTimeoutAt = now(); lastTimeoutEpoch = inventoryEpoch(); }
+        // Nor one another process has answered since: that must not start a cooldown for all of them.
+        if (isScriptTimeout(error) && !(lastGood?.readAt > readStarted || lastAnswerAt > readStarted) && !(loadInventorySnapshot(file)?.readAt > readStarted)) {
+          lastTimeoutAt = now();
+          lastTimeoutEpoch = inventoryEpoch();
+          saveInventoryTimeout({ timeoutAt: lastTimeoutAt, pid: process.pid }, timeoutFile);
+        }
         if (error.bulkFallback || /bulk_to_walk/.test(error.message)) logFailure({ tool, durationMs: now() - started, event: "bulk_to_walk", recovered: false }, error);
         return { error, durationMs: now() - started };
       }
     };
-    if (shareable && reuse && coolingDown()) {
+    const timeoutAt = shareable && reuse && !isHot() ? activeTimeoutAt() : null;
+    if (timeoutAt !== null) {
       throwIfCancelled();
       const { reason, source, ageMs } = usableSnapshot();
-      if (!reason && lastGood.readAt > lastTimeoutAt) lastTimeoutAt = undefined;
-      else if (!reason) {
+      // A snapshot newer than the timeout proves that Dia answers again.
+      if (!reason && lastGood.readAt > timeoutAt) {
+        if (lastGood.readAt > lastTimeoutAt) lastTimeoutAt = undefined;
+      } else if (!reason) {
         log({ tool, durationMs: 0, event: 'timeout', recovered: true, recovery: 'stale_cooldown', source, ageMs });
         const cooled = { inventory: lastGood.inventory, inventoryStale: true, inventoryAgeMs: ageMs, inventoryTimeout: true };
         if (call) call.stale = cooled;
@@ -224,25 +254,45 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
     throw first.error;
   }
   // Shared-file recovery must never qualify as a native read by this process.
-  readInventory.freshSnapshot = () => lastFresh && ({ inventory: lastFresh.inventory, inventoryAgeMs: now() - lastFresh.readAt, inventoryEpoch: lastFreshEpoch });
+  readInventory.freshSnapshot = () => {
+    if (!lastFresh) return undefined;
+    const at = now();
+    return { inventory: lastFresh.inventory, inventoryAgeMs: at - lastFresh.readAt, readAt: lastFresh.readAt, inventoryEpoch: lastFreshEpoch };
+  };
   return readInventory;
 }
 
 // Keep a fast in-memory snapshot and share a private last-good file with new bridges.
 export const readInventory = createInventoryReader();
 
+// Whether this process created the bound tab after the snapshot's read began.
+const predatesTab = ({ inventoryEpoch: epoch }, { createdEpoch }) => Number.isInteger(createdEpoch) && Number.isInteger(epoch) && epoch < createdEpoch;
+
 // Whether a snapshot can stand in for a native read of this bound tab: it lists the
 // tab, or it began before this process created the tab and lists the window and
-// profile the tab went into. A later snapshot without the tab means it closed or moved.
-function snapshotCoversTab({ inventory, inventoryEpoch: epoch }, tabId, { profileName, windowId, createdEpoch }) {
+// profile the tab went into. A window made for the tab is in no such snapshot, so
+// there the profile alone must be known. A later snapshot without the tab means it
+// closed or moved.
+function snapshotCoversTab(snapshot, tabId, binding) {
+  const { inventory } = snapshot, { profileName, windowId, newWindow } = binding;
   if (inventory.some(window => window.profiles.some(profile => profile.name === profileName && profile.tabs.some(tab => tab.id === tabId)))) return true;
-  return Number.isInteger(createdEpoch) && Number.isInteger(epoch) && epoch < createdEpoch &&
-    inventory.some(window => (!windowId || window.id === windowId) && window.profiles.some(profile => profile.name === profileName));
+  return predatesTab(snapshot, binding) &&
+    inventory.some(window => (newWindow === true || !windowId || window.id === windowId) && window.profiles.some(profile => profile.name === profileName));
+}
+
+// How old a snapshot is as evidence for this bound tab. One that predates the tab
+// counts from the native create, which itself proved the tab: a slow create must not
+// use up the reuse window before the first page call. Reuse never moves that date.
+function snapshotAgeForTab(snapshot, binding) {
+  const { readAt, inventoryAgeMs } = snapshot, { createdAt } = binding;
+  if (!predatesTab(snapshot, binding) || ![createdAt, readAt, inventoryAgeMs].every(Number.isFinite) || createdAt < readAt) return inventoryAgeMs;
+  // The reader's own clock, as of this snapshot.
+  return readAt + inventoryAgeMs - createdAt;
 }
 
 export function createMappedStateReader({ inventory = readInventory, targets = getBrowserTargets, bindings = tabBindings, prune = pruneTabBindings, observe = () => {}, memoryStore, history = createTabHistory(),
   freshSnapshot = () => inventory.freshSnapshot?.(),
-  reuseMs = Number(process.env.DIA_EVALUATE_INVENTORY_REUSE_MS ?? 20_000) } = {}) {
+  reuseMs = Number(process.env.DIA_EVALUATE_INVENTORY_REUSE_MS ?? 60_000) } = {}) {
   let lastMapped, mappingInFlight;
   // Whether a fresh mapping proved every window/profile row and tab of this
   // inventory: the same proof the cached branch below asks of shared reads.
@@ -351,10 +401,11 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
         else {
           const snapshot = freshSnapshot();
           if (snapshot) {
-            if (!Number.isFinite(snapshot.inventoryAgeMs) || snapshot.inventoryAgeMs < 0 || snapshot.inventoryAgeMs > reuseMs) reason = 'too_old';
+            const inventoryAgeMs = snapshotAgeForTab(snapshot, binding);
+            if (!Number.isFinite(inventoryAgeMs) || inventoryAgeMs < 0 || inventoryAgeMs > reuseMs) reason = 'too_old';
             else if (!snapshotCoversTab(snapshot, boundTabId, binding)) reason = 'not_in_snapshot';
             else {
-              reusedInventory = { ...snapshot, inventoryStale: false, inventoryReused: true };
+              reusedInventory = { ...snapshot, inventoryAgeMs, inventoryStale: false, inventoryReused: true };
               reusedBinding = { ...binding };
               reason = 'reused';
             }

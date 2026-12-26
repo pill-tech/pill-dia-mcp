@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { createInventoryReader } from '../src/inventory.js';
-import { inventorySnapshotFile, inventorySnapshot, saveInventorySnapshot, loadInventorySnapshot } from '../src/inventory-snapshot.js';
+import { inventorySnapshotFile, inventorySnapshot, saveInventorySnapshot, loadInventorySnapshot,
+  inventoryTimeoutFile, loadInventoryTimeout, saveInventoryTimeout } from '../src/inventory-snapshot.js';
 import { logContext, safeLine } from '../src/toollog.js';
 
 const inventory = [{ id: 'w', profiles: [{ name: 'Alpha', index: 1, tabs: [
@@ -190,4 +191,70 @@ test('persistence failures never fail live reads and logs contain only safe meta
   assert.ok(lines.some(line => line.name === 'inventory.snapshot' && line.props.outcome === 'invalid_snapshot'));
   const blocked = join(f.file, 'cannot-create');
   assert.equal((await f.reader({ file: blocked })()).inventoryStale, false);
+});
+
+test('the shared timeout record sits beside the snapshot, and no snapshot file means no record', () => {
+  assert.equal(inventoryTimeoutFile('/state/pill-dia-mcp/inventory-last-good.json'), '/state/pill-dia-mcp/inventory-timeout.json');
+  assert.equal(inventoryTimeoutFile(null), null);
+  assert.equal(loadInventoryTimeout(null), null); assert.doesNotThrow(() => saveInventoryTimeout({ timeoutAt: 1, pid: 1 }, null));
+});
+
+test('a timeout record is private, atomic and never regresses', t => {
+  const f = fixture(t), file = inventoryTimeoutFile(f.file);
+  assert.equal(loadInventoryTimeout(file), null);
+  saveInventoryTimeout({ timeoutAt: 20000, pid: 7, url: 'PRIVATE_URL' }, file);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.deepEqual(fs.readdirSync(dirname(file)), ['inventory-timeout.json'], 'no temporary file stays');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), { timeoutAt: 20000, pid: 7 });
+  const inode = fs.statSync(file).ino;
+  for (const timeoutAt of [10000, 20000]) saveInventoryTimeout({ timeoutAt, pid: 8 }, file);
+  assert.equal(fs.statSync(file).ino, inode); assert.deepEqual(loadInventoryTimeout(file), { timeoutAt: 20000, pid: 7 });
+  saveInventoryTimeout({ timeoutAt: 20001, pid: 8 }, file);
+  assert.deepEqual(loadInventoryTimeout(file), { timeoutAt: 20001, pid: 8 });
+});
+
+const badTimeouts = [['partial', '{"timeoutAt":'], ['null', null], ['array', []], ['no pid', { timeoutAt: 1 }], ['text date', { timeoutAt: '1', pid: 1 }],
+  ['negative date', { timeoutAt: -1, pid: 1 }], ['fractional date', { timeoutAt: 1.5, pid: 1 }], ['zero pid', { timeoutAt: 1, pid: 0 }]];
+for (const [name, value] of badTimeouts) test(`an invalid timeout record is ignored and replaced: ${name}`, t => {
+  const f = fixture(t), file = inventoryTimeoutFile(f.file);
+  if (typeof value !== 'string') { saveInventoryTimeout(value, file); assert.equal(fs.existsSync(file), false, 'never written'); }
+  fs.mkdirSync(dirname(file), { recursive: true }); fs.writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value), { mode: 0o600 });
+  assert.equal(loadInventoryTimeout(file), null);
+  saveInventoryTimeout({ timeoutAt: 5, pid: 1 }, file); assert.deepEqual(loadInventoryTimeout(file), { timeoutAt: 5, pid: 1 });
+});
+
+test('a timeout record with broad access, behind a symlink or not a file is refused', t => {
+  const f = fixture(t), file = inventoryTimeoutFile(f.file), other = join(dirname(file), 'other.json');
+  saveInventoryTimeout({ timeoutAt: 5, pid: 1 }, file); fs.chmodSync(file, 0o644);
+  assert.equal(loadInventoryTimeout(file), null);
+  fs.chmodSync(file, 0o600); fs.renameSync(file, other); fs.symlinkSync(other, file);
+  assert.equal(loadInventoryTimeout(file), null);
+  saveInventoryTimeout({ timeoutAt: 9, pid: 1 }, file);
+  assert.equal(fs.lstatSync(file).isSymbolicLink(), false, 'replaced, never written through');
+  assert.equal(JSON.parse(fs.readFileSync(other)).timeoutAt, 5);
+  fs.unlinkSync(file); fs.mkdirSync(file);
+  assert.equal(loadInventoryTimeout(file), null); assert.doesNotThrow(() => saveInventoryTimeout({ timeoutAt: 9, pid: 1 }, file));
+  assert.deepEqual(fs.readdirSync(dirname(file)).sort(), ['inventory-timeout.json', 'other.json'], 'a failed write leaves no temporary file');
+});
+
+test('timeout record logs hold only safe metadata, and a missing record logs nothing', async t => {
+  const f = fixture(t), file = inventoryTimeoutFile(f.file), lines = [];
+  await logContext.run({ write: line => lines.push(safeLine(line)) }, async () => {
+    loadInventoryTimeout(file); assert.deepEqual(lines, []);
+    fs.mkdirSync(dirname(file), { recursive: true }); fs.writeFileSync(file, 'PRIVATE_TITLE', { mode: 0o600 });
+    loadInventoryTimeout(file); saveInventoryTimeout({ timeoutAt: 1, pid: 1 }, join(file, 'cannot-create'));
+  });
+  assert.deepEqual(lines.map(line => line.props.outcome), ['invalid_snapshot', 'read_failed', 'write_failed']);
+  assert.doesNotMatch(JSON.stringify(lines), /PRIVATE_TITLE|inventory-timeout|cannot-create/);
+});
+
+test('a timeout in one process cools down a new process, which answers from the shared snapshot', async t => {
+  const f = fixture(t); await f.reader()(); f.at(20000);
+  await assert.rejects(f.reader({ read: async () => { throw timeout(); } })());
+  const code = `import { createInventoryReader } from './src/inventory.js';
+    let reads = 0; const logs = [];
+    const read = createInventoryReader({ hotMs: 0, file: process.argv[1], now: () => 30000, log: line => logs.push(line), read: async () => { reads++; return []; } });
+    const value = await read({ allowStale: true }); console.log(JSON.stringify({ reads, stale: value.inventoryStale, timeout: value.inventoryTimeout, age: value.inventoryAgeMs, recovery: logs[0].recovery }));`;
+  assert.deepEqual(JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', code, f.file], { encoding: 'utf8' })),
+    { reads: 0, stale: true, timeout: true, age: 20000, recovery: 'stale_cooldown' });
 });
