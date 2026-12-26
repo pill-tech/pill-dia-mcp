@@ -230,7 +230,7 @@ test('8b: dia_cdp sends session-scoped methods with persistSession, captures wit
   createBridge({ logger: () => {}, toolTimeoutMs: 5000, gpuBurst: null, server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) },
     readInventory: async () => ({ inventory: [{ id: '100', profiles: [{ name: 'Alpha', index: 1, tabs: [{ id: '101', url: 'https://example.com/' }] }] }] }),
     windows: { readRegistry: () => [], resolvePendingWindows: async () => ({ registry: [], targets: [] }) },
-    cdp: { getBrowserTargets: async () => [target], getBrowserContexts: async () => [], getVersion: async () => ({}),
+    cdp: { getBrowserTargets: async () => [target], getBrowserContexts: async () => ({ browserContextIds: [], defaultBrowserContextId: 'def' }), getVersion: async () => ({}),
       callTarget: async (_target, method, params, timeoutMs, options) => { sent.push([method, options?.persistSession === true ? 'persist' : options?.useOwnerSession === true ? 'borrow' : 'usual', timeoutMs]); return method === 'Page.captureScreenshot' ? { data: '' } : {}; } } });
   for (const method of ['Emulation.setDeviceMetricsOverride', 'Page.addScriptToEvaluateOnNewDocument', 'Browser.grantPermissions',
     'Page.navigate', 'Page.captureScreenshot', 'Page.printToPDF', 'Page.getLayoutMetrics', 'Runtime.evaluate', 'Input.dispatchMouseEvent', 'Input.dispatchKeyEvent']) {
