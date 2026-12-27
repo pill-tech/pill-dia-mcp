@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { redactText, redactUrlSecrets, redactValue, safeErrorMessage } from "../src/redact.js";
+import { redactNavigationHistory, redactText, redactUrlSecrets, redactValue, safeErrorMessage } from "../src/redact.js";
 
 function oldRedactCards(text) {
   return text.replace(/(?<!\d)\d(?:[ -]*\d){12,18}(?!\d)/g, (match) => {
@@ -611,5 +611,172 @@ test("adversarial text is cut in linear time", () => {
     const text = levels.map(n => `?token${mark(n)}${quote(n)},x`).join("") + "a".repeat(400_000) + levels.reverse().map(quote).join("");
     const best = Math.min(time(text, 1), time(text, 1), time(text, 1));
     assert.ok(best < 1000, `nested ${quote(1)} took ${best} ms for ${text.length} characters`);
+  }
+});
+
+// One history entry, cut. A field left out stays out.
+const cutEntry = entry => redactNavigationHistory({ currentIndex: 0, entries: [entry] }).entries[0];
+const HIDDEN = "[redacted]";
+// Each address is read as a page's own and as the one first opened, which the page then left for another.
+function assertCallback(pairs) {
+  for (const [address, expected] of pairs) {
+    assert.deepEqual(cutEntry({ id: 1, url: address }), { id: 1, url: expected }, address);
+    assert.deepEqual(cutEntry({ id: 1, userTypedURL: address, url: "https://other.test/" }), { id: 1, userTypedURL: expected, url: "https://other.test/" }, address);
+  }
+}
+const assertNoCallback = addresses => assertCallback(addresses.map(address => [address, address]));
+
+test("a history address with an OAuth code and state together is cut on any host and path", () => {
+  assertCallback([
+    ["https://app.test/?code=S3CR3T&state=S3CR3T", `https://app.test/?code=${HIDDEN}&state=${HIDDEN}`],
+    ["https://app.test/done?state=S3CR3T&x=1&CODE=S3CR3T#top", `https://app.test/done?state=${HIDDEN}&x=1&CODE=${HIDDEN}#top`],
+    ["https://app.test/#code=S3CR3T&state=S3CR3T", `https://app.test/#code=${HIDDEN}&state=${HIDDEN}`],
+    ["https://app.test/#/code=S3CR3T&state=S3CR3T", `https://app.test/#/code=${HIDDEN}&state=${HIDDEN}`],
+    ["https://app.test/#!code=S3CR3T&state=S3CR3T", `https://app.test/#!code=${HIDDEN}&state=${HIDDEN}`],
+    ["https://app.test/#/done?code=S3CR3T&state=S3CR3T", `https://app.test/#/done?code=${HIDDEN}&state=${HIDDEN}`],
+    ["https://app.test/?%63ode=S3CR3T&%73tate=S3CR3T", `https://app.test/?%63ode=${HIDDEN}&%73tate=${HIDDEN}`],
+    ["https://app.test/?code=S3CR3T&amp;state=S3CR3T", `https://app.test/?code=${HIDDEN}&amp;state=${HIDDEN}`],
+    ["https://app.test/?code=S3CR3T\\u0026state\\u003dS3CR3T", `https://app.test/?code=${HIDDEN}\\u0026state\\u003d${HIDDEN}`],
+    ["https://app.test/go?next=https%3A%2F%2Fb.test%2Fx%3Fcode%3DS3CR3T%26state%3DS3CR3T%26x%3D1", `https://app.test/go?next=https%3A%2F%2Fb.test%2Fx%3Fcode%3D${HIDDEN}%26state%3D${HIDDEN}%26x%3D1`],
+    ["https://app.test/go?next=%252Fx%253Fcode%253DS3CR3T%2526state%253DS3CR3T", `https://app.test/go?next=%252Fx%253Fcode%253D${HIDDEN}%2526state%253D${HIDDEN}`],
+    [`https://app.test/?code=${HIDDEN}&state=S3CR3T`, `https://app.test/?code=${HIDDEN}&state=${HIDDEN}`],
+  ]);
+});
+
+test("an OAuth verifier or session state marks a history address as a callback by itself", () => {
+  for (const name of ["oauth_verifier", "oauth-verifier", "oauthverifier", "session_state", "session-state", "SessionState"]) {
+    assertCallback([
+      [`https://app.test/?${name}=S3CR3T&x=1`, `https://app.test/?${name}=${HIDDEN}&x=1`],
+      [`https://app.test/?code=S3CR3T&${name}=S3CR3T`, `https://app.test/?code=${HIDDEN}&${name}=${HIDDEN}`],
+      [`https://app.test/?state=S3CR3T&${name}=S3CR3T`, `https://app.test/?state=${HIDDEN}&${name}=${HIDDEN}`],
+    ]);
+  }
+});
+
+test("a loopback host or a callback path marks a history address with a code or state alone", () => {
+  for (const base of ["http://localhost:8080/", "http://LOCALHOST/", "http://localhost./", "http://app.localhost/x", "http://127.0.0.1:51180/", "http://127.8.9.1/x", "http://[::1]:5000/",
+    ...["/oauth/callback", "/oauth/callback.html", "//oauth/callback", "/x//oauth", "/%6fauth/done", "/%256fauth/done", "/a%2Foauth%2Fb", "/callback", "/Callback", "/auth/callback", "/auth", "/auth.html",
+      "/oauth2/cb", "/cb", "/cb.php", "/oidc", "/sso/return", "/api/auth/callback/github", "/oauth2redirect", "/signin-callback", "/%zz/callback"].map(path => `https://app.test${path}`)]) {
+    for (const name of ["code", "state"]) assertCallback([[`${base}?${name}=S3CR3T&x=1`, `${base}?${name}=${HIDDEN}&x=1`], [`${base}#${name}=S3CR3T`, `${base}#${name}=${HIDDEN}`]]);
+  }
+  assertNoCallback(["https://localhost.test/?code=abc", "https://notlocalhost/?code=abc", "https://127.0.0.1.test/?code=abc", "https://app.test/author?code=abc", "https://app.test/authors/x?state=abc",
+    "https://app.test/cbd?code=abc", "https://app.test/x?next=/callback&code=abc", "https://callback.test/x?code=abc"]);
+});
+
+test("a callback value is cut whole, and what is not one is kept", () => {
+  assertCallback([
+    // Whole, not down to the last four digits a card number keeps.
+    ["http://127.0.0.1/callback?code=4111111111111111", `http://127.0.0.1/callback?code=${HIDDEN}`],
+    ["https://app.test/cb?code=4/0Ab%2FS3CR3T.x_y-z~!*$S3CR3T%26S3CR3T=", `https://app.test/cb?code=${HIDDEN}`],
+    ["https://app.test/cb?code=a,S3CR3T;S3CR3T|S3CR3T)S3CR3T&x=1", `https://app.test/cb?code=${HIDDEN}&x=1`],
+    ["https://app.test/cb?code==S3CR3T&x=1", `https://app.test/cb?code==${HIDDEN}&x=1`],
+    ["https://app.test/cb#code='S3CR3T'&x=1", `https://app.test/cb#code='${HIDDEN}'&x=1`],
+    ["https://app.test/cb?code=S3CR3T&iss=https%3A%2F%2Fidp.test&scope=a%20b&state=S3CR3T", `https://app.test/cb?code=${HIDDEN}&iss=https%3A%2F%2Fidp.test&scope=a%20b&state=${HIDDEN}`],
+    ["https://app.test/cb?error=access_denied&error_description=No&state=S3CR3T", `https://app.test/cb?error=access_denied&error_description=No&state=${HIDDEN}`],
+    ["https://app.test/cb?code=&state=S3CR3T", `https://app.test/cb?code=&state=${HIDDEN}`],
+  ]);
+  assertNoCallback(["https://app.test/cb?code=&state=", "https://app.test/cb?code&state", "https://app.test/cb?response_type=code&error=x", "https://app.test/cb?postcode=123&estate=x&statement=y",
+    "https://app.test/code=abc/state=def/callback", "http://localhost/"]);
+});
+
+test("ordinary history addresses keep their code and state", () => {
+  assertNoCallback(["https://github.com/pill-tech/pill/issues?state=open", "https://shop.example/cart?code=SAVE10", "https://example.com/1?private=secret", "https://example.com/cart?code=&state=open",
+    "https://example.com/cart?code=SAVE10&state=", "about:blank", "", "not an address ?code=abc"]);
+  const redirected = { id: 2, userTypedURL: "https://shop.example/promo?code=SAVE10", url: "https://shop.example/checkout", title: "Checkout?code=SAVE10" };
+  assert.deepEqual(cutEntry(redirected), redirected);
+});
+
+test("what a page took out of its own address is cut from the one first opened", () => {
+  const scrubbed = (userTypedURL, url) => cutEntry({ userTypedURL, url }).userTypedURL;
+  for (const [typed, url, expected] of [
+    ["https://app.test/done?code=S3CR3T", "https://app.test/done", `https://app.test/done?code=${HIDDEN}`],
+    ["https://app.test/done?code=S3CR3T", "https://app.test/done?code=", `https://app.test/done?code=${HIDDEN}`],
+    ["https://app.test//done?code=S3CR3T&x=1", "https://app.test/done?x=1", `https://app.test//done?code=${HIDDEN}&x=1`],
+    ["https://app.test/d%6fne#state=S3CR3T", "https://app.test/done", `https://app.test/d%6fne#state=${HIDDEN}`],
+    ["https://app.test:443/%zz?code=S3CR3T", "https://app.test/%zz", `https://app.test:443/%zz?code=${HIDDEN}`],
+  ]) assert.equal(scrubbed(typed, url), expected, typed);
+  for (const [typed, url] of [
+    ["https://app.test/list?state=open", "https://app.test/list?state=open&page=2"],
+    ["https://app.test/list?state=open", "https://app.test/list?state=closed"],
+    ["https://app.test/list?state=open", "https://app.test/other"],
+    ["https://app.test/list?state=open", "http://app.test/list"],
+    ["https://app.test/list?state=open", "https://b.test/list"],
+    ["https://app.test/list?state=open", "https://app.test:8443/list"],
+    ["https://app.test/list?state=open", "chrome-error://chromewebdata/"],
+    ["https://app.test/list?state=open", ""],
+  ]) assert.equal(scrubbed(typed, url), typed, `${typed} ${url}`);
+  // A code and state are a callback whatever the page kept.
+  assert.equal(scrubbed("https://app.test/done?code=S3CR3T&state=S3CR3T", "https://app.test/done?state=x"), `https://app.test/done?code=${HIDDEN}&state=${HIDDEN}`);
+});
+
+test("a history title that is a callback address, or stands by one, is cut", () => {
+  for (const [title, expected] of [
+    ["127.0.0.1:51180/callback?code=S3CR3T", `127.0.0.1:51180/callback?code=${HIDDEN}`],
+    ["127.0.0.1:51180/?code=S3CR3T", `127.0.0.1:51180/?code=${HIDDEN}`],
+    ["localhost:8080/?code=S3CR3T", `localhost:8080/?code=${HIDDEN}`],
+    ["[::1]:8080/?state=S3CR3T", `[::1]:8080/?state=${HIDDEN}`],
+    ["app.test/oauth/callback?code=S3CR3T", `app.test/oauth/callback?code=${HIDDEN}`],
+    ["https://app.test/cb?code=S3CR3T", `https://app.test/cb?code=${HIDDEN}`],
+    ["Signed in ?code=S3CR3T&state=S3CR3T", `Signed in ?code=${HIDDEN}&state=${HIDDEN}`],
+  ]) assert.equal(cutEntry({ title }).title, expected);
+  for (const title of ["shop.example/cart?code=SAVE10", "Issues ?state=open", "Sign in callback", "code=abc state=def", ""]) assert.equal(cutEntry({ title }).title, title);
+  const title = "Loading app.test/done?code=S3CR3T now", cut = `Loading app.test/done?code=${HIDDEN} now`;
+  assert.equal(cutEntry({ title, url: "https://app.test/done" }).title, title);
+  assert.equal(cutEntry({ title, url: "https://app.test/cb?code=S3CR3T" }).title, cut);
+  assert.equal(cutEntry({ title, url: "https://app.test/done", userTypedURL: "https://app.test/done?code=S3CR3T" }).title, cut);
+});
+
+test("a cut history is a copy, and what is no history comes back as it is", () => {
+  const history = { currentIndex: 1, extra: { a: 1 }, entries: [
+    { id: 1, url: "https://app.test/", userTypedURL: "https://app.test/", title: "App", transitionType: "typed" }, null, "x", 7,
+    { id: 2, url: "https://app.test/cb", userTypedURL: "https://app.test/cb?code=S3CR3T", title: "App", transitionType: "link" }, { id: 3, url: null, userTypedURL: 4 }] };
+  const before = structuredClone(history);
+  for (const entry of history.entries) if (entry) Object.freeze(entry);
+  Object.freeze(history.entries); Object.freeze(history);
+  const cut = redactNavigationHistory(history);
+  assert.deepEqual(history, before);
+  before.entries[4].userTypedURL = `https://app.test/cb?code=${HIDDEN}`;
+  assert.deepEqual(cut, before);
+  assert.deepEqual(redactNavigationHistory(cut), cut);
+  for (const other of [undefined, null, "x", 3, {}, { entries: null }, { entries: "x" }, []]) assert.equal(redactNavigationHistory(other), other);
+});
+
+test("callback parameters outside a navigation history are left alone", () => {
+  for (const url of ["http://127.0.0.1:51180/callback?code=from-history", "https://app.test/cb?code=abc&state=def"]) {
+    assertKept([url]);
+    assert.deepEqual(redactValue({ url, userTypedURL: url }), { url, userTypedURL: url });
+  }
+});
+
+test("cutting a history twice changes nothing, over any mix of the pieces it reads", () => {
+  const pieces = ["code=", "state=", "%63ode%3D", "session_state=", "oauth-verifier=", "abc", HIDDEN, "${t}", "$'", '"', "'", "\\", '\\"', "&", "%26", "%2526", "&amp;", "\\u0026", "?", "%3F", "#", "#/", "#!", "=", "%3D",
+    ",", ";", "|", ")", " ", "%", "%25", "/", "//", "cb", "/oauth/", "%6f", "https://a.test/", "http://localhost/", "https%3A%2F%2F", "&state=open", "?code=x"];
+  const hosts = ["https://a.test/x", "https://a.test/cb", "http://127.0.0.1/", "a.test/x", ""];
+  let seed = 0x5eed4321;
+  const next = () => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) >>> 8;
+  const address = () => {
+    let text = hosts[next() % hosts.length];
+    for (let n = next() % 8; n > 0; n--) text += pieces[next() % pieces.length];
+    return text;
+  };
+  for (let i = 0; i < 20_000; i++) {
+    const entry = { userTypedURL: address(), url: address(), title: address() }, once = cutEntry(entry);
+    assert.deepEqual(cutEntry(once), once, JSON.stringify(entry));
+  }
+});
+
+test("an adversarial history is cut in linear time", () => {
+  const pieces = ["?code=", "?code=a", "?code=a,", "?code=,", "&state=a&code=b", "?code=[redacted]", "?code=${t}", '?code="', "?code='a?state=\"", "%3Fstate%3Da", "?state=a%3Fstate%3D", "%3Fcode%3Da%3Fstate%3Db", "%25", "%",
+    "\\", "/", "//", "/oauth", "oaut", "a.", "localhost.", "&amp;", "#/", "#!", "%2F", "127."];
+  // 400 KB each, in and out of a query. Quadratic work would take many seconds.
+  for (const piece of pieces) {
+    const text = piece.repeat(Math.ceil(400_000 / piece.length));
+    for (const base of ["https://a.test/x?state=1&x=", ""]) {
+      const entry = { userTypedURL: base + text, url: "https://a.test/x", title: base + text };
+      const time = () => { const started = performance.now(); cutEntry(entry); return performance.now() - started; };
+      let took = time();
+      if (took >= 1000) took = Math.min(took, time(), time());
+      assert.ok(took < 1000, `${JSON.stringify(base + piece)} took ${took} ms`);
+    }
   }
 });

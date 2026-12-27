@@ -35,7 +35,7 @@ import { CDP_ENDPOINT, CDP_DOWN_HINT, cdpDownError, isCdpDownError, isBrowserCon
 import * as diaDefaults from "./dia.js";
 import * as windowsDefaults from "./windows.js";
 import * as tabsDefaults from "./tabs.js";
-import { redactValue, safeErrorMessage } from "./redact.js";
+import { redactNavigationHistory, redactValue, safeErrorMessage } from "./redact.js";
 import { loadContextMemory, rememberProfileContexts } from "./context-memory.js";
 import { DETAILS, OWNER_FILTERS, pageBytes, pageReuseMs, shapeProfiles, shapeWindows, wantsFull } from "./listing.js";
 import { createFocusIntent, sharedFocusIntent } from "./focus-intent.js";
@@ -1128,7 +1128,8 @@ loggedServer.tool("dia_cdp", "Send an arbitrary Chrome DevTools Protocol command
   if (method !== "Page.captureScreenshot") {
     // Page.navigate keeps callTarget's download and navigation path.
     const options = isSessionScopedCdpMethod(method) ? { persistSession: true } : usesOwnerCdpSession(method) ? { useOwnerSession: true } : undefined;
-    const result = await callTarget(state.target, method, sentParams, undefined, options);
+    const reply = await callTarget(state.target, method, sentParams, undefined, options);
+    const result = method === "Page.getNavigationHistory" ? redactNavigationHistory(reply) : reply;
     return { ...guard.info, profileName, diaTabId: state.tab?.id || null, target: replyTarget(state.target), method, result };
   }
   // Raw captures can allocate beyond-viewport GPU surfaces (#93: +1.35 GiB each);

@@ -15,7 +15,7 @@ function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "dia-url-redaction-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const handlers = new Map();
-  const f = { navigated: [], navigateError: null, closeError: null, evaluated: undefined, cdpResult: undefined, created: 0,
+  const f = { navigated: [], navigateError: null, closeError: null, evaluated: undefined, cdpResult: undefined, history: undefined, created: 0,
     inventory: [{ id: "user", name: "user", activeProfile: "Charlie", activeTabId: "user-tab", profiles: [{ name: "Charlie", index: 1, tabs: [{ id: "user-tab", url: "https://example.test/", title: "Mine" }] }] }],
     targets: [{ type: "page", targetId: "user-target", browserContextId: "context", url: "https://example.test/", title: "Mine" }] };
   const tabsOf = () => f.inventory.flatMap(window => window.profiles.flatMap(profile => profile.tabs));
@@ -60,6 +60,7 @@ function fixture(t) {
       evaluateTarget: async () => ({ result: { value: f.evaluated } }),
       callTarget: async (target, method, params) => {
         if (method === "Page.navigate") return navigate(target, params.url);
+        if (method === "Page.getNavigationHistory" && f.history) return structuredClone(f.history);
         if (method === "Page.getNavigationHistory") return { currentIndex: 0, entries: [{ id: 1, url: f.targets.find(page => page.targetId === target.targetId)?.url, transitionType: "typed" }] };
         if (method === "Runtime.evaluate") return { result: { value: params.expression === "1" ? 1 : true } };
         return f.cdpResult;
@@ -137,4 +138,33 @@ test("failed navigations report the address cut", async t => {
     assert.ok(error?.includes(`Cannot navigate to ${URL_OUT}`), `${tool}: ${error}`);
   }
   assert.ok(f.navigated.length === 5 && f.navigated.every(url => url === URL_IN));
+});
+
+test("a raw navigation history reports an OAuth callback's code and state cut", async t => {
+  const f = fixture(t), { targetId } = await f.open(), target = { profileName: "Charlie", targetId };
+  const ordinary = [
+    { id: 1, url: "https://github.com/pill-tech/pill/issues?state=open", userTypedURL: "https://github.com/pill-tech/pill/issues?state=open", title: "Issues", transitionType: "typed" },
+    { id: 2, url: "https://shop.example/checkout", userTypedURL: "https://shop.example/promo?code=SAVE10", title: "Checkout", transitionType: "typed" }];
+  f.history = { currentIndex: 4, entries: [...ordinary,
+    { id: 3, url: "http://127.0.0.1:51180/callback", userTypedURL: `http://127.0.0.1:51180//callback?code=${SECRET}&state=${SECRET}`, title: "Signed in", transitionType: "typed" },
+    { id: 4, url: `http://127.0.0.1:51180/callback?code=${SECRET}`, userTypedURL: `http://127.0.0.1:51180/callback?code=${SECRET}`, title: `127.0.0.1:51180/callback?code=${SECRET}`, transitionType: "link" },
+    { id: 5, url: "https://app.test/cb", userTypedURL: `https://user:${SECRET}@app.test/cb?code=4111111111111111&scope=email#access_token=${SECRET}`, title: "App", transitionType: "link" }] };
+  const reply = await f.run("dia_cdp", { ...target, method: "Page.getNavigationHistory", params: {} });
+  assert.equal(reply.method, "Page.getNavigationHistory");
+  assert.deepEqual(reply.result, { currentIndex: 4, entries: [...ordinary,
+    { ...f.history.entries[2], userTypedURL: "http://127.0.0.1:51180//callback?code=[redacted]&state=[redacted]" },
+    { ...f.history.entries[3], url: "http://127.0.0.1:51180/callback?code=[redacted]", userTypedURL: "http://127.0.0.1:51180/callback?code=[redacted]", title: "127.0.0.1:51180/callback?code=[redacted]" },
+    { ...f.history.entries[4], userTypedURL: "https://[redacted]@app.test/cb?code=[redacted]&scope=email#access_token=[redacted]" }] });
+});
+
+test("only a raw navigation history cuts a callback: a failed page's address and other commands keep it", async t => {
+  const f = fixture(t), { targetId } = await f.open(), target = { profileName: "Charlie", targetId };
+  const url = "http://127.0.0.1:51180/callback?code=from-history";
+  f.history = { currentIndex: 0, entries: [{ id: 1, url, userTypedURL: url, title: "127.0.0.1", transitionType: "typed" }] };
+  f.evaluated = { url: "chrome-error://chromewebdata/", title: "127.0.0.1", readyState: "complete", text: "refused" };
+  const state = await f.run("dia_page_state", target);
+  assert.equal(state.result.url, url); assert.equal(state.result.isErrorPage, true);
+  f.cdpResult = { entries: [{ url }] };
+  assert.deepEqual((await f.run("dia_cdp", { ...target, method: "DOM.getDocument", params: {} })).result, f.cdpResult);
+  assert.equal((await f.run("dia_cdp", { ...target, method: "Page.getNavigationHistory", params: {} })).result.entries[0].url, "http://127.0.0.1:51180/callback?code=[redacted]");
 });

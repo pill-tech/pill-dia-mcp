@@ -284,7 +284,8 @@ function ampersandEnd(text, at) {
   return at;
 }
 
-function redactParams(text) {
+// Cuts the spans `spanAt(text, at, name, inQuery, level)` picks from the values of the parameters in `text`.
+function cutParams(text, spanAt) {
   if (!ASSIGNMENT.test(text)) return text;
   let out = "", kept = 0, nameAt = 0, escaped = false, inQuery = false, inRoute = false, depth = 0;
   for (let at = 0, next; at < text.length; at = next) {
@@ -294,7 +295,7 @@ function redactParams(text) {
     const code = unitCode, own = unitDepth;
     if (code === 61 && nameAt < at) {
       const name = escaped ? decode(text, nameAt, at) : text.slice(nameAt, at);
-      const span = secretSpan(text, next, name, inQuery, Math.max(depth, own));
+      const span = spanAt(text, next, name, inQuery, Math.max(depth, own));
       if (span) {
         out += text.slice(kept, span[0]) + HIDDEN;
         kept = next = span[1];
@@ -311,6 +312,8 @@ function redactParams(text) {
   }
   return kept ? out + text.slice(kept) : text;
 }
+
+const redactParams = text => cutParams(text, secretSpan);
 
 // Everything before the last @ of an address's authority, as a URL parser reads it. An @ further on is an email.
 function redactUserinfo(text) {
@@ -340,6 +343,85 @@ export function redactUrlSecrets(text) {
   const said = redactUserinfo(text);
   const cut = redactParams(redactParams(said).replace(DOWNLOAD_LINK, `$1${HIDDEN}`));
   return cut === said ? said : redactUserinfo(cut);
+}
+
+// An OAuth sign-in comes back as `?code=...&state=...`. A page can take that out of its address with replaceState, but
+// Chromium keeps what was first opened in a history entry's userTypedURL, which no page can clear. `code` and `state`
+// are everyday names too (?state=open, ?code=SAVE10), so they are cut only from a navigation history, and there only
+// where something marks the address as a callback.
+const OAUTH_CALLBACK_PARAM = /^(?:code|state|oauth[_-]?verifier|session[_-]?state)$/;
+const CALLBACK_SEGMENT = /^(?:oauth2?|oidc|auth|sso|cb|callback)(?:\.[a-z0-9]+)?$|oauth|callback/i;
+const LOOPBACK_HOST = /^(?:(?:.+\.)?localhost|127(?:\.\d{1,3}){3}|\[::1\])\.?$/i;
+
+// `text` with its callback parameters cut, and the names of those holding a value, cut already or not.
+function cutCallbackParams(text) {
+  const names = new Set();
+  const cut = cutParams(text, (from, at, param, inQuery, level) => {
+    param = param.toLowerCase();
+    if (!inQuery || !OAUTH_CALLBACK_PARAM.test(param)) return null;
+    const name = param.replace(/[_-]/g, "");
+    readUnit(from, at);
+    const start = at < from.length && unitCode === 61 && unitDepth <= level ? unitEnd : at;
+    const quoted = start === at ? quotedSpan(from, start, level) : null;
+    if (quoted) { names.add(name); return quoted; }
+    LEFT_VALUE.lastIndex = start;
+    const rest = LEFT_VALUE.test(from) ? LEFT_VALUE.lastIndex : start;
+    // The server picks these values, so one may hold a comma or a bracket.
+    const end = valueEnd(from, rest, level, CLOSING);
+    if (end > start) names.add(name);
+    return end === rest ? null : [start, end];
+  });
+  return { cut, names };
+}
+
+// The address `text` is, or null. Chromium titles an untitled page with its address less the scheme, and
+// `localhost:8080/` alone would parse as a scheme.
+function parseAddress(text) {
+  if (/\s/.test(text)) return null;
+  for (const address of /^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? [text] : [`https://${text}`, text]) {
+    try { return new URL(address); } catch (_) { /* Not an address written this way. */ }
+  }
+  return null;
+}
+
+const plainPath = url => decode(url.pathname, 0, url.pathname.length).replace(/\/{2,}/g, "/");
+
+function isCallback(text, names) {
+  if (names.has("code") && names.has("state")) return true;
+  if (names.has("oauthverifier") || names.has("sessionstate")) return true;
+  const url = names.size ? parseAddress(text) : null;
+  return !!url && (LOOPBACK_HOST.test(url.hostname) || plainPath(url).split("/").some(segment => CALLBACK_SEGMENT.test(segment)));
+}
+
+// Whether the page at `current` took the callback parameter out of the address `typed` it was opened at. There is one in
+// `names`: any two are a callback already.
+function isScrubbed(typed, names, current) {
+  const kept = cutCallbackParams(current).names;
+  if ([...names].every(name => kept.has(name))) return false;
+  const from = parseAddress(typed), to = parseAddress(current);
+  return !!from && !!to && from.protocol === to.protocol && from.host === to.host && plainPath(from) === plainPath(to);
+}
+
+function redactCallback(text, current) {
+  const { cut, names } = cutCallbackParams(text);
+  return isCallback(text, names) || (typeof current === "string" && isScrubbed(text, names, current)) ? cut : text;
+}
+
+function redactHistoryEntry(entry) {
+  if (!entry || typeof entry !== "object") return entry;
+  const { userTypedURL: typed, url, title } = entry, out = { ...entry };
+  if (typeof typed === "string") out.userTypedURL = redactCallback(typed, url);
+  if (typeof url === "string") out.url = redactCallback(url);
+  if (typeof title === "string") {
+    out.title = out.userTypedURL !== typed || out.url !== url ? cutCallbackParams(title).cut : redactCallback(title);
+  }
+  return out;
+}
+
+// A copy of a Page.getNavigationHistory result with the OAuth callback parameters in its entries cut.
+export function redactNavigationHistory(result) {
+  if (!result || typeof result !== "object" || !Array.isArray(result.entries)) return result;
+  return { ...result, entries: result.entries.map(redactHistoryEntry) };
 }
 
 export const isSecretParam = name => PREVIEW_PARAM.test(name.toLowerCase()) || SECRET_PARAM.test(name.toLowerCase());
