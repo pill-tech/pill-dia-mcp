@@ -1,7 +1,7 @@
 // Browser.* works on the whole browser from any tab, and its window commands act on
 // whichever window a small, guessable integer names. dia_cdp allows a fixed list, and lets
-// the window commands name only the selected tab's own window. Tracing.*, SystemInfo.* and
-// some of Memory.* reach every profile too, and are refused outright.
+// the window commands name only the selected tab's own window. Tracing.*, SystemInfo.*,
+// Tethering.*, PWA.* and some of Memory.* reach further than the tab too, and are refused outright.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BROWSER_CONTEXT_SCOPED_METHODS, BROWSER_WINDOW_SCOPED_METHODS, invalidCdpWindowIdError, isBrowserWindowScopedCdpMethod, isStaleCdpError, mismatchedCdpContextError, mismatchedCdpTargetError,
@@ -24,11 +24,14 @@ const TRACING = /records the whole browser.*Performance\.getMetrics/, SYSTEM = /
 for (const [domain, hint, names] of [
   ['Tracing', TRACING, ['start', 'end', 'clone', 'flush', 'getCategories', 'getTrackEventDescriptor', 'recordClockSyncMarker', 'requestMemoryDump', 'futureCommand']],
   ['SystemInfo', SYSTEM, ['getInfo', 'getProcessInfo', 'getFeatureState', 'futureCommand']],
-  ['Memory', PRESSURE, ['simulatePressureNotification', 'setPressureNotificationsSuppressed']], ['Memory', /profiles the browser process.*Memory\.getAllTimeSamplingProfile/, ['getBrowserSamplingProfile']]
+  ['Memory', PRESSURE, ['simulatePressureNotification', 'setPressureNotificationsSuppressed']], ['Memory', /profiles the browser process.*Memory\.getAllTimeSamplingProfile/, ['getBrowserSamplingProfile']],
+  ['Memory', /leaves the tab unresponsive.*Memory\.getDOMCounters/, ['prepareForLeakDetection']],
+  ['Tethering', /opens network ports on this Mac/, ['bind', 'unbind', 'futureCommand']],
+  ['PWA', /web apps on this Mac.*Open the app's address with dia_tab_create/, ['getOsAppState', 'install', 'uninstall', 'launch', 'launchFilesInApp', 'openCurrentPageInApp', 'changeAppUserSettings', 'futureCommand']]
 ]) for (const name of names) REFUSED.set(`${domain}.${name}`, hint);
-// Chromium 159 and 161 keep these in the tab's own page or profile, or do not offer them on a tab.
+// Chromium 159 and 161 keep these in the tab's own page or profile.
 const ISOLATED = ['Memory.getDOMCounters', 'Memory.startSampling', 'Memory.stopSampling', 'Memory.getSamplingProfile', 'Memory.getAllTimeSamplingProfile', 'Memory.forciblyPurgeJavaScriptMemory',
-  'ServiceWorker.enable', 'ServiceWorker.unregister', 'ServiceWorker.stopAllWorkers', 'Performance.getMetrics', 'HeapProfiler.collectGarbage', 'PWA.getOsAppState', 'Tethering.bind', 'Tracings.start'];
+  'ServiceWorker.enable', 'ServiceWorker.unregister', 'ServiceWorker.stopAllWorkers', 'Performance.getMetrics', 'HeapProfiler.collectGarbage', 'Tracings.start', 'PWAs.install', 'Tetherings.bind', 'Memory.getDOMCountersForLeakDetection'];
 const MALFORMED = [undefined, null, String(OWN), OWN + 0.5, NaN, Infinity, -Infinity, 2 ** 53, true, false, [OWN], { windowId: OWN }, ''];
 const PROFILES = ['Alpha', 'Navigation', 'Modal Labs', 'WebSocket', 'tab not found', 'deadline', 'ECONNREFUSED', 'fetch failed', 'Unable to open'];
 const refusal = error => error?.tag === 'cdp_method_refused' && error.errorClass === 'cdp_method_refused';
@@ -37,7 +40,9 @@ const noIds = (text, label) => assert.ok(!/734002\d/.test(text), `${label}: no w
 // The tab is bound, as one this session opened is, so guardNavigation reads its history.
 // With outside, something else has navigated it, and only acknowledgeNavigation: 2 lets a
 // call act. log is the order of what the call did. The schema is not applied to params.
-function bridge({ profileName = 'Alpha', ownWindow = { windowId: OWN, bounds: {} }, outside = false } = {}) {
+function bridge(options = {}) {
+  const { profileName = 'Alpha', outside = false } = options;
+  const ownWindow = 'ownWindow' in options ? options.ownWindow : { windowId: OWN, bounds: {} }; // An undefined one is kept.
   const handlers = new Map(), sent = [], lines = [], log = [];
   const entries = [{ id: 1, url: 'https://example.com/', transitionType: 'link' }, ...(outside ? [{ id: 2, url: 'https://example.com/out', transitionType: 'typed' }] : [])];
   const binding = { tabId: '101', profileName, targetId: TARGET, browserContextId: CONTEXT, windowId: '100', nav: { entryId: 1, index: 0, entryIds: [1] },
@@ -109,7 +114,7 @@ test('another window\'s id is refused before the page or contexts are read, own 
 test('a window that cannot be told is refused, and a failed window read sends nothing', async () => {
   for (const method of WINDOW) {
     for (const ownWindow of [undefined, null, {}, [], { windowId: null }, { windowId: String(OWN) }, { windowId: OWN + 0.5 }, { windowId: NaN }, String(OWN), NaN])
-      await refuses(bridge({ ownWindow: ownWindow === undefined ? null : ownWindow }), method, { windowId: OWN }, /does not match the window of the selected tab/);
+      await refuses(bridge({ ownWindow }), method, { windowId: OWN }, /does not match the window of the selected tab/);
     await refuses(bridge({ ownWindow: new Error('window read failed') }), method, { windowId: OWN }, /^window read failed$/);
   }
 });

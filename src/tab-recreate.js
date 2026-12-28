@@ -101,6 +101,8 @@ export async function recreateTab(args, { targets, inventory, readRegistry, clas
       setLogTarget({ targetId: replacement.targetId });
       await phase('check', () => check(replacement));
     } catch (error) {
+      // A refused address is not a failed page: the caller and the log need its reason.
+      if (error?.tag === 'cdp_method_refused') throw Object.assign(new Error(`${error.message} Old tab kept (${old.targetId}).`, { cause: error }), { tag: error.tag, errorClass: error.errorClass });
       throw new Error(`Replacement tab failed; old tab kept (${old.targetId}).${replacement ? ` New target: ${replacement.targetId}, window: ${replacement.windowId}.` : ''}`, { cause: error });
     }
     const result = { oldTargetId: old.targetId, oldWindowId: entry.windowId, newTabId: replacement.tabId,

@@ -350,7 +350,9 @@ const refusedCdpError = (method, message) => Object.assign(new Error(`dia_cdp re
 // checks of the dia_tab_* and dia_window_* tools. All of it is refused, future commands too.
 // So is Tracing.*: a tab's trace holds the addresses and titles of other profiles' tabs, and
 // Chromium runs one trace at a time, so it also blocks this server's own GPU capture.
-// SystemInfo.* and the listed Memory.* commands read or change what every profile shares.
+// SystemInfo.* and most of the listed Memory.* commands read or change what every profile
+// shares, Tethering.* and PWA.* what the whole Mac does. Memory.prepareForLeakDetection
+// leaves the tab itself unresponsive.
 const PROFILE_COOKIE_METHODS = new Set(['Storage.getCookies', 'Storage.setCookies', 'Storage.clearCookies']);
 const TARGET_HINTS = new Map([
   ['Target.createTarget', 'Chromium can open the new tab in the last used profile instead of the selected tab\'s, and newer versions reject browserContextId here. Use dia_tab_create or dia_window_create.'],
@@ -361,9 +363,12 @@ const TARGET_HINTS = new Map([
 const TARGET_HINT = 'Target.* commands act on the whole browser, across profiles, or need an event stream, so they are refused to keep profiles isolated and window ownership intact. Use dia_profiles, dia_windows, dia_page_state, or the dia_tab_* and dia_window_* tools.';
 const TRACING_HINT = 'it records the whole browser, other profiles\' addresses and titles included, and blocks every other trace until it ends. To measure one page, use Performance.enable and Performance.getMetrics, or performance.* in dia_evaluate.';
 const SYSTEM_INFO_HINT = 'it describes the browser and this Mac, not the selected tab. Use dia_profiles, dia_windows or dia_page_state.';
+const TETHERING_HINT = 'it opens network ports on this Mac, outside the selected tab. Run a local server or tunnel outside Dia instead.';
+const PWA_HINT = 'it installs, opens or removes web apps on this Mac, outside the selected tab. Open the app\'s address with dia_tab_create or dia_window_create instead.';
 const PRESSURE_HINT = 'it applies to processes every profile shares. Use HeapProfiler.collectGarbage to free the selected page\'s memory.';
-const SHARED_MEMORY_HINTS = new Map([
+const REFUSED_MEMORY_HINTS = new Map([
   ['Memory.simulatePressureNotification', PRESSURE_HINT], ['Memory.setPressureNotificationsSuppressed', PRESSURE_HINT],
+  ['Memory.prepareForLeakDetection', 'it leaves the tab unresponsive. To look for leaks, use HeapProfiler.collectGarbage and then Memory.getDOMCounters.'],
   ['Memory.getBrowserSamplingProfile', 'it profiles the browser process every profile shares. Use Memory.getAllTimeSamplingProfile for the selected page.']
 ]);
 export function refusedCdpMethodError(method) {
@@ -376,7 +381,9 @@ export function refusedCdpMethodError(method) {
   if (method.startsWith('Browser.') && !ALLOWED_BROWSER_METHODS.has(method)) return refused(BROWSER_HINTS.get(method) || BROWSER_HINT);
   if (method.startsWith('Tracing.')) return refused(TRACING_HINT);
   if (method.startsWith('SystemInfo.')) return refused(SYSTEM_INFO_HINT);
-  if (SHARED_MEMORY_HINTS.has(method)) return refused(SHARED_MEMORY_HINTS.get(method));
+  if (method.startsWith('Tethering.')) return refused(TETHERING_HINT);
+  if (method.startsWith('PWA.')) return refused(PWA_HINT);
+  if (REFUSED_MEMORY_HINTS.has(method)) return refused(REFUSED_MEMORY_HINTS.get(method));
   if (!method.startsWith('Fetch.') && method !== 'Network.setRequestInterception' && method !== 'Security.setOverrideCertificateErrors') return null;
   return refused('it sends one command and returns its reply, with no event stream to answer paused requests or certificate errors, so the tab would stall. To block requests use Network.setBlockedURLs, to add headers Network.setExtraHTTPHeaders, and to accept bad certificates Security.setIgnoreCertificateErrors.');
 }
@@ -435,7 +442,7 @@ export function mismatchedCdpTargetError(method, params, target, { profileName }
 }
 
 // Window ids are small integers that are easy to guess, so a window-scoped command must name
-// the selected tab's own. The shape is checked before anything is looked up.
+// the selected tab's own. The shape is checked before the tab's window is looked up.
 export function invalidCdpWindowIdError(method, params) {
   if (!isBrowserWindowScopedCdpMethod(method) || Number.isSafeInteger(params?.windowId)) return null;
   return refusedCdpError(method, 'params.windowId must be the integer windowId of the selected tab (from Browser.getWindowForTarget).');
@@ -452,25 +459,41 @@ export function mismatchedCdpWindowError(method, params, ownWindow, { profileNam
 }
 
 // Dia's debugging endpoint lists and controls the tabs of every profile, and a page opened
-// from it could read and use it. No tool may take a tab there. URL() has already turned the
-// other spellings of an IPv4 address (2130706433, 0x7f.1, 127.1) into the dotted one.
+// from it could read and use it. Chromium's own inspect page does the same with a click, for
+// any port a person has added there. No tool may take a tab to either. URL() has already
+// turned the other spellings of an IPv4 address (2130706433, 0x7f.1, 127.1) into the dotted one.
 const LOOPBACK_HOST = /^(?:127(?:\.\d+){3}|0\.0\.0\.0|(?:.+\.)?localhost|\[::1?\]|\[::ffff:(?:7f[0-9a-f]{2}:[0-9a-f]{1,4}|0:0)\])$/;
+const VIEW_SOURCE_DEPTH = 8; // Chromium shows a blank page from the second level on.
 function hostAndPort(url) {
   return { host: url.hostname.toLowerCase().replace(/\.+$/, ''), port: Number(url.port) || (['https:', 'wss:'].includes(url.protocol) ? 443 : 80) };
 }
 export function refusedNavigationUrlError(url, { endpoint = DEFAULT_CDP_ENDPOINT, tool = 'dia_navigate' } = {}) {
   if (typeof url !== 'string') return null;
+  // Never quotes the address: its path and query are the caller's.
+  const refused = message => Object.assign(new Error(`${tool} refuses this address: ${message}`), { tag: 'cdp_method_refused', errorClass: 'cdp_method_refused' });
+  // As URL parsers do: leading spaces and control characters, and any tab or newline, do not count.
+  const trimmed = text => text.replace(/^[\0-\x20]+/, '');
+  let address = trimmed(url.replace(/[\t\n\r]/g, ''));
+  for (let depth = 0; /^view-source:/i.test(address); depth++) {
+    if (depth === VIEW_SOURCE_DEPTH) return refused('it has too many view-source: prefixes.');
+    address = trimmed(address.slice('view-source:'.length));
+  }
+  // Chromium reads the host of a chrome: address by the rules of http: ones, and drops the user
+  // and the port, even an invalid one: chrome:inspect and chrome://x@%69nspect:99999 are the
+  // inspect page too. URL() does neither, so it is given the host alone, as an http: one.
+  const internal = address.match(/^(?:chrome|dia):[\\/]*([^\\/?#]*)/i)?.[1];
   let page, own;
-  try {
-    page = new URL(url);
-    while (page.protocol === 'view-source:') page = new URL(page.href.slice('view-source:'.length));
-  } catch { return null; } // Chromium loads no invalid URL either.
+  try { page = new URL(internal === undefined ? address : `http://${internal.slice(internal.lastIndexOf('@') + 1).split(':', 1)[0]}`); }
+  catch { return null; } // Chromium loads no invalid URL either.
+  const asked = hostAndPort(page);
+  if (internal !== undefined) return asked.host === 'inspect' ? refused('it is the browser\'s inspect page, which lists and controls the tabs of every profile. Use dia_profiles, dia_windows or dia_page_state to read tabs.') : null;
   if (!['http:', 'https:', 'ws:', 'wss:'].includes(page.protocol)) return null;
   try { own = new URL(endpoint); } catch { own = new URL(`http://127.0.0.1:${CDP_PORT}`); }
-  const asked = hostAndPort(page), debug = hostAndPort(own);
-  if (asked.port !== debug.port || (asked.host !== debug.host && !(LOOPBACK_HOST.test(debug.host) && LOOPBACK_HOST.test(asked.host)))) return null;
-  // Never quotes the address: its path and query are the caller's.
-  return Object.assign(new Error(`${tool} refuses this address: it is Dia's own debugging endpoint, which lists and controls the tabs of every profile. Use dia_profiles, dia_windows or dia_page_state to read tabs; other local ports are fine.`), { tag: 'cdp_method_refused', errorClass: 'cdp_method_refused' });
+  const debug = hostAndPort(own);
+  // Dia itself resolves the address, and bin/dia-ensure-debug starts it on loopback at
+  // CDP_PORT, so loopback is refused there too when the endpoint is set to another address.
+  if (!(asked.port === debug.port && asked.host === debug.host) && !(LOOPBACK_HOST.test(asked.host) && [debug.port, CDP_PORT].includes(asked.port))) return null;
+  return refused('it is Dia\'s own debugging endpoint, which lists and controls the tabs of every profile. Use dia_profiles, dia_windows or dia_page_state to read tabs; other local ports are fine.');
 }
 
 // The params to send for a command of the selected tab, given the reply of
@@ -1660,6 +1683,8 @@ export async function attachToTarget(target) {
 }
 
 export async function createTarget({ browserContextId, url }) {
+  const refused = refusedNavigationUrlError(url, { tool: 'dia_tab_create' });
+  if (refused) throw refused;
   const socket = await openBrowserSocket();
   try {
     return await cdpCall(socket, "Target.createTarget", {
@@ -1677,6 +1702,8 @@ export async function createTarget({ browserContextId, url }) {
 // A new top-level window in Dia's default browser context. Chromium opens it behind the
 // current window and does not activate Dia (verified on Dia 1.50 / Chrome 156).
 export async function createWindowTarget(url) {
+  const refused = refusedNavigationUrlError(url, { tool: 'dia_window_create' });
+  if (refused) throw refused;
   let socket;
   try { socket = await openBrowserSocket(); }
   catch (error) { throw new CdpCommandNotSentError("Target.createTarget", error); }
