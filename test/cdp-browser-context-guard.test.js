@@ -16,17 +16,26 @@ const OWN = 'A'.repeat(32), DEFAULT = 'D'.repeat(32), OTHER = 'B'.repeat(32), CR
 const regular = { browserContextIds: [CREATED], defaultBrowserContextId: DEFAULT };
 const refusal = error => error.tag === 'cdp_method_refused' && error.errorClass === 'cdp_method_refused';
 
-function bridge({ contextId = OWN, contexts = regular, profileName = 'Alpha' } = {}) {
+// The tab is bound, as one this session opened is, so guardNavigation reads its history.
+// With outside, something else has navigated it, and only acknowledgeNavigation: 2 lets a call act.
+function bridge({ contextId = OWN, contexts = regular, profileName = 'Alpha', outside = false } = {}) {
   const handlers = new Map(), sent = [], lines = [];
-  let contextReads = 0, lookups = 0;
+  let contextReads = 0, lookups = 0, historyReads = 0;
+  const entries = [{ id: 1, url: 'https://example.com/', transitionType: 'link' }, ...(outside ? [{ id: 2, url: 'https://example.com/out', transitionType: 'typed' }] : [])];
+  const binding = { tabId: '101', profileName, targetId: 'abc', browserContextId: contextId || 'default', windowId: '100', nav: { entryId: 1, index: 0, entryIds: [1] },
+    ...(outside ? { pendingNavigation: { state: { entryId: 2, index: 1, entryIds: [1, 2] }, change: { kind: 'outside', entryId: 2, transitionType: 'typed' } } } : {}) };
   const target = { type: 'page', targetId: 'abc', ...(contextId === undefined || contextId === null ? {} : { browserContextId: contextId }), url: 'https://example.com/', webSocketDebuggerUrl: 'ws://example.test/' };
   createBridge({ logger: value => lines.push(safeLine(value, new Date())), toolTimeoutMs: 5000, gpuBurst: null, server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) },
     readInventory: async () => { lookups++; return { inventory: [{ id: '100', profiles: [{ name: profileName, index: 1, tabs: [{ id: '101', url: 'https://example.com/' }] }] }] }; },
     windows: { readRegistry: () => [], resolvePendingWindows: async () => ({ registry: [], targets: [] }) },
+    tabs: { tabBindings: new Map([['101', binding]]) },
     cdp: { getBrowserTargets: async () => { lookups++; return [target]; }, getVersion: async () => ({}),
       getBrowserContexts: async () => { contextReads++; if (contexts instanceof Error) throw contexts; return contexts; },
-      callTarget: async (_target, method, params, _timeoutMs, options) => { sent.push({ method, params, options }); return method === 'Page.captureScreenshot' ? { data: '' } : {}; } } });
-  return { sent, lines, contextReads: () => contextReads, lookups: () => lookups, call: (method, params = {}) => handlers.get('dia_cdp')({ profileName, tabId: '101', method, params }) };
+      callTarget: async (_target, method, params, _timeoutMs, options) => {
+        if (method === 'Page.getNavigationHistory') { historyReads++; return { currentIndex: entries.length - 1, entries }; }
+        sent.push({ method, params, options }); return method === 'Page.captureScreenshot' ? { data: '' } : {}; } } });
+  return { sent, lines, contextReads: () => contextReads, lookups: () => lookups, historyReads: () => historyReads, binding,
+    call: (method, params = {}, acknowledgeNavigation) => handlers.get('dia_cdp')({ profileName, tabId: '101', method, params, acknowledgeNavigation }) };
 }
 async function refuses(b, method, params, pattern) {
   const result = await b.call(method, params), label = `${method} ${JSON.stringify(params)}`;
@@ -56,7 +65,7 @@ test('Storage cookie commands and Target.createTarget are refused on every tab, 
     const b = bridge({ contextId });
     await refuses(b, method, params, method === 'Target.createTarget' ? /Use dia_tab_create or dia_window_create/
       : /default profile.*Network\.getAllCookies, Network\.setCookies, Network\.setCookie, Network\.deleteCookies or Network\.clearBrowserCookies/);
-    assert.equal(b.lookups(), 0, method); assert.equal(b.contextReads(), 0, method);
+    assert.equal(b.lookups(), 0, method); assert.equal(b.contextReads(), 0, method); assert.equal(b.historyReads(), 0, method);
   }
   for (const method of REFUSED) assert.ok(refusal(refusedCdpMethodError(method)), method);
 });
@@ -65,7 +74,7 @@ test('a browserContextId of another profile is refused for any method, before co
   for (const method of [...SCOPED, ...UNSCOPED, 'Browser.getWindowForTarget', 'Page.navigate', 'Page.captureScreenshot']) for (const other of [OTHER, DEFAULT, CREATED, OWN.toLowerCase(), ` ${OWN}`, 'default']) {
     const b = bridge();
     await refuses(b, method, { browserContextId: other }, /does not match the profile of the selected tab \(Alpha\)/);
-    assert.equal(b.contextReads(), 0, method);
+    assert.equal(b.contextReads(), 0, method); assert.equal(b.historyReads(), 0, method);
   }
 });
 
@@ -73,7 +82,23 @@ test('a blank or non-string browserContextId is refused', async () => {
   for (const method of ['Browser.grantPermissions', 'Network.getAllCookies', 'Browser.getWindowForTarget']) for (const bad of ['', '   ', null, 123, false, [OWN], { id: OWN }]) {
     const b = bridge({ contextId: DEFAULT });
     await refuses(b, method, { browserContextId: bad }, /must be a non-empty string/);
-    assert.equal(b.contextReads(), 0);
+    assert.equal(b.contextReads(), 0); assert.equal(b.historyReads(), 0);
+  }
+});
+
+test('a refused call leaves an outside navigation unacknowledged; a permitted one acknowledges it', async () => {
+  for (const [method, params] of [['Storage.getCookies', {}], ...['Browser.grantPermissions', 'Network.getAllCookies', 'Page.navigate'].flatMap(method => [[method, { browserContextId: OTHER }], [method, { browserContextId: '' }]])]) {
+    const b = bridge({ contextId: DEFAULT, outside: true }), result = await b.call(method, params, 2);
+    assert.equal(result.isError, true, method);
+    assert.ok(b.binding.pendingNavigation, `${method}: still pending`);
+    assert.equal(b.historyReads(), 0, method); assert.deepEqual(b.sent, [], method);
+  }
+  for (const method of ['Browser.grantPermissions', 'Network.getAllCookies']) {
+    const b = bridge({ contextId: DEFAULT, outside: true });
+    assert.match((await b.call(method, { browserContextId: DEFAULT })).content[0].text, /navigated this tab/, method); assert.deepEqual(b.sent, [], method);
+    assert.ok(!(await b.call(method, { browserContextId: DEFAULT }, 2)).isError, method);
+    assert.equal(b.binding.pendingNavigation, undefined, method);
+    assert.equal(b.historyReads(), 2, method); assert.equal(b.sent.length, 1, method);
   }
 });
 
@@ -128,6 +153,7 @@ test('other methods are sent as given and never read contexts', async () => {
     const b = bridge(), params = { probe: 1 };
     assert.ok(!(await b.call(method, params)).isError, method);
     assert.equal(b.sent.length, 1); assert.equal(b.sent[0].params, params, 'the same object');
+    assert.equal(b.historyReads(), 1, `${method}: navigation history read`);
     assert.equal(b.contextReads(), 0);
     assert.equal(resolveScopedCdpParams(method, params, {}, null), params);
   }

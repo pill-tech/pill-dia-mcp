@@ -55,7 +55,8 @@ export const preloadSocketTransport = () => import("ws");
 // single retry with freshly resolved targets cannot run a side effect twice.
 export function isStaleCdpError(error) {
   // A session closed on purpose (tab closed, MCP session ended, server exit) must
-  // never be reopened by a retry.
+  // never be reopened by a retry. A refusal is final, whatever method or profile name it quotes.
+  if (error?.tag === 'cdp_method_refused') return false;
   if (error?.scriptDispatched || error?.tag === 'evaluate_pending' || error?.tag === 'session_closed') return false;
   const text = String(error?.message || error);
   return /Unable to open|Timed out opening|socket closed before open|socket not open|ECONNREFUSED|ECONNRESET|fetch failed|has no WebSocket debugger URL|Unknown CDP page target/i.test(text);
@@ -347,6 +348,9 @@ const refusedCdpError = (method, message) => Object.assign(new Error(`dia_cdp re
 // connection rejects one. Target.* works on the whole browser, whichever tab it is sent to:
 // it lists, opens, attaches to and closes tabs of every profile, past the window ownership
 // checks of the dia_tab_* and dia_window_* tools. All of it is refused, future commands too.
+// So is Tracing.*: a tab's trace holds the addresses and titles of other profiles' tabs, and
+// Chromium runs one trace at a time, so it also blocks this server's own GPU capture.
+// SystemInfo.* and the listed Memory.* commands read or change what every profile shares.
 const PROFILE_COOKIE_METHODS = new Set(['Storage.getCookies', 'Storage.setCookies', 'Storage.clearCookies']);
 const TARGET_HINTS = new Map([
   ['Target.createTarget', 'Chromium can open the new tab in the last used profile instead of the selected tab\'s, and newer versions reject browserContextId here. Use dia_tab_create or dia_window_create.'],
@@ -355,6 +359,13 @@ const TARGET_HINTS = new Map([
   ...['Target.getTargets', 'Target.getTargetInfo', 'Target.getBrowserContexts'].map(method => [method, 'it reads across every profile. Use dia_profiles, dia_windows or dia_page_state.'])
 ]);
 const TARGET_HINT = 'Target.* commands act on the whole browser, across profiles, or need an event stream, so they are refused to keep profiles isolated and window ownership intact. Use dia_profiles, dia_windows, dia_page_state, or the dia_tab_* and dia_window_* tools.';
+const TRACING_HINT = 'it records the whole browser, other profiles\' addresses and titles included, and blocks every other trace until it ends. To measure one page, use Performance.enable and Performance.getMetrics, or performance.* in dia_evaluate.';
+const SYSTEM_INFO_HINT = 'it describes the browser and this Mac, not the selected tab. Use dia_profiles, dia_windows or dia_page_state.';
+const PRESSURE_HINT = 'it applies to processes every profile shares. Use HeapProfiler.collectGarbage to free the selected page\'s memory.';
+const SHARED_MEMORY_HINTS = new Map([
+  ['Memory.simulatePressureNotification', PRESSURE_HINT], ['Memory.setPressureNotificationsSuppressed', PRESSURE_HINT],
+  ['Memory.getBrowserSamplingProfile', 'it profiles the browser process every profile shares. Use Memory.getAllTimeSamplingProfile for the selected page.']
+]);
 export function refusedCdpMethodError(method) {
   if (typeof method !== 'string') return null;
   const refused = message => refusedCdpError(method, message);
@@ -362,6 +373,10 @@ export function refusedCdpMethodError(method) {
   if (method === 'Input.emulateTouchFromMouseEvent') return refused('a drag it starts would become a macOS drag and block Dia. Use Input.dispatchTouchEvent for touch or Input.dispatchMouseEvent for the mouse.');
   if (PROFILE_COOKIE_METHODS.has(method)) return refused('on a tab Chromium rejects browserContextId for it and without one can use the cookies of its default profile instead. Use Network.getAllCookies, Network.setCookies, Network.setCookie, Network.deleteCookies or Network.clearBrowserCookies: they act on the tab\'s own profile.');
   if (method.startsWith('Target.')) return refused(TARGET_HINTS.get(method) || TARGET_HINT);
+  if (method.startsWith('Browser.') && !ALLOWED_BROWSER_METHODS.has(method)) return refused(BROWSER_HINTS.get(method) || BROWSER_HINT);
+  if (method.startsWith('Tracing.')) return refused(TRACING_HINT);
+  if (method.startsWith('SystemInfo.')) return refused(SYSTEM_INFO_HINT);
+  if (SHARED_MEMORY_HINTS.has(method)) return refused(SHARED_MEMORY_HINTS.get(method));
   if (!method.startsWith('Fetch.') && method !== 'Network.setRequestInterception' && method !== 'Security.setOverrideCertificateErrors') return null;
   return refused('it sends one command and returns its reply, with no event stream to answer paused requests or certificate errors, so the tab would stall. To block requests use Network.setBlockedURLs, to add headers Network.setExtraHTTPHeaders, and to accept bad certificates Security.setIgnoreCertificateErrors.');
 }
@@ -376,6 +391,26 @@ export const BROWSER_CONTEXT_SCOPED_METHODS = new Set(['Browser.grantPermissions
 export function isBrowserContextScopedCdpMethod(method) {
   return BROWSER_CONTEXT_SCOPED_METHODS.has(method);
 }
+
+// These act on whichever window params.windowId names, of any profile. dia_cdp lets them
+// name only the selected tab's own window (see mismatchedCdpWindowError).
+export const BROWSER_WINDOW_SCOPED_METHODS = new Set(['Browser.getWindowBounds', 'Browser.setWindowBounds', 'Browser.setContentsSize']);
+export function isBrowserWindowScopedCdpMethod(method) {
+  return BROWSER_WINDOW_SCOPED_METHODS.has(method);
+}
+
+// The rest of Browser.* works on the whole browser from any tab: it closes or crashes Dia,
+// drives its interface or reads its process-wide state. Only what can be held to the
+// selected tab's profile, window or target is allowed, and the version, which is the same
+// everywhere. Commands Chromium adds later are refused until they are listed here.
+const ALLOWED_BROWSER_METHODS = new Set([...BROWSER_CONTEXT_SCOPED_METHODS, ...BROWSER_WINDOW_SCOPED_METHODS, 'Browser.getWindowForTarget', 'Browser.getVersion']);
+const BROWSER_HINTS = new Map([
+  ['Browser.close', 'it quits Dia, with the windows of every profile. Use dia_tab_close or dia_window_close.'],
+  ['Browser.crash', 'it crashes Dia, with the windows of every profile. Use dia_tab_close or dia_window_close.'],
+  ['Browser.crashGpuProcess', 'it crashes the GPU process every profile shares. Use dia_tab_close or dia_window_close to get rid of a page.'],
+  ['Browser.setDockTile', 'it changes Dia\'s macOS Dock tile, which every profile shares.']
+]);
+const BROWSER_HINT = `dia_cdp allows only the Browser.* commands that stay in the selected tab's profile, window or target, to keep profiles isolated and prevent browser-wide side effects: ${[...ALLOWED_BROWSER_METHODS].join(', ')}.`;
 
 const nonEmptyId = value => typeof value === 'string' && value.trim() ? value : null;
 
@@ -397,6 +432,45 @@ export function mismatchedCdpTargetError(method, params, target, { profileName }
   if (typeof requested !== 'string' || !requested.trim()) return refusedCdpError(method, 'params.targetId must be a non-empty string. Leave it out to use the selected tab.');
   if (requested === nonEmptyId(target?.targetId)) return null;
   return refusedCdpError(method, `params.targetId does not match the selected tab (${profileName}).`);
+}
+
+// Window ids are small integers that are easy to guess, so a window-scoped command must name
+// the selected tab's own. The shape is checked before anything is looked up.
+export function invalidCdpWindowIdError(method, params) {
+  if (!isBrowserWindowScopedCdpMethod(method) || Number.isSafeInteger(params?.windowId)) return null;
+  return refusedCdpError(method, 'params.windowId must be the integer windowId of the selected tab (from Browser.getWindowForTarget).');
+}
+
+// ownWindow is the reply of Browser.getWindowForTarget for the selected tab, or its windowId.
+export function mismatchedCdpWindowError(method, params, ownWindow, { profileName } = {}) {
+  if (!isBrowserWindowScopedCdpMethod(method)) return null;
+  const invalid = invalidCdpWindowIdError(method, params);
+  if (invalid) return invalid;
+  const ownWindowId = typeof ownWindow === 'number' ? ownWindow : ownWindow?.windowId;
+  if (Number.isSafeInteger(ownWindowId) && params.windowId === ownWindowId) return null;
+  return refusedCdpError(method, `params.windowId does not match the window of the selected tab (${profileName}).`);
+}
+
+// Dia's debugging endpoint lists and controls the tabs of every profile, and a page opened
+// from it could read and use it. No tool may take a tab there. URL() has already turned the
+// other spellings of an IPv4 address (2130706433, 0x7f.1, 127.1) into the dotted one.
+const LOOPBACK_HOST = /^(?:127(?:\.\d+){3}|0\.0\.0\.0|(?:.+\.)?localhost|\[::1?\]|\[::ffff:(?:7f[0-9a-f]{2}:[0-9a-f]{1,4}|0:0)\])$/;
+function hostAndPort(url) {
+  return { host: url.hostname.toLowerCase().replace(/\.+$/, ''), port: Number(url.port) || (['https:', 'wss:'].includes(url.protocol) ? 443 : 80) };
+}
+export function refusedNavigationUrlError(url, { endpoint = DEFAULT_CDP_ENDPOINT, tool = 'dia_navigate' } = {}) {
+  if (typeof url !== 'string') return null;
+  let page, own;
+  try {
+    page = new URL(url);
+    while (page.protocol === 'view-source:') page = new URL(page.href.slice('view-source:'.length));
+  } catch { return null; } // Chromium loads no invalid URL either.
+  if (!['http:', 'https:', 'ws:', 'wss:'].includes(page.protocol)) return null;
+  try { own = new URL(endpoint); } catch { own = new URL(`http://127.0.0.1:${CDP_PORT}`); }
+  const asked = hostAndPort(page), debug = hostAndPort(own);
+  if (asked.port !== debug.port || (asked.host !== debug.host && !(LOOPBACK_HOST.test(debug.host) && LOOPBACK_HOST.test(asked.host)))) return null;
+  // Never quotes the address: its path and query are the caller's.
+  return Object.assign(new Error(`${tool} refuses this address: it is Dia's own debugging endpoint, which lists and controls the tabs of every profile. Use dia_profiles, dia_windows or dia_page_state to read tabs; other local ports are fine.`), { tag: 'cdp_method_refused', errorClass: 'cdp_method_refused' });
 }
 
 // The params to send for a command of the selected tab, given the reply of
@@ -1459,6 +1533,9 @@ async function queueCapture(targetId, timeoutMs, run) {
 }
 
 async function sendToTarget(target, method, params, timeoutMs, { measurePhases = false, reuseSession = false, persistSession = false, useOwnerSession = false, evaluateCapture, track } = {}) {
+  // The tools refuse this before they look anything up; here it holds for every caller.
+  const refused = method === 'Page.navigate' ? refusedNavigationUrlError(params?.url) : null;
+  if (refused) throw refused;
   if (persistSession) return callCdpSession(target, method, params, timeoutMs);
   if (useOwnerSession) {
     const borrowed = await callOwnerSession(target, method, params, timeoutMs, track);

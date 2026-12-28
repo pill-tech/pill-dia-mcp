@@ -24,19 +24,28 @@ const PROFILES = ['Alpha', 'Navigation', 'Modal Labs', 'WebSocket', 'tab not fou
 const refusal = error => error.tag === 'cdp_method_refused' && error.errorClass === 'cdp_method_refused';
 const noIds = (text, label) => assert.ok(!/[ABC]{32}|a{32}/.test(text), `${label}: no id`);
 
-// A bridge whose page reads (guardNavigation's too) and context reads are counted. The
-// params arrive as they are given here: the schema is not applied.
-function bridge({ profileName = 'Alpha', targetId = OWN } = {}) {
+// A bridge whose tab is bound, as one this session opened is, so guardNavigation reads its
+// history. Those reads and context reads are counted. With outside, something else has
+// navigated the tab, and only acknowledgeNavigation: 2 lets a call act on it. The params
+// arrive as they are given here: the schema is not applied.
+function bridge({ profileName = 'Alpha', targetId = OWN, outside = false } = {}) {
   const handlers = new Map(), sent = [], lines = [];
-  let contextReads = 0, lookups = 0;
+  let contextReads = 0, lookups = 0, historyReads = 0;
+  const entries = [{ id: 1, url: 'https://example.com/', transitionType: 'link' }, ...(outside ? [{ id: 2, url: 'https://example.com/out', transitionType: 'typed' }] : [])];
+  const binding = { tabId: '101', profileName, targetId, browserContextId: CONTEXT, windowId: '100', nav: { entryId: 1, index: 0, entryIds: [1] },
+    ...(outside ? { pendingNavigation: { state: { entryId: 2, index: 1, entryIds: [1, 2] }, change: { kind: 'outside', entryId: 2, transitionType: 'typed' } } } : {}) };
   const target = { type: 'page', targetId, browserContextId: CONTEXT, url: 'https://example.com/', webSocketDebuggerUrl: 'ws://example.test/' };
   createBridge({ logger: value => lines.push(safeLine(value, new Date())), toolTimeoutMs: 5000, gpuBurst: null, server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) },
     readInventory: async () => { lookups++; return { inventory: [{ id: '100', profiles: [{ name: profileName, index: 1, tabs: [{ id: '101', url: 'https://example.com/' }] }] }] }; },
     windows: { readRegistry: () => [], resolvePendingWindows: async () => ({ registry: [], targets: [] }) },
+    tabs: { tabBindings: new Map([['101', binding]]) },
     cdp: { getBrowserTargets: async () => { lookups++; return [target]; }, getVersion: async () => ({}),
       getBrowserContexts: async () => { contextReads++; return contexts; },
-      callTarget: async (_target, method, params) => { sent.push({ method, params }); return method === 'Page.captureScreenshot' ? { data: '' } : {}; } } });
-  return { sent, lines, contextReads: () => contextReads, lookups: () => lookups, call: (method, params = {}) => handlers.get('dia_cdp')({ profileName, tabId: '101', method, params }) };
+      callTarget: async (_target, method, params) => {
+        if (method === 'Page.getNavigationHistory') { historyReads++; return { currentIndex: entries.length - 1, entries }; }
+        sent.push({ method, params }); return method === 'Page.captureScreenshot' ? { data: '' } : {}; } } });
+  return { sent, lines, contextReads: () => contextReads, lookups: () => lookups, historyReads: () => historyReads, binding,
+    call: (method, params = {}, acknowledgeNavigation) => handlers.get('dia_cdp')({ profileName, tabId: '101', method, params, acknowledgeNavigation }) };
 }
 async function refuses(b, method, params, pattern) {
   const result = await b.call(method, params), label = `${method} ${JSON.stringify(params)}`;
@@ -45,6 +54,7 @@ async function refuses(b, method, params, pattern) {
   noIds(result.content[0].text, label);
   assert.deepEqual(b.sent, [], `${label}: nothing sent`);
   assert.equal(b.contextReads(), 0, `${label}: contexts not read`);
+  assert.equal(b.historyReads(), 0, `${label}: navigation history not read`);
 }
 
 test('every Target.* command is refused with its alternative, before any lookup', async () => {
@@ -72,6 +82,22 @@ test('a blank or non-string targetId is refused', async () => {
   for (const method of ALLOWED) for (const targetId of MALFORMED) await refuses(bridge(), method, { targetId }, /params\.targetId must be a non-empty string\. Leave it out/);
 });
 
+test('a refused call leaves an outside navigation unacknowledged; a permitted one acknowledges it', async () => {
+  for (const [method, params] of [['Target.closeTarget', { targetId: OTHER }], ...ALLOWED.map(method => [method, { targetId: OTHER }]), ...ALLOWED.map(method => [method, { targetId: '' }])]) {
+    const b = bridge({ outside: true }), result = await b.call(method, params, 2);
+    assert.equal(result.isError, true, method);
+    assert.ok(b.binding.pendingNavigation, `${method}: still pending`);
+    assert.equal(b.historyReads(), 0, method); assert.deepEqual(b.sent, [], method);
+  }
+  for (const method of ALLOWED) {
+    const b = bridge({ outside: true });
+    assert.match((await b.call(method, { targetId: OWN })).content[0].text, /navigated this tab/, method); assert.deepEqual(b.sent, [], method);
+    assert.ok(!(await b.call(method, { targetId: OWN }, 2)).isError, method);
+    assert.equal(b.binding.pendingNavigation, undefined, method);
+    assert.equal(b.historyReads(), 2, method); assert.equal(b.sent.length, 1, method);
+  }
+});
+
 test('an inherited targetId is checked like an own one', async () => {
   for (const method of ALLOWED) {
     await refuses(bridge(), method, Object.create({ targetId: OTHER }), /does not match the selected tab/);
@@ -95,6 +121,7 @@ test('the tab\'s own targetId, or none, is sent as given', async () => {
   for (const method of ALLOWED) for (const given of [{ probe: 1 }, { probe: 1, targetId: OWN }, { probe: 1, targetId: undefined }]) {
     const b = bridge(), params = Object.freeze({ ...given }), result = await b.call(method, params);
     assert.ok(!result.isError, `${method}: ${JSON.stringify(result)}`);
+    assert.equal(b.historyReads(), 1, `${method}: navigation history read`);
     const calls = b.sent.filter(call => call.method === method && call.params?.probe);
     assert.deepEqual(calls.map(call => call.params), [method === 'Browser.grantPermissions' ? { ...given, browserContextId: CONTEXT } : given]);
     if (method !== 'Browser.grantPermissions') assert.equal(calls[0].params, params, 'the same object');
