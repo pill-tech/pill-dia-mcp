@@ -81,7 +81,7 @@ for (const failClose of [false, true]) test(`post-create inventory failure, clea
   assert.deepEqual(f.closedTargets, ["seed-target"]);
   if (!failClose) { assert.deepEqual(f.readRegistry(), []); return; }
   assert.match(result.error, /seedTargetId=seed-target, seed=about:blank#dia-agent-window-/);
-  assert.equal(f.readRegistry()[0].pending, true);
+  assert.equal(f.readRegistry()[0].pending, true); assert.equal(f.readRegistry()[0].reason, "cleanup_failed");
   assert.equal(windows.classifyWindows(f.inventory, f.readRegistry())[0].owner, "this_session");
   assert.equal(windows.mainWindowId(f.inventory, f.readRegistry()), "user");
   f.failRead = false;
@@ -283,7 +283,7 @@ test("CDP rejects after opening its window: seed ownership and diagnostics remai
   const result = await f.run("dia_window_create", { profileName: "Alpha" });
   assert.match(result.error, /CDP response lost.*seed=about:blank#dia-agent-window-/);
   assert.match(result.error, /recorded as an agent window \(pending\).*do not repeat window creation blindly/);
-  assert.equal(f.readRegistry()[0].pending, true);
+  assert.equal(f.readRegistry()[0].pending, true); assert.equal(f.readRegistry()[0].reason, "creation_result_unknown");
   const listing = await f.run("dia_windows");
   assert.equal(listing.windows[0].owner, "this_session"); assert.equal(listing.mainWindowId, "user");
 });
@@ -540,6 +540,7 @@ for (const notSent of [true, false]) test(`late creation failure after outer dea
   await f.reached; t.mock.timers.tick(101);
   assert.match((await running).error, /timed out/);
   assert.equal(f.readRegistry()[0].pending, true, "keep ownership until the original creation outcome is known");
+  assert.equal(f.readRegistry()[0].reason, null, "a create still waiting for its response has not given up");
   f.release(); await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.readRegistry().length, notSent ? 0 : 1);
   const listing = await f.run("dia_windows");

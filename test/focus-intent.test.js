@@ -36,6 +36,19 @@ test('a focus that throws leaves no marker behind and is not counted in flight',
   assert.equal(intent.covers(0), false);
 });
 
+test('inFlight is true only while a focus runs, never for the time after it returns', async () => {
+  const intent = createFocusIntent({ now: () => 100 });
+  assert.equal(intent.inFlight(), false);
+  const first = gate(), second = gate();
+  const runs = [intent.run(() => first.promise), intent.run(() => second.promise)];
+  assert.equal(intent.inFlight(), true);
+  first.release(); await runs[0]; assert.equal(intent.inFlight(), true, 'the other one still runs');
+  second.release(); await runs[1];
+  assert.equal(intent.inFlight(), false); assert.equal(intent.covers(100), true, 'covers keeps its own time after the return');
+  await assert.rejects(intent.run(async () => { throw new Error('Unknown Dia tab: t9'); }));
+  assert.equal(intent.inFlight(), false);
+});
+
 test('the default clock is wall-clock time, so markers compare across processes', () => {
   const intent = createFocusIntent();
   assert.ok(Math.abs(intent.now() - Date.now()) < 1_000);
@@ -57,18 +70,18 @@ test('another process sees a focus through its marker file, in flight and for th
   const running = a.run(() => g.promise);
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { pid: 111, inFlight: 1, inFlightSince: 1_000, lastAt: null });
   assert.equal(statSync(file).mode & 0o777, 0o600);
-  assert.equal(b.covers(time + 5_000), true, 'in flight in another process');
+  assert.equal(b.covers(time + 5_000), true, 'in flight in another process'); assert.equal(b.inFlight(), true);
   time = 1_500; g.release();
   await running;
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { pid: 111, inFlight: 0, inFlightSince: null, lastAt: 1_500 });
-  assert.equal(b.covers(1_200), true, 'returned after the guard started');
+  assert.equal(b.covers(1_200), true, 'returned after the guard started'); assert.equal(b.inFlight(), false);
   assert.equal(b.covers(1_600), false, 'guard started after the focus returned');
   time = 1_500 + FOCUS_INTENT_TTL_MS + 1;
   assert.equal(b.covers(1_200), false, 'expired');
   assert.ok(existsSync(file), 'a live process keeps its idle row until it is long stale');
 });
 
-test('a dead process or a stale in-flight row never suppresses a restore, and is pruned', async t => {
+for (const check of ['covers', 'inFlight']) test(`a dead process or a stale in-flight row never suppresses a restore, and is pruned (${check})`, async t => {
   const dir = tempDir(t);
   const time = 1_000_000;
   const write = (pid, row) => writeFileSync(join(dir, `focus-intent-${pid}.state`), JSON.stringify({ pid, ...row }));
@@ -82,7 +95,7 @@ test('a dead process or a stale in-flight row never suppresses a restore, and is
   writeFileSync(join(dir, 'gone-x.state'), JSON.stringify({ pid: 308, inFlight: 1, inFlightSince: time }));   // not a marker
   const alive = pid => pid >= 303 && pid !== 309;
   const guard = createFocusIntent({ dir, pid: 1, now: () => time, alive });
-  assert.equal(guard.covers(time - 100), false);
+  assert.equal(guard[check](time - 100), false);
   const left = name => existsSync(join(dir, name));
   assert.equal(left('focus-intent-301.state'), false, 'dead in-flight row pruned');
   assert.equal(left('focus-intent-302.state'), false, 'dead expired row pruned');

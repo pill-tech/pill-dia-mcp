@@ -127,10 +127,16 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
       finally { endTargets(); }
       const seedProfiles = [...new Map(resolveProfileContexts(inventory, beforeTargets).filter(profile => profile.mappingStatus === "mapped").map(profile => [profile.profile, { profile: profile.profile, browserContextId: profile.browserContextId }])).values()];
       const pending = registerPendingWindow(seed, { label, profileName, keepOpen, beforeWindowIds: inventory.map(window => window.id), beforeTabsByWindow: inventory.map(window => ({ id: window.id, tabIds: [...new Set(window.profiles.flatMap(profile => profile.tabs.map(tab => tab.id)))] })), beforeTabIds: [...new Set(inventory.flatMap(window => window.profiles.flatMap(profile => profile.tabs.map(tab => tab.id))))], beforeTargetIds: beforeTargets.map(target => target.targetId), seedProfiles });
+      // A pending record this create leaves behind stops counting as one still being
+      // identified: other creates would take any window opened since for an agent's.
+      const stopIdentifying = reason => {
+        const row = readRegistry().find(entry => entry.pending && entry.seed === seed);
+        if (row && !row.closing && !row.reason) registerPendingWindow(seed, { ...row, reason });
+      };
       const preserveRecovery = () => {
         const recovered = readRegistry().find(entry => !entry.pending && entry.recoveredFromPending && entry.seed === seed && ownerMatches(entry, pending));
         if (recovered) {
-          if (!recovered.adopted) registerPendingWindow(seed, { ...recovered, seedTargetId: recovered.seedTargetId || creation.resource.identity.seedTargetId });
+          if (!recovered.adopted) registerPendingWindow(seed, { ...recovered, seedTargetId: recovered.seedTargetId || creation.resource.identity.seedTargetId, reason: 'window_already_recovered' });
           creation.resource.borrowed = true;
           Object.assign(creation.resource.identity, { windowId: recovered.windowId, ownership: "recorded as an agent window; recovered window preserved" });
         }
@@ -224,8 +230,9 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
           } catch (error) {
             if (creation.resource.borrowed || preserveRecovery()) throw error;
             // Another bridge may already have promoted the seed. Restore pending
-            // identity so its next sweep rechecks navigation before closing it.
-            registerPendingWindow(seed, { ...pending, seedTargetId: identity.seedTargetId });
+            // identity so its next sweep rechecks navigation before closing it. The reason
+            // says that no create is identifying its window any more.
+            registerPendingWindow(seed, { ...pending, seedTargetId: identity.seedTargetId, reason: 'cleanup_failed' });
             identity.ownership = "recorded as an agent window (pending)";
             throw error;
           }
@@ -356,6 +363,7 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
         const current = readRegistry().find(entry => !entry.pending && entry.windowId === window.id);
         if (current && (!ownerMatches(current, pending) || current.createdAt !== pending.createdAt)) {
           diagnostics.cleanup = "pending_preserved";
+          stopIdentifying('ownership_conflict');
           throw new Error("Matched window has conflicting agent ownership; do not repeat window creation blindly");
         }
         if (current?.recoveredFromPending) {
@@ -393,7 +401,12 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
         }
         if (diagnostics.cleanup === "pending_preserved") throw error;
         // A send attempt can have created a window even if the response was lost.
-        if (!created) { diagnostics.cleanup = "pending_preserved"; throw new Error(`${error.message}; seed=${seed}; recorded as an agent window (pending); do not repeat window creation blindly`, { cause: error }); }
+        // One still waiting for its response is not given up: a late identity cleans it up.
+        if (!created) {
+          diagnostics.cleanup = "pending_preserved";
+          if (creation.resource.status === 'creation failed') stopIdentifying('creation_result_unknown');
+          throw new Error(`${error.message}; seed=${seed}; recorded as an agent window (pending); do not repeat window creation blindly`, { cause: error });
+        }
         diagnostics.cleanup = "failed";
         try { await creation.close(); diagnostics.cleanup = "closed"; }
         catch (_) { throw new Error(`${error.message}; agent window cleanup failed (seedTargetId=${created.targetId}, seed=${seed}); recorded as an agent window (pending); do not repeat window creation blindly`, { cause: error }); }

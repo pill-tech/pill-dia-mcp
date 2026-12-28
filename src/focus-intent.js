@@ -19,6 +19,9 @@ import { randomUUID } from 'node:crypto';
 // guard that started before that return: a guard that starts later read the
 // front app after the focus and restores as usual. A focus that throws leaves no
 // post-return marker behind.
+//
+// inFlight() leaves the post-return time out: a check that reads Dia's live window
+// order sees where a returned focus left it, and needs to wait only for a running one.
 export const FOCUS_INTENT_TTL_MS = 2_000;
 // Bounds another process's in-flight row: the osascript timeout is 25 s, so a
 // row older than this is a process that died or hung mid-focus.
@@ -57,7 +60,9 @@ export function createFocusIntent({ now = Date.now, ttlMs = FOCUS_INTENT_TTL_MS,
     try { writeRow(dir, file, inFlight === 0 && lastAt === null ? null : { pid, inFlight, inFlightSince, lastAt }); }
     catch { /* Best effort. */ }
   };
-  const othersCover = guardStartedAt => {
+  // Whether another process has a focus running or, for a guard, one that returned
+  // since it started. Left out, guardStartedAt counts running ones only.
+  const othersCover = (guardStartedAt = Infinity) => {
     let names;
     try { names = readdirSync(dir); } catch { return false; }
     const at0 = now();
@@ -99,6 +104,10 @@ export function createFocusIntent({ now = Date.now, ttlMs = FOCUS_INTENT_TTL_MS,
     covers(guardStartedAt) {
       if (inFlight > 0 || recent(lastAt, guardStartedAt, now())) return true;
       return Boolean(dir) && othersCover(guardStartedAt);
+    },
+    // Whether an intentional focus is running now, in this process or a live one.
+    inFlight() {
+      return inFlight > 0 || Boolean(dir) && othersCover();
     }
   };
 }
@@ -118,15 +127,22 @@ export function sharedFocusIntent({ dir, ...options }) {
 // A mark is held for one restore, seconds at most. One older than this belongs to a
 // create that hung or died, and its window counts as any other again.
 export const FOCUS_RESTORE_MAX_AGE_MS = 30_000;
+// A restore that failed leaves its window over the user's, so its mark stays this much
+// longer. Short, because a user can also choose that window, and it then is a target.
+export const FAILED_RESTORE_MARK_TTL_MS = 10_000;
+// Reasons that mean there was nothing to restore. Any other one is a failure.
+const RESTORE_SKIPS = new Set(['app_not_frontmost', 'agent_not_frontmost', 'focus_intent', 'previous_minimized', 'previous_missing']);
+export const isFailedRestore = ({ restored, reason }) => restored !== true && !RESTORE_SKIPS.has(reason);
 const RESTORE_MARKER = /^focus-restore-([1-9]\d*)\.state$/;
 
 export function createFocusRestore({ now = Date.now, maxAgeMs = FOCUS_RESTORE_MAX_AGE_MS, dir = null, pid = process.pid, alive = () => true } = {}) {
   const marks = new Set();
   const file = dir ? join(dir, `focus-restore-${pid}.state`) : null;
   // A clock that went backwards must not keep a mark for good.
-  const fresh = (at, at0) => Number.isFinite(at) && Math.abs(at0 - at) <= maxAgeMs;
+  const fresh = ({ at, expiresAt }, at0) => Number.isFinite(at) && Math.abs(at0 - at) <= maxAgeMs &&
+    (expiresAt === undefined || Number.isFinite(expiresAt) && at0 <= expiresAt);
   const own = at0 => {
-    for (const mark of marks) if (!fresh(mark.at, at0)) marks.delete(mark);
+    for (const mark of marks) if (!fresh(mark, at0)) marks.delete(mark);
     return [...marks];
   };
   const publish = () => {
@@ -142,18 +158,30 @@ export function createFocusRestore({ now = Date.now, maxAgeMs = FOCUS_RESTORE_MA
       if (!owner || owner === pid) return [];
       const path = join(dir, name), text = readText(path), row = parse(text);
       if (!row || row.pid !== owner || !Array.isArray(row.windows)) return [];
-      const live = alive(owner) ? row.windows.filter(mark => typeof mark?.id === 'string' && fresh(mark.at, at0)) : [];
+      const live = alive(owner) ? row.windows.filter(mark => typeof mark?.id === 'string' && fresh(mark, at0)) : [];
       if (!live.length) pruneRow(path, text);
       return live;
     });
   };
   return {
-    // Returns the release, safe to call more than once.
+    // Returns the release, safe to call more than once. With retainMs it keeps the mark
+    // for that long instead, never past its own maximum age.
     mark(windowId) {
       const mark = { id: String(windowId), at: now() };
       marks.add(mark);
       publish();
-      return () => { if (marks.delete(mark)) publish(); };
+      return ({ retainMs } = {}) => {
+        if (!marks.has(mark)) return;
+        if (retainMs > 0) mark.expiresAt = Math.min(now() + retainMs, mark.at + maxAgeMs);
+        else marks.delete(mark);
+        publish();
+      };
+    },
+    // Drops this process's marks of a window that closed or was focused on purpose.
+    clear(windowId) {
+      const cleared = [...marks].filter(mark => mark.id === String(windowId));
+      for (const mark of cleared) marks.delete(mark);
+      if (cleared.length) publish();
     },
     // Every window id marked now, by this process or a live one.
     snapshot() {

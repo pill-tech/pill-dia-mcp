@@ -4,7 +4,8 @@ import * as fs from 'node:fs';
 import { once, EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createToolLogger, startRollup } from '../src/toollog.js';
+import { createToolLogger, safeLine, startRollup } from '../src/toollog.js';
+import { isFailedRestore } from '../src/focus-intent.js';
 import { summarizeDay, rollupDay, rollupPending, ROLLUP_VERSION } from '../src/log-rollup.js';
 import { formatReport } from '../src/log-report.js';
 
@@ -44,6 +45,15 @@ test('busy episodes group failure lines at <=60s, separate isolated failures, an
   const dev = await summarizeDay(day, f.dir, { now, origin: 'dev' }); assert.equal(dev.busyEpisodes.length, 1);
   const filtered = await summarizeDay(day, f.dir, { now, origin: 'live', tool: 'dia_window_create' });
   assert.equal(filtered.busyEpisodes.length, 1); assert.equal(filtered.busyEpisodes[0].appleScriptTimeouts, 1);
+});
+
+test('a skipped focus restore counts as ok and only a failed one as failed', async t => {
+  const outcomes = [null, 'app_not_frontmost', 'agent_not_frontmost', 'focus_intent', 'previous_minimized', 'previous_missing', 'error', 'focus_failed', 'not_raised']
+    .map(reason => ({ restored: reason === null, reason }));
+  const rows = outcomes.map(props => ({ ...event, ...safeLine({ component: 'windows', kind: 'event', name: 'window.focus_restore', ok: !isFailedRestore(props), ids: event.ids, props }), ts: event.ts }));
+  const f = fixture(t, rows), result = await summarizeDay(day, f.dir, { now });
+  assert.deepEqual([result.total, result.invalid, result.ok, result.failed], [9, 0, 6, 3]);
+  assert.deepEqual(result.kinds, { event: 9 });
 });
 
 test('v24 caches rebuild cancelled counts while retaining window phase summaries and reports', async t => {
