@@ -657,11 +657,22 @@ test("a loopback host or a callback path marks a history address with a code or 
   for (const base of ["http://localhost:8080/", "http://LOCALHOST/", "http://localhost./", "http://app.localhost/x", "http://127.0.0.1:51180/", "http://127.8.9.1/x", "http://[::1]:5000/",
     "http://[::ffff:127.0.0.1]:51180/done", "http://[::ffff:127.1.2.3]/done", "http://[0:0:0:0:0:ffff:7f00:1]/done",
     ...["/oauth/callback", "/oauth/callback.html", "//oauth/callback", "/x//oauth", "/%6fauth/done", "/%256fauth/done", "/a%2Foauth%2Fb", "/callback", "/Callback", "/auth/callback", "/auth", "/auth.html",
-      "/oauth2/cb", "/cb", "/cb.php", "/oidc", "/sso/return", "/api/auth/callback/github", "/oauth2redirect", "/signin-callback", "/signin-oidc", "/%zz/callback"].map(path => `https://app.test${path}`)]) {
+      "/oauth2/cb", "/cb", "/cb.php", "/oidc", "/sso/return", "/api/auth/callback/github", "/oauth2redirect", "/signin-callback", "/signin-oidc", "/signin_oidc", "/oidc-login", "/OidcReturn", "/v2oidc", "/%zz/callback"].map(path => `https://app.test${path}`)]) {
     for (const name of ["code", "state"]) assertCallback([[`${base}?${name}=S3CR3T&x=1`, `${base}?${name}=${HIDDEN}&x=1`], [`${base}#${name}=S3CR3T`, `${base}#${name}=${HIDDEN}`]]);
   }
   assertNoCallback(["https://localhost.test/?code=abc", "https://notlocalhost/?code=abc", "https://127.0.0.1.test/?code=abc", "http://[::ffff:128.0.0.1]/?code=abc", "http://[::7f00:1]/?code=abc", "https://app.test/author?code=abc", "https://app.test/authors/x?state=abc",
+    "https://app.test/androidcourse?code=SAVE10", "https://app.test/r/androidcirclejerk?state=abc", "https://app.test/AsteroidCollision?state=abc",
     "https://app.test/cbd?code=abc", "https://app.test/x?next=/callback&code=abc", "https://callback.test/x?code=abc"]);
+});
+
+test("an app's own scheme marks a history address by its name or by a callback in place of a host", () => {
+  for (const base of ["com.example.app:/done", "com.example.app:/", "com.example.app://done", "com.example.app:done", "COM.Example.App:/done", "myapp://callback", "myapp://Callback/", "myapp://oauth-return/x",
+    "myapp://auth", "myapp:/callback", "myapp:callback", "myapp://x/callback", "myapp://localhost/x", "view-source:http://127.0.0.1:51180/", "View-Source:https://app.test/cb", "view-source:/callback"]) {
+    for (const name of ["code", "state"]) assertCallback([[`${base}?${name}=S3CR3T&x=1`, `${base}?${name}=${HIDDEN}&x=1`], [`${base}#${name}=S3CR3T`, `${base}#${name}=${HIDDEN}`]]);
+    assert.equal(cutEntry({ title: `${base}?code=S3CR3T` }).title, `${base}?code=${HIDDEN}`);
+  }
+  assertNoCallback(["myapp://done?code=abc", "myapp:/done?code=abc", "myapp:done?state=abc", "myapp://author/x?code=abc", "chrome-extension://abcdefghijklmnop/x.html?state=open", "file:///srv/x.html?state=open",
+    "view-source:https://shop.example/cart?code=SAVE10", "https://callback/x?code=abc", "https:/callback.test/x?code=abc"]);
 });
 
 test("a callback value is cut whole, and what is not one is kept", () => {
@@ -695,6 +706,14 @@ test("what a page took out of its own address is cut from the one first opened",
     ["https://app.test//done?code=S3CR3T&x=1", "https://app.test/done?x=1", `https://app.test//done?code=${HIDDEN}&x=1`],
     ["https://app.test/d%6fne#state=S3CR3T", "https://app.test/done", `https://app.test/d%6fne#state=${HIDDEN}`],
     ["https://app.test:443/%zz?code=S3CR3T", "https://app.test/%zz", `https://app.test:443/%zz?code=${HIDDEN}`],
+    // With or without the last slash, and typed as http: but opened over https:.
+    ["https://app.test/done/?code=S3CR3T", "https://app.test/done", `https://app.test/done/?code=${HIDDEN}`],
+    ["https://app.test/done?code=S3CR3T", "https://app.test/done//", `https://app.test/done?code=${HIDDEN}`],
+    ["http://app.test/done?code=S3CR3T", "https://app.test/done", `http://app.test/done?code=${HIDDEN}`],
+    ["http://app.test:80/done/?state=S3CR3T", "https://app.test/done?x=1", `http://app.test:80/done/?state=${HIDDEN}`],
+    ["myapp:/done?code=S3CR3T", "myapp:/done", `myapp:/done?code=${HIDDEN}`],
+    ["myapp://done?code=S3CR3T", "myapp://done/", `myapp://done?code=${HIDDEN}`],
+    ["view-source:https://app.test/done?code=S3CR3T", "https://app.test/done", `view-source:https://app.test/done?code=${HIDDEN}`],
   ]) assert.equal(scrubbed(typed, url), expected, typed);
   for (const [typed, url] of [
     ["https://app.test/list?state=open", "https://app.test/list?state=open&page=2"],
@@ -702,6 +721,11 @@ test("what a page took out of its own address is cut from the one first opened",
     ["https://app.test/list?state=open", "https://app.test/other"],
     ["https://app.test/list?state=open", "http://app.test/list"],
     ["https://app.test/list?state=open", "https://b.test/list"],
+    ["http://app.test/list?state=open", "https://b.test/list"],
+    ["http://app.test/list?state=open", "https://app.test/list/all"],
+    ["http://app.test:8080/list?state=open", "https://app.test/list"],
+    ["http://app.test/list?state=open", "https://app.test/list?state=open"],
+    ["myapp:/list?state=open", "https://myapp/list"],
     ["https://app.test/list?state=open", "https://app.test:8443/list"],
     ["https://app.test/list?state=open", "chrome-error://chromewebdata/"],
     ["https://app.test/list?state=open", ""],
@@ -751,6 +775,8 @@ test("a title still showing what the page took out of its own address is cut, wi
     ["app.test:8080/done?code=S3CR3T", "http://app.test:8080/done", `app.test:8080/done?code=${HIDDEN}`],
     ["app.test/done?code=S3CR3T&scope=a b", "http://app.test/done?scope=a%20b", `app.test/done?code=${HIDDEN}&scope=a b`],
     ["app.test:443/done?state=S3CR3T", "https://app.test/done", `app.test:443/done?state=${HIDDEN}`],
+    ["app.test/done/?code=S3CR3T", "https://app.test/done", `app.test/done/?code=${HIDDEN}`],
+    ["http://app.test/done?code=S3CR3T", "https://app.test/done", `http://app.test/done?code=${HIDDEN}`],
   ]) {
     for (const typed of [{}, { userTypedURL: "" }]) {
       const once = cutEntry({ ...typed, url, title });
@@ -761,7 +787,7 @@ test("a title still showing what the page took out of its own address is cut, wi
     ["shop.example/cart?code=SAVE10", "https://shop.example/cart?code=SAVE10"],
     ["shop.example/promo?code=SAVE10", "https://shop.example/checkout"],
     ["shop.example/promo?code=SAVE10", "https://b.test/promo"],
-    ["http://shop.example/promo?code=SAVE10", "https://shop.example/promo"],
+    ["https://shop.example/promo?code=SAVE10", "http://shop.example/promo"],
     ["shop.example/promo?code=SAVE10", "chrome-extension://shop.example/promo"],
     ["shop.example/promo?code=SAVE10", "not an address"],
     ["Checkout?code=SAVE10", "https://shop.example/checkout"],
@@ -794,7 +820,7 @@ test("callback parameters outside a navigation history are left alone", () => {
 test("cutting a history twice changes nothing, over any mix of the pieces it reads", () => {
   const pieces = ["code=", "state=", "%63ode%3D", "session_state=", "oauth-verifier=", "abc", HIDDEN, "${t}", "$'", '"', "'", "\\", '\\"', "&", "%26", "%2526", "&amp;", "\\u0026", "?", "%3F", "#", "#/", "#!", "=", "%3D",
     ",", ";", "|", ")", " ", "%", "%25", "/", "//", "cb", "/oauth/", "%6f", "https://a.test/", "http://localhost/", "https%3A%2F%2F", "&state=open", "?code=x"];
-  const hosts = ["https://a.test/x", "https://a.test/cb", "http://127.0.0.1/", "a.test/x", ""];
+  const hosts = ["https://a.test/x", "https://a.test/cb", "http://127.0.0.1/", "http://a.test/x/", "a.test/x", "a.test:/x", "app://cb", "view-source:", ""];
   let seed = 0x5eed4321;
   const next = () => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) >>> 8;
   const address = () => {
@@ -810,7 +836,7 @@ test("cutting a history twice changes nothing, over any mix of the pieces it rea
 
 test("an adversarial history is cut in linear time", () => {
   const pieces = ["?code=", "?code=a", "?code=a,", "?code=,", "&state=a&code=b", "?code=[redacted]", "?code=${t}", '?code="', "?code='a?state=\"", "%3Fstate%3Da", "?state=a%3Fstate%3D", "%3Fcode%3Da%3Fstate%3Db", "%25", "%",
-    "\\", "/", "//", "/oauth", "oaut", "a.", "localhost.", "&amp;", "#/", "#!", "%2F", "127."];
+    "\\", "/", "//", "/oauth", "oaut", "a.", "localhost.", "&amp;", "#/", "#!", "%2F", "127.", "oidc", "aoidc", "a:/", "view-source:"];
   // 400 KB each, in and out of a query. Quadratic work would take many seconds.
   for (const piece of pieces) {
     const text = piece.repeat(Math.ceil(400_000 / piece.length));

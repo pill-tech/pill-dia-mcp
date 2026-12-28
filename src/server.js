@@ -35,7 +35,7 @@ import { CDP_ENDPOINT, CDP_DOWN_HINT, cdpDownError, isCdpDownError, isBrowserCon
 import * as diaDefaults from "./dia.js";
 import * as windowsDefaults from "./windows.js";
 import * as tabsDefaults from "./tabs.js";
-import { redactNavigationHistory, redactValue, safeErrorMessage } from "./redact.js";
+import { redactLeftAddress, redactNavigationHistory, redactTargetAddress, redactValue, safeErrorMessage } from "./redact.js";
 import { loadContextMemory, rememberProfileContexts } from "./context-memory.js";
 import { DETAILS, OWNER_FILTERS, pageBytes, pageReuseMs, shapeProfiles, shapeWindows, wantsFull } from "./listing.js";
 import { createFocusIntent, sharedFocusIntent } from "./focus-intent.js";
@@ -193,7 +193,8 @@ async function guardNavigation(target, { binding, acknowledgeNavigation, mutatin
     acknowledge(binding, acknowledgeNavigation);
     return { blocked: false, bound: true, currentUrl, info: {} };
   }
-  const change = navigation.change;
+  // A copy, as the binding keeps the change itself. `to` stays whole: it is where the tab is, as dia_page_state reports.
+  const change = navigation.change && { ...navigation.change, from: redactLeftAddress(navigation.change.from) };
   if (change?.kind === "outside") {
     const { kind, ...navigatedOutsideSession } = change;
     return { blocked: mutating, bound: true, currentUrl, info: { ...(mutating ? {
@@ -202,6 +203,12 @@ async function guardNavigation(target, { binding, acknowledgeNavigation, mutatin
     } : {}), navigatedOutsideSession } };
   }
   return { blocked: false, bound: true, currentUrl, info: change?.kind === "history" ? { navigationChange: change } : {} };
+}
+
+// The guard info and target of a raw history reply, cut as the history beside them is, so they don't repeat what it hides.
+function historyEnvelope(info, target) {
+  const cut = Object.entries(info).map(([key, change]) => [key, { ...change, to: redactLeftAddress(change.to) }]);
+  return { info: Object.fromEntries(cut), target: redactTargetAddress(target) };
 }
 
 // preparedState is the fresh inventory this tool call already read (prepareNativeTab):
@@ -1129,8 +1136,9 @@ loggedServer.tool("dia_cdp", "Send an arbitrary Chrome DevTools Protocol command
     // Page.navigate keeps callTarget's download and navigation path.
     const options = isSessionScopedCdpMethod(method) ? { persistSession: true } : usesOwnerCdpSession(method) ? { useOwnerSession: true } : undefined;
     const reply = await callTarget(state.target, method, sentParams, undefined, options);
-    const result = method === "Page.getNavigationHistory" ? redactNavigationHistory(reply) : reply;
-    return { ...guard.info, profileName, diaTabId: state.tab?.id || null, target: replyTarget(state.target), method, result };
+    const history = method === "Page.getNavigationHistory", target = replyTarget(state.target);
+    const envelope = history ? historyEnvelope(guard.info, target) : { info: guard.info, target };
+    return { ...envelope.info, profileName, diaTabId: state.tab?.id || null, target: envelope.target, method, result: history ? redactNavigationHistory(reply) : reply };
   }
   // Raw captures can allocate beyond-viewport GPU surfaces (#93: +1.35 GiB each);
   // log their shape like dia_screenshot's, never their params or image data.

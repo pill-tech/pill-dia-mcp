@@ -350,7 +350,7 @@ export function redactUrlSecrets(text) {
 // are everyday names too (?state=open, ?code=SAVE10), so they are cut only from a navigation history, and there only
 // where something marks the address as a callback.
 const OAUTH_CALLBACK_PARAM = /^(?:code|state|oauth[_-]?verifier|session[_-]?state)$/;
-const CALLBACK_SEGMENT = /^(?:oauth2?|oidc|auth|sso|cb|callback)(?:\.[a-z0-9]+)?$|oauth|callback|oidc/i;
+const CALLBACK_SEGMENT = /^(?:oauth2?|oidc|auth|sso|cb|callback)(?:\.[a-z0-9]+)?$|oauth|callback|(?<![a-z])oidc/i;
 const LOOPBACK_HOST = /^(?:(?:.+\.)?localhost|127(?:\.\d{1,3}){3}|\[::1\]|\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\])\.?$/i;
 
 // `text` with its callback parameters cut, and the names of those holding a value, cut already or not.
@@ -375,22 +375,29 @@ function cutCallbackParams(text) {
 }
 
 // The address `text` is, or null. Chromium titles an untitled page with its address, which may lack its scheme (read as
-// `scheme`, as `localhost:8080/` alone would parse as one) and hold plain spaces after its path.
+// `scheme`, as `localhost:8080/` alone would parse as one) and hold plain spaces after its path. An app's own scheme may
+// be followed by one slash: `com.example.app:/done`.
 function parseAddress(text, scheme = "https:") {
+  text = text.replace(/^view-source:(?=https?:)/i, "");
   if (/\s/.test(text.split(/[?#]/, 1)[0])) return null;
-  for (const address of /^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? [text] : [`${scheme}//${text}`, text]) {
+  for (const address of /^[a-z][a-z0-9+.-]*:\//i.test(text) ? [text] : [`${scheme}//${text}`, text]) {
     try { return new URL(address); } catch (_) { /* Not an address written this way. */ }
   }
   return null;
 }
 
-const plainPath = url => decode(url.pathname, 0, url.pathname.length).replace(/\/{2,}/g, "/");
+const isWeb = url => /^https?:$/.test(url.protocol);
+const plainPath = url => decode(url.pathname, 0, url.pathname.length).replace(/\/{2,}/g, "/").replace(/\/$/, "");
 
 function isCallback(text, names) {
   if (names.has("code") && names.has("state")) return true;
   if (names.has("oauthverifier") || names.has("sessionstate")) return true;
   const url = parseAddress(text);
-  return !!url && (LOOPBACK_HOST.test(url.hostname) || plainPath(url).split("/").some(segment => CALLBACK_SEGMENT.test(segment)));
+  if (!url) return false;
+  if (LOOPBACK_HOST.test(url.hostname) || plainPath(url).split("/").some(segment => CALLBACK_SEGMENT.test(segment))) return true;
+  // An app claims a scheme named after its domain to be sent its sign-ins (RFC 8252), and `myapp://callback` has its
+  // path's first segment where a web address has its host.
+  return !isWeb(url) && (url.protocol.includes(".") || CALLBACK_SEGMENT.test(url.hostname));
 }
 
 // Whether the page at `current` took the callback parameter out of `earlier`, the address it was opened at or is titled
@@ -398,8 +405,10 @@ function isCallback(text, names) {
 function isScrubbed(earlier, names, current) {
   const kept = cutCallbackParams(current).names;
   if ([...names].every(name => kept.has(name))) return false;
-  const to = parseAddress(current), from = parseAddress(earlier, /^https?:$/.test(to?.protocol) ? to.protocol : undefined);
-  return !!from && !!to && from.protocol === to.protocol && from.host === to.host && plainPath(from) === plainPath(to);
+  const to = parseAddress(current), from = parseAddress(earlier, to && isWeb(to) ? to.protocol : undefined);
+  if (!from || !to || from.host !== to.host || plainPath(from) !== plainPath(to)) return false;
+  // Chromium may open what was typed as http: over https:.
+  return from.protocol === to.protocol || (from.protocol === "http:" && to.protocol === "https:");
 }
 
 function redactCallback(text, current) {
@@ -418,6 +427,12 @@ function redactHistoryEntry(entry) {
   }
   return out;
 }
+
+// The address of a page a tab has left, with its OAuth callback parameters cut.
+export const redactLeftAddress = url => typeof url === "string" ? redactCallback(url) : url;
+
+// A copy of a target with the OAuth callback parameters in its address and title cut.
+export const redactTargetAddress = redactHistoryEntry;
 
 // A copy of a Page.getNavigationHistory result with the OAuth callback parameters in its entries cut.
 export function redactNavigationHistory(result) {

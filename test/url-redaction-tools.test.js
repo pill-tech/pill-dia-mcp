@@ -14,8 +14,8 @@ const URL_OUT = "https://preview.test/app?_token=[redacted]#k=hpk_public&t=[reda
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "dia-url-redaction-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const handlers = new Map();
-  const f = { navigated: [], navigateError: null, closeError: null, evaluated: undefined, cdpResult: undefined, history: undefined, created: 0,
+  const handlers = new Map(), tabBindings = new Map();
+  const f = { navigated: [], navigateError: null, closeError: null, evaluated: undefined, cdpResult: undefined, history: undefined, created: 0, tabBindings,
     inventory: [{ id: "user", name: "user", activeProfile: "Charlie", activeTabId: "user-tab", profiles: [{ name: "Charlie", index: 1, tabs: [{ id: "user-tab", url: "https://example.test/", title: "Mine" }] }] }],
     targets: [{ type: "page", targetId: "user-target", browserContextId: "context", url: "https://example.test/", title: "Mine" }] };
   const tabsOf = () => f.inventory.flatMap(window => window.profiles.flatMap(profile => profile.tabs));
@@ -33,7 +33,7 @@ function fixture(t) {
     logger: () => {}, sweepOptions: { dir },
     server: { tool: (name, _description, _schema, handler) => handlers.set(name, handler) },
     readInventory: async () => ({ inventory: structuredClone(f.inventory) }),
-    tabs: { tabBindings: new Map() },
+    tabs: { tabBindings },
     windows: { readRegistry: () => windows.readRegistry(dir), registerWindow: (id, options) => windows.registerWindow(id, { ...options, dir }),
       registerPendingWindow: (seed, options) => windows.registerPendingWindow(seed, { ...options, dir }),
       unregisterWindow: id => windows.unregisterWindow(id, dir), unregisterPendingWindow: seed => windows.unregisterPendingWindow(seed, dir) },
@@ -173,4 +173,52 @@ test("only a raw navigation history cuts a callback: a failed page's address and
   f.cdpResult = { entries: [{ url }] };
   assert.deepEqual((await f.run("dia_cdp", { ...target, method: "DOM.getDocument", params: {} })).result, f.cdpResult);
   assert.equal((await f.run("dia_cdp", { ...target, method: "Page.getNavigationHistory", params: {} })).result.entries[0].url, "http://127.0.0.1:51180/callback?code=[redacted]");
+});
+
+test("a raw navigation history's own fields don't repeat a callback it cuts, and a page's live address stays whole", async t => {
+  const f = fixture(t), { targetId } = await f.open(), target = { profileName: "Charlie", targetId };
+  const binding = [...f.tabBindings.values()].find(candidate => candidate.targetId === targetId);
+  const left = "https://app.test/cb?code=from-left&x=1", live = "http://127.0.0.1:51180/callback?code=from-live";
+  const leftCut = "https://app.test/cb?code=[redacted]&x=1", liveCut = "http://127.0.0.1:51180/callback?code=[redacted]";
+  const entries = [{ id: 10, url: live, userTypedURL: live, title: live, transitionType: "typed" }, { id: 11, url: left, userTypedURL: left, title: "App", transitionType: "typed" }];
+  Object.assign(f.targets.find(page => page.targetId === targetId), { url: live, title: live.slice(7) });
+  f.evaluated = { url: live, title: "App", readyState: "complete", text: "" };
+  const page = { ...target, method: "Page.getNavigationHistory", params: {} };
+
+  // Back to an older entry.
+  f.history = { currentIndex: 0, entries };
+  const returned = () => { binding.nav = { entryId: 11, index: 1, entryIds: [10, 11] }; delete binding.pendingNavigation; };
+  returned();
+  const back = await f.run("dia_cdp", page);
+  assert.deepEqual(back.navigationChange, { kind: "history", from: leftCut, to: liveCut, entryId: 10, transitionType: "typed" });
+  assert.equal(back.target.url, liveCut); assert.equal(back.target.title, liveCut.slice(7)); assert.equal(back.target.targetId, targetId);
+  assert.ok(!JSON.stringify(back).includes("from-"));
+  returned();
+  const state = await f.run("dia_page_state", target);
+  assert.equal(state.result.url, live); assert.equal(state.target.url, live);
+  assert.equal(state.navigationChange.to, live); assert.equal(state.navigationChange.from, leftCut);
+
+  // Someone else opened a page.
+  f.history = { currentIndex: 1, entries: [{ ...entries[1], id: 10 }, { ...entries[0], id: 11 }] };
+  binding.nav = { entryId: 10, index: 0, entryIds: [10] }; delete binding.pendingNavigation;
+  const outside = await f.run("dia_cdp", page);
+  assert.deepEqual(outside.navigatedOutsideSession, { from: leftCut, to: liveCut, entryId: 11, transitionType: "typed" });
+  assert.ok(!JSON.stringify(outside).includes("from-"));
+  const blocked = await f.run("dia_evaluate", { ...target, expression: "1" });
+  assert.equal(blocked.actionPerformed, false);
+  assert.equal(blocked.navigatedOutsideSession.from, leftCut); assert.equal(blocked.navigatedOutsideSession.to, live);
+  // What the binding keeps is not the cut copy.
+  assert.equal(binding.pendingNavigation.change.from, left);
+});
+
+test("a raw navigation history's fields keep an ordinary address", async t => {
+  const f = fixture(t), { targetId } = await f.open(), url = "https://github.com/pill-tech/pill/issues?state=open";
+  const binding = [...f.tabBindings.values()].find(candidate => candidate.targetId === targetId);
+  Object.assign(f.targets.find(page => page.targetId === targetId), { url, title: "Issues ?state=open" });
+  f.history = { currentIndex: 0, entries: [{ id: 10, url, title: "Issues", transitionType: "typed" }, { id: 11, url: "https://shop.example/cart?code=SAVE10", title: "Cart", transitionType: "link" }] };
+  binding.nav = { entryId: 11, index: 1, entryIds: [10, 11] }; delete binding.pendingNavigation;
+  const reply = await f.run("dia_cdp", { profileName: "Charlie", targetId, method: "Page.getNavigationHistory", params: {} });
+  assert.deepEqual(reply.navigationChange, { kind: "history", from: "https://shop.example/cart?code=SAVE10", to: url, entryId: 10, transitionType: "typed" });
+  assert.equal(reply.target.url, url); assert.equal(reply.target.title, "Issues ?state=open");
+  assert.deepEqual(reply.result, f.history);
 });
