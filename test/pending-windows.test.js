@@ -25,7 +25,9 @@ function registry(t) {
     unregisterPendingWindow: seed => windows.unregisterPendingWindow(seed, dir)
   };
 }
-function bridge(t, { hotMs = 0 } = {}) {
+// Only a deadline test passes toolTimeoutMs, with mocked timers: on the real clock a busy
+// machine can take longer than any short deadline over the disk work of an ordinary call.
+function bridge(t, { hotMs = 0, toolTimeoutMs } = {}) {
   const state = registry(t), handlers = new Map(), logs = [];
   const reached = deferred(), release = deferred(), closeReached = deferred(), closeRelease = deferred();
   t.after(() => { release.resolve(); closeRelease.resolve(); });
@@ -37,7 +39,7 @@ function bridge(t, { hotMs = 0 } = {}) {
     return f.inventory;
   } });
   const sweepOptions = isolatedSweep();
-  const instance = createBridge({ sweepOptions, lifecycleOptions: isolatedLifecycle(), readInventory, windows: state, creationLog: event => logs.push(event), toolTimeoutMs: 100,
+  const instance = createBridge({ sweepOptions, lifecycleOptions: isolatedLifecycle(), readInventory, windows: state, creationLog: event => logs.push(event), toolTimeoutMs,
     server: { tool: (name, _description, _schema, handler) => handlers.set(name, handler) },
     dia: { frontmostApp: async () => null, focusDiaProfile: async (_profile, windowId) => { f.mainIds.push(windowId); return { windowId }; },
       closeDiaWindow: async id => { f.closedWindows.push(id); if (f.holdNativeClose) { closeReached.resolve(); await closeRelease.promise; } if (f.failNativeClose) throw new Error("native close failed"); f.inventory = f.inventory.filter(window => window.id !== id); },
@@ -110,7 +112,7 @@ test("successful create preserves its seed identity in the resolved registry and
 });
 
 for (const stage of ["after CDP creation", "CDP response pending"]) test(`outer deadline ${stage} retains durable ownership and seed diagnostics`, async t => {
-  const f = bridge(t); f.failClose = true;
+  const f = bridge(t, { toolTimeoutMs: 100 }); f.failClose = true;
   if (stage === "after CDP creation") f.holdRead = true; else f.holdCreate = true;
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const running = f.run("dia_window_create", { profileName: "Alpha" });
@@ -309,7 +311,7 @@ for (const keepOpen of [false, true]) test(`expiry never forgets a navigated win
 });
 
 test("failed cleanup restores pending after another bridge promoted the seed", async t => {
-  const f = bridge(t); f.holdRead = true; f.failClose = true;
+  const f = bridge(t, { toolTimeoutMs: 100 }); f.holdRead = true; f.failClose = true;
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const running = f.run("dia_window_create", { profileName: "Alpha" });
   await f.reached;
@@ -369,7 +371,7 @@ test("shutdown still closes an ordinary session window and drops its registry en
 });
 
 test("stalled native cleanup retains pending identity before the outer deadline", async t => {
-  const f = bridge(t); f.failNativeTab = true; f.holdNativeClose = true; f.failNativeClose = true;
+  const f = bridge(t, { toolTimeoutMs: 100 }); f.failNativeTab = true; f.holdNativeClose = true; f.failNativeClose = true;
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const running = f.run("dia_window_create", { profileName: "Alpha" });
   await f.closeReached;
@@ -531,7 +533,7 @@ for (const message of ["ECONNREFUSED", "ECONNRESET", "Target.createTarget timed 
 });
 
 for (const notSent of [true, false]) test(`late creation failure after outer deadline retains pending=${!notSent}`, async t => {
-  const f = bridge(t); f.holdBeforeCreate = true;
+  const f = bridge(t, { toolTimeoutMs: 100 }); f.holdBeforeCreate = true;
   f.beforeCreateError = notSent ? new CdpCommandNotSentError("Target.createTarget", new Error("ECONNREFUSED")) : new Error("ECONNREFUSED after possible send");
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const running = f.run("dia_window_create", { profileName: "Alpha" });
