@@ -897,3 +897,11 @@ test('a failed lock request is not kept: the next call takes its own', async t =
   assert.equal(await bySibling(f, manager, toolCall()), undefined);
   assert.equal(await bySibling(f, manager, toolCall()), true); assert.equal(attempts, 2);
 });
+
+for (const failure of ['returns null', 'throws']) for (const frozen of [true, false]) test(`a waited-for lock that ${failure} ends the touch of a ${frozen ? 'frozen' : 'live'} window instead of asking again`, async t => {
+  const f = fixture(t); if (frozen) await f.freeze(); let attempts = 0;
+  const manager = f.make({ acquire: async () => { if (++attempts > 3) throw Error('asked again and again'); if (failure === 'throws') throw Error('helper failed'); return null; } });
+  const call = toolCall();
+  assert.equal(await bySibling(f, manager, call), undefined, 'the tool itself still runs');
+  assert.equal(attempts, 1); assert.equal(call.context.windowReleases.length, 0); assert.equal(Boolean(f.read()[0].frozen), frozen);
+});

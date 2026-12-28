@@ -31,28 +31,31 @@ export function hasSweepWork(registry, { alive = pidAlive, dir = WINDOW_STATE_DI
     });
   } catch { return true; }
 }
+const SWEEP_DEADLINE_MS = 90_000;
 const read = file => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } };
 
 // flock is held by this process's open file description, including after the
 // helper exits. The stable guard inode is never unlinked: kernel release on
 // process death avoids the stale-directory ABA race of mkdir-based locks.
 // shared: any number of holders at once, but none beside an exclusive one.
-export async function acquireKernelGuard(file, { wait = false, shared = false, signal } = {}) {
+// Null means another holder has it, so only without wait. A waiting caller gets the lock
+// or an error: the helper exits 75 for every failed flock, and a waiting one is never busy.
+export async function acquireKernelGuard(file, { wait = false, shared = false, signal, timeoutMs = wait ? 90_000 : 5000, perl = '/usr/bin/perl' } = {}) {
   const fd = openSync(file, 'a+', 0o600);
-  const helper = spawn('/usr/bin/perl', ['-MFcntl=:flock', '-e',
+  const helper = spawn(perl, ['-MFcntl=:flock', '-e',
     `open(my $guard, "+<&=3") or exit 70; exit(flock($guard, ${shared ? 'LOCK_SH' : 'LOCK_EX'}${wait ? '' : ' | LOCK_NB'}) ? 0 : 75);`],
   { stdio: ['ignore', 'ignore', 'ignore', fd] });
   try {
     const code = await new Promise((resolve, reject) => {
       const abort = () => { helper.kill(); reject(signal.reason); };
-      const timer = setTimeout(() => { helper.kill(); reject(new Error('Window lock helper timed out')); }, wait ? 90_000 : 5000);
+      const timer = setTimeout(() => { helper.kill(); reject(new Error('Window lock helper timed out')); }, timeoutMs);
       const cleanup = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort); };
       helper.once('error', error => { cleanup(); reject(error); });
       helper.once('exit', code => { cleanup(); resolve(code); });
       signal?.addEventListener('abort', abort, { once: true });
       if (signal?.aborted) abort();
     });
-    if (code === 75) { closeSync(fd); return null; }
+    if (code === 75 && !wait) { closeSync(fd); return null; }
     if (code !== 0) throw new Error('Sweep lock helper failed');
     return fd;
   } catch (error) { closeSync(fd); throw error; }
@@ -443,12 +446,15 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
       for (const phases of metadata.phases) phases.sweepChanged?.();
     };
     // Startup/timer calls need their own bounded cancellation scope; don't
-    // inherit a tool's deadline or stale inventory context into the timer.
+    // inherit a tool's deadline or stale inventory context into the timer. A tool that
+    // waits for this sweep only shares how long its reads may still queue behind others.
+    const caller = withResult ? inventoryCall.getStore() : null;
+    const deadlineAt = Math.min(caller?.deadlineAt ?? Infinity, Date.now() + SWEEP_DEADLINE_MS);
     running = logContext.run({ write: logger }, () => {
       controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(new Error('Sweep deadline exceeded')), 90_000);
+      const timeout = setTimeout(() => controller.abort(new Error('Sweep deadline exceeded')), SWEEP_DEADLINE_MS);
       timeout.unref();
-      return inventoryCall.run({ signal: controller.signal, noAutoHeal: true, noLaunch: true,
+      return inventoryCall.run({ signal: controller.signal, deadlineAt, readGuardWait: caller?.readGuardWait || {}, noAutoHeal: true, noLaunch: true,
         caller: trigger === 'startup' ? 'startup_sweep' : trigger === 'timer' ? 'periodic_sweep' : 'tool' }, () => execute(trigger, initial, metadata, changed, retry))
         .finally(() => { clearTimeout(timeout); running = null; controller = null; runMetadata = null; });
     });

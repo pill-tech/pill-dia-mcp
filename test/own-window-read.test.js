@@ -26,7 +26,7 @@ function fixture(t, { reader = true } = {}) {
     server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) }, windows: f.registry,
     tabs: { tabBindings: new Map(), createMappedTab: async (_profile, _url, options) => { f.events.push(`tab in ${options.windowId}`); return { tabId: 'new-tab', targetId: 'new-target' }; } },
     dia: { frontmostApp: async () => null, findDiaSeedWindows: async () => ({ stable: false, windows: [] }),
-      closeDiaWindow: async id => { f.events.push(`close ${id}`); if (f.closeError) throw f.closeError; if (f.confirmedAbsent !== false) f.inventory = f.inventory.filter(window => window.id !== id); return { windowId: id, closed: true, confirmedAbsent: f.confirmedAbsent }; },
+      closeDiaWindow: async id => { f.events.push(`close ${id}`); f.onClose?.(); if (f.closeError) throw f.closeError; if (f.confirmedAbsent !== false) f.inventory = f.inventory.filter(window => window.id !== id); return { windowId: id, closed: true, confirmedAbsent: f.confirmedAbsent }; },
       ...(reader ? { getDiaWindowInventory: async id => { f.events.push(`one ${id}`); await f.onRead?.(); if (f.oneError) throw f.oneError; return structuredClone(f.inventory.filter(window => window.id === id)); } } : {}) },
     cdp: { getBrowserTargets: async () => [], getWindowForTarget: async () => ({ windowId: 1 }), createWindowTarget: async () => { throw new Error('a new window was wanted'); } } });
   t.after(() => bridge.stopSweeps());
@@ -114,6 +114,19 @@ test('a window Dia still lists after the close stays an agent window with a clos
   const listing = await f.call('dia_windows', { detail: 'full' }), row = listing.windows.find(window => window.id === 'agent');
   assert.equal(row.owner, 'this_session'); assert.ok(row.closeRequested); assert.equal(listing.mainWindowId, 'user');
   f.confirmedAbsent = true; assert.equal((await f.call('dia_window_close')).closed, true, 'and can be closed again');
+});
+
+for (const [state, prepare, expected] of [
+  ['a peer closed it for good', f => { f.registry.unregisterWindow('agent'); f.inventory = [native('user')]; }, { closed: true, closedBy: 'peer_sweep' }],
+  ['Dia still lists it', f => f.registry.unregisterWindow('agent'), null],
+  ['another agent took it over', f => f.registry.registerWindow('agent', { ...f.entry, pid: 1 }), null]
+]) test(`a window listed after the close, whose record went meanwhile, claims no close request: ${state}`, async t => {
+  const f = fixture(t); f.confirmedAbsent = false; f.onClose = () => prepare(f);
+  const result = await f.call('dia_window_close');
+  assert.equal(result.closeRequested, undefined);
+  if (expected) assert.deepEqual({ closed: result.closed, closedBy: result.closedBy }, expected);
+  else { assert.equal(result.isError, true); assert.match(result.error, /still listed it, and no later close could be recorded/); }
+  assert.equal(f.registry.readRegistry().some(entry => entry.closeRequested), false);
 });
 
 test('a snapshot from before the close never shows the closed window as the user\'s or the main one', async t => {

@@ -3,7 +3,7 @@ import { createTabHistory, tabLookupError } from './error-metadata.js';
 import { inventoryCall, inventoryEpoch, isScriptTimeout, logInventory, throwIfCancelled, withinCall } from "./inventory-context.js";
 export { inventoryCall, isScriptTimeout } from "./inventory-context.js";
 import { setTimeout as delay } from "node:timers/promises";
-import { getDiaInventory } from "./dia.js";
+import { getDiaInventory, OSASCRIPT_TIMEOUT_MS } from "./dia.js";
 import { getBrowserTargets, resolvePageProfile, resolveProfileContexts, resolveTabTarget } from "./cdp.js";
 import { pruneTabBindings, tabBindings } from "./tabs.js";
 
@@ -11,7 +11,6 @@ import { recordInventoryCounts, inventoryFallbackMetadata } from "./osascript-me
 import { inventorySnapshotFile, loadInventorySnapshot, saveInventorySnapshot, inventorySnapshot, snapshotStartedAt, withoutWindows, forgetInventoryWindow,
   acquireInventoryReadGuard, inventoryReadGuardFile, inventoryTimeoutFile, loadInventoryTimeout, saveInventoryTimeout } from './inventory-snapshot.js';
 import { closedWindowRecords } from './windows.js';
-import { closeSync } from 'node:fs';
 
 const isScriptError = error => /osascript|Dia scripting|invalid JSON/.test(error?.message || "");
 // Windows or tabs moved while the bulk read collected them, so it proves nothing. JXA
@@ -21,6 +20,10 @@ export const isBulkIdentityChanged = error => error?.fallbackReason ? error.fall
   : /bulk_failed:identity_changed/.test(error?.message || '');
 const IDENTITY_RETRY_MS = [100, 200];
 const TIMEOUT_RETRY_MS = [2000];
+// How long all reads of one call together may queue behind other bridges' reads. With it
+// a read and its retry (20 + 25 + 2 + 25 s) still end well inside the 90 s deadlines, so a
+// hung Dia is reported as its own timeout, never as the tool's.
+const READ_GUARD_WAIT_MS = 20_000;
 
 export const isCachedInventory = state => Boolean(state.inventoryStale || state.inventoryShared || state.inventoryReused);
 // A fresh native read made earlier in the same tool call, safe to map instead of reading again.
@@ -33,7 +36,7 @@ export function inventoryNote(state) {
 export function createInventoryReader({ read = getDiaInventory, now = Date.now, wait = delay, log = logInventory,
   staleMs = Number(process.env.DIA_INVENTORY_STALE_MS) || 1_800_000,
   hotMs = Number(process.env.DIA_INVENTORY_HOT_MS ?? 2000), file = inventorySnapshotFile(), timeoutFile = inventoryTimeoutFile(file),
-  readGuardFile = inventoryReadGuardFile(file), closedWindows = () => new Map(),
+  readGuardFile = inventoryReadGuardFile(file), guardWaitMs = READ_GUARD_WAIT_MS, nativeTimeoutMs = OSASCRIPT_TIMEOUT_MS, acquireGuard, closedWindows = () => new Map(),
   timeoutCooldownMs = Number(process.env.DIA_INVENTORY_TIMEOUT_COOLDOWN_MS ?? 15_000) } = {}) {
   const logFailure = (fields, error) => log({ ...fields, step: error?.step || 'read_inventory',
     errorClass: error?.errorClass || (isScriptTimeout(error) ? 'apple_event_timeout' : 'other'),
@@ -146,14 +149,26 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
       }
       return cooledFallback(activeTimeout(), flight.ask);
     };
+    // The tool or sweep's own record, or this call's when there is none. Its deadline
+    // counts too: what this call may still have to read must fit after the wait.
+    const guardWait = call?.readGuardWait || {};
+    let readsLeft = retry ? 2 : 1;
+    const queueForRead = async signal => {
+      guardWait.leftMs ??= guardWaitMs;
+      // 15% of each read's deadline covers the retry's pause and leaves headroom.
+      const spareMs = (call?.deadlineAt ?? Infinity) - Date.now() - readsLeft * nativeTimeoutMs * 1.15;
+      const began = performance.now();
+      try {
+        return await acquireInventoryReadGuard(file, readGuardFile, { signal, now, waitMs: Math.floor(Math.min(guardWait.leftMs, spareMs)), acquire: acquireGuard });
+      } finally { guardWait.leftMs -= performance.now() - began; }
+    };
     const fresh = async (flight = null, timing = { started: now() }) => {
       throwIfCancelled();
-      const requested = now(), signal = inventoryCall.getStore()?.signal;
-      const guard = readGuardFile ? await acquireInventoryReadGuard(file, readGuardFile, { signal, now }) : null;
+      const requested = now(), guard = readGuardFile ? await queueForRead(inventoryCall.getStore()?.signal) : { waited: false, release() {} };
       let native;
       try {
         throwIfCancelled();
-        const answer = flight && guard?.waited ? peerAnswer(requested, flight) : null;
+        const answer = flight && guard.waited ? peerAnswer(requested, flight) : null;
         if (answer) return answer;
         timing.started = now();
         const epoch = inventoryEpoch();
@@ -162,7 +177,7 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
       } finally {
         // Not when a cancelled caller leaves, but once its read has settled, and a turn
         // later: a timeout is on record then, so the next bridge need not run into its own.
-        if (guard) Promise.resolve(native).catch(() => {}).then(() => setImmediate(() => closeSync(guard.fd)));
+        Promise.resolve(native).catch(() => {}).then(() => setImmediate(guard.release));
       }
     };
     const finishRead = async (native, started, epoch) => {
@@ -319,6 +334,7 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
       let latest = first;
       for (const pauseMs of pauses) {
         if (latest !== first && !isBulkIdentityChanged(latest.error)) break;
+        readsLeft = 1;
         try { await withinCall(wait(pauseMs)); latest = await attempt(); }
         catch (error) {
           for (const row of failed) logAttempt(row, { recovered: false, recovery: row === latest ? "cancelled" : "retry" });

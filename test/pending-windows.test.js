@@ -36,7 +36,8 @@ function bridge(t, { hotMs = 0 } = {}) {
     if (f.holdRead && f.seed) { reached.resolve(); await release.promise; }
     return f.inventory;
   } });
-  const instance = createBridge({ sweepOptions: isolatedSweep(), lifecycleOptions: isolatedLifecycle(), readInventory, windows: state, creationLog: event => logs.push(event), toolTimeoutMs: 100,
+  const sweepOptions = isolatedSweep();
+  const instance = createBridge({ sweepOptions, lifecycleOptions: isolatedLifecycle(), readInventory, windows: state, creationLog: event => logs.push(event), toolTimeoutMs: 100,
     server: { tool: (name, _description, _schema, handler) => handlers.set(name, handler) },
     dia: { frontmostApp: async () => null, focusDiaProfile: async (_profile, windowId) => { f.mainIds.push(windowId); return { windowId }; },
       closeDiaWindow: async id => { f.closedWindows.push(id); if (f.holdNativeClose) { closeReached.resolve(); await closeRelease.promise; } if (f.failNativeClose) throw new Error("native close failed"); f.inventory = f.inventory.filter(window => window.id !== id); },
@@ -65,7 +66,7 @@ function bridge(t, { hotMs = 0 } = {}) {
       navigateTarget: async () => ({}), getVersion: async () => ({}), getBrowserContexts: async () => []
     }
   });
-  return Object.assign(f, { logs, closeOwnWindows: instance.closeOwnWindows, run: async (tool, args = {}) => {
+  return Object.assign(f, { logs, stateDir: sweepOptions.dir, closeOwnWindows: instance.closeOwnWindows, run: async (tool, args = {}) => {
     const result = await handlers.get(tool)(["dia_profiles", "dia_windows"].includes(tool) ? { detail: "full", ...args } : args);
     return result.isError ? { error: result.content[0].text } : JSON.parse(result.content[0].text);
   } });
@@ -194,6 +195,15 @@ test("session shutdown preserves a navigated pending target", async t => {
   await f.closeOwnWindows();
   assert.deepEqual(f.closedTargets, []); assert.deepEqual(f.closedWindows, []);
   assert.equal(f.readRegistry()[0].recoveredFromPending, true);
+});
+
+test("session shutdown records the window of a pending creation it closed under that window's id", async t => {
+  const f = bridge(t); f.registerPendingWindow(seed, { seedTargetId: "target", profileName: "Alpha" });
+  f.targets.push({ targetId: "target", url: seed }); f.inventory.unshift(page("agent", seed));
+  await f.closeOwnWindows();
+  assert.deepEqual(f.closedTargets, ["target"]); assert.deepEqual(f.readRegistry(), []);
+  assert.deepEqual(readdirSync(f.stateDir).filter(name => name.startsWith("closed-")), ["closed-agent.state"]);
+  assert.equal(windows.closedWindowRecords({ dir: f.stateDir }).get("agent").profileName, "Alpha");
 });
 
 for (const tool of ["dia_tab_create", "dia_profile_focus", "dia_profiles"]) test(`${tool} resolves pending ownership before selecting the main window`, async t => {

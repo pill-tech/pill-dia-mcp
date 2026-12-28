@@ -101,7 +101,8 @@ function createWindowGates(acquire) {
     try { fd = await acquire(file, { wait, signal }); }
     catch (error) { leave(); drain(key, gate); throw error; }
     const release = once(() => { leave(); drain(key, gate); });
-    if (fd === null) { release(); return null; }
+    // A lock that was waited for and not had is an error: touch would only ask again.
+    if (fd === null) { release(); if (wait) throw new Error('Window guard unavailable'); return null; }
     release.downgrade = () => {
       // No local freeze can come between, and lastUsedAt keeps another bridge's away.
       leave();

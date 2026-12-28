@@ -13,6 +13,7 @@ import { once } from 'node:events';
 import { runOsascript, execFileAsync } from '../src/dia.js';
 import { safeLine, logContext } from '../src/toollog.js';
 import { createWindowPhases } from '../src/window-phases.js';
+import { inventoryCall } from '../src/inventory-context.js';
 
 const now = Date.parse('2026-11-16T12:00:00Z');
 const createdAt = new Date(now - 3_600_000).toISOString();
@@ -846,4 +847,27 @@ for (const confirmedAbsent of [true, null, undefined, false]) test(`a swept wind
   f.inventory = [page('user')];
   await run(); assert.equal(f.readRegistry().length, 0); assert.equal(windows.closedWindowRecords({ dir: f.dir, now: f.at }).size, 1, 'gone at last, and on record');
   assert.equal(JSON.parse(readFileSync(join(f.dir, 'gone-dead.state'))).cause, 'closed_by_bridge');
+});
+
+test('a waiting kernel guard never answers busy: it gets the lock, or fails by its own deadline or its helper', async t => {
+  const f = fixture(t), file = join(f.dir, 'test.guard'), helper = join(f.dir, 'helper.sh');
+  writeFileSync(helper, '#!/bin/sh\nexit 75\n', { mode: 0o755 });
+  assert.equal(await acquireKernelGuard(file, { perl: helper }), null);
+  for (const shared of [false, true]) await assert.rejects(acquireKernelGuard(file, { wait: true, shared, perl: helper }), /lock helper failed/);
+  const held = await acquireKernelGuard(file), began = Date.now();
+  await assert.rejects(acquireKernelGuard(file, { wait: true, timeoutMs: 100 }), /timed out/); assert.ok(Date.now() - began < 5000);
+  closeSync(held);
+  const next = await acquireKernelGuard(file); assert.ok(Number.isInteger(next), 'the expired waiter left nothing behind'); closeSync(next);
+});
+
+for (const trigger of ['create', 'timer']) test(`a ${trigger} sweep ${trigger === 'create' ? "shares its tool's" : 'has its own'} wait for other bridges' reads`, async t => {
+  const f = fixture(t), contexts = [], tool = { deadlineAt: Date.now() + 50_000, readGuardWait: { leftMs: 7 } };
+  f.register('gone', { pid: 99 }); // absent natively, so the sweep reads once more
+  const sweeper = f.make({ readInventory: async () => { contexts.push(inventoryCall.getStore()); return { inventory: f.inventory }; } });
+  await inventoryCall.run(tool, () => trigger === 'create' ? sweeper.prepareCreate({ inventory: f.inventory }) : sweeper.run('timer'));
+  assert.ok(contexts.length >= 1);
+  for (const context of contexts) {
+    assert.equal(context.readGuardWait === tool.readGuardWait, trigger === 'create');
+    assert.equal(context.deadlineAt === tool.deadlineAt, trigger === 'create'); assert.equal(context.readGuardWait, contexts[0].readGuardWait);
+  }
 });

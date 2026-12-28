@@ -246,7 +246,7 @@ async function safely(fn, label = "Dia tool call") {
   const creation = label === "dia_window_create" || label === "dia_tab_create";
   // Read-only tools never restart Dia (no auto-heal) and never launch it (noLaunch).
   const readOnly = READ_ONLY_TOOLS.has(label);
-  const call = { tool: label, caller: "tool", noAutoHeal: readOnly || label === "dia_tab_recreate" || label === "dia_tab_close" || context?.args?.breakHang === true, noLaunch: readOnly, stale: null, signal: controller.signal, creations: [], creationLog, deadlineAt: Date.now() + TOOL_TIMEOUT_MS, toolTimeoutMs: TOOL_TIMEOUT_MS, windowLeases: new Map(), windowReleases: [] };
+  const call = { tool: label, caller: "tool", noAutoHeal: readOnly || label === "dia_tab_recreate" || label === "dia_tab_close" || context?.args?.breakHang === true, noLaunch: readOnly, stale: null, signal: controller.signal, creations: [], creationLog, deadlineAt: Date.now() + TOOL_TIMEOUT_MS, toolTimeoutMs: TOOL_TIMEOUT_MS, readGuardWait: {}, windowLeases: new Map(), windowReleases: [] };
   if (context) context.creations = call.creations;
   return inventoryCall.run(call, async () => {
     let timer;
@@ -961,7 +961,13 @@ async function closeAgentWindow({ windowId, force = false, acknowledgeNavigation
   if (closeResult?.confirmedAbsent === false) {
     // Still listed: without its record it would pass for the user's window. The request
     // keeps it an agent window that later sweeps close or, once it is gone, forget.
-    if (entry) requestWindowClose(entry);
+    if (!entry || !requestWindowClose(entry)) {
+      // Its record went or changed hands during the close, so nothing asks a sweep to finish it.
+      if (emptyAfter) return { windowId, closed: false, reason: 'window_still_listed' };
+      const peer = await peerClosedWindow(entry);
+      if (peer) return peer;
+      throw new Error(`Dia was told to close window ${windowId} but still listed it, and no later close could be recorded because its agent record is gone or changed; check dia_windows`);
+    }
     return { windowId, closed: false, closeRequested: true, deferred: true, owner: window.owner, reason: 'window_still_listed',
       hint: 'Dia was told to close it but still lists it; the sweep will confirm or close it' };
   }
@@ -1360,7 +1366,7 @@ async function closeOwnWindows() {
       await sweepAgentWindows({ windows: inventory, registry: readRegistry().filter(ownOnExit), close: closeDiaWindow,
         targets: getBrowserTargets, closeTarget, alive: pidAlive, onFailure: error => failures.push(error),
         register: registerWindow, unregister: unregisterWindow, unregisterPending: unregisterPendingWindow, requestClose: requestWindowClose,
-        onClosed: (_id, entry) => recordClosed(entry),
+        onClosed: (windowId, entry) => recordClosed({ ...entry, windowId }),
         refreshRegistry: () => readRegistry().filter(ownOnExit), readWindows: async () => (await readInventory({ retry: true })).inventory });
       if (failures.length) await finishOwnClose(failures[0], 'fresh');
     } catch (error) { await finishOwnClose(error); }

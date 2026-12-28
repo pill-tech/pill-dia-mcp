@@ -137,7 +137,10 @@ export function requestWindowClose(entry, dir = WINDOW_STATE_DIR) {
   return state;
 }
 
-// Lifecycle writers use their own per-window guard. Keeping this separate from
+// Lifecycle writers hold the per-window guard. Freezes and wakes hold it alone, tool calls
+// share it. Within a process this read and write are synchronous, so sharing loses nothing;
+// two bridges using one window at once can overwrite each other's lifecycleTargets, and a
+// tab lost that way is recorded again on its next use. Keeping this separate from
 // the owner file avoids overwriting an old bridge's concurrent keep-open handoff.
 export function updateWindowLifecycle(entry, patch, dir = WINDOW_STATE_DIR) {
   const current = readRegistry(dir).find(row => !row.pending && row.windowId === entry.windowId);

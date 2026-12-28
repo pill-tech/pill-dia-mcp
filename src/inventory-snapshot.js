@@ -62,21 +62,23 @@ const lastWantedAt = file => {
   try { const at = Number(fs.readFileSync(wantedFile(file), 'utf8')); return Number.isSafeInteger(at) ? at : -1; } catch { return -1; }
 };
 
-// Returns { fd, waited }, or null when no guard could be had: a broken lock must never
-// stop a read. Only the caller's own cancellation ends the wait with an error.
-export async function acquireInventoryReadGuard(file, guardFile, { signal, now = Date.now } = {}) {
-  if (!file || !guardFile) return null;
+// Returns { waited, release }. A broken lock, or one not freed within waitMs (its holder
+// may be stopped, or Dia hung), must never stop a read: the caller then reads without it
+// and release does nothing. Only the caller's own cancellation ends this with an error.
+export async function acquireInventoryReadGuard(file, guardFile, { signal, now = Date.now, waitMs, acquire = acquireKernelGuard } = {}) {
+  const guard = { waited: false, release() {} };
+  const hold = fd => { if (fd !== null) guard.release = () => fs.closeSync(fd); return fd !== null; };
   try {
     fs.mkdirSync(dirname(guardFile), { recursive: true, mode: 0o700 });
-    const free = await acquireKernelGuard(guardFile, { signal });
-    if (free !== null) return { fd: free, waited: false };
+    if (hold(await acquire(guardFile, { signal })) || !(waitMs > 0)) return guard;
+    guard.waited = true;
     try { fs.writeFileSync(wantedFile(file), String(now()), { mode: 0o600 }); } catch { /* The reader in front may then stay throttled. */ }
-    return { fd: await acquireKernelGuard(guardFile, { wait: true, signal }), waited: true };
+    hold(await acquire(guardFile, { wait: true, signal, timeoutMs: waitMs }));
   } catch {
     signal?.throwIfAborted();
     debug('read_failed');
-    return null;
   }
+  return guard;
 }
 
 export async function saveInventorySnapshot(snapshot, file = inventorySnapshotFile(), now = Date.now) {

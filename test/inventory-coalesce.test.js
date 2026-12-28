@@ -10,6 +10,7 @@ import { createBridge } from '../src/server.js';
 import { isolatedSweep, isolatedLifecycle } from './sweep-fixture.js';
 import { changesInventory, inventoryEpoch } from '../src/inventory-context.js';
 import { closeDiaTab } from '../src/dia.js';
+import { acquireKernelGuard } from '../src/window-sweep.js';
 
 const inventory = [{ id: 'w', profiles: [{ name: 'Alpha', index: 1, tabs: [] }] }];
 const deferred = () => Promise.withResolvers();
@@ -509,4 +510,68 @@ test('a guard that cannot be had never stops a read', async t => {
   const { read, reads } = f.bridge({ file: join(blocked, 'snapshot.json') });
   const result = read(); await until(() => reads.length === 1); reads[0].resolve(inventory);
   assert.deepEqual((await result).inventory, inventory);
+});
+
+// Real time at 1:50 of the real deadlines: 90 s per tool call, 25 s per osascript, a 2 s
+// pause before the retry and a 20 s wait for other bridges.
+const SCALE = 50, scaled = seconds => seconds * 1000 / SCALE;
+const slowDia = { now: Date.now, guardWaitMs: scaled(20), nativeTimeoutMs: scaled(25), wait: () => new Promise(resolve => setTimeout(resolve, scaled(2))) };
+const toolCall = (run, context = {}) => {
+  const controller = new AbortController(), began = performance.now();
+  const timer = setTimeout(() => controller.abort(new Error('tool deadline')), scaled(90));
+  return inventoryCall.run({ signal: controller.signal, deadlineAt: Date.now() + scaled(90), readGuardWait: {}, ...context }, run)
+    .then(value => ({ value }), error => ({ error })).then(result => ({ ...result, tookMs: performance.now() - began })).finally(() => clearTimeout(timer));
+};
+const heldGuard = async (t, file) => {
+  fs.mkdirSync(join(file, '..'), { recursive: true });
+  const fd = await acquireKernelGuard(`${file}.read.guard`); t.after(() => fs.closeSync(fd));
+};
+
+for (const options of [{ retry: true }, readonly]) test(`a holder that never lets go of the read guard only delays another bridge: ${JSON.stringify(options)}`, async t => {
+  const f = peers(t); await heldGuard(t, f.file); let reads = 0;
+  const { read } = f.bridge({ ...slowDia, read: async () => { reads++; return inventory; } });
+  const { value, error, tookMs } = await toolCall(() => read(options));
+  assert.equal(error, undefined); assert.deepEqual(value.inventory, inventory); assert.equal(value.inventoryShared, false); assert.equal(reads, 1);
+  assert.ok(tookMs >= scaled(20) * 0.9, 'it waited its turn first'); assert.ok(tookMs < scaled(60), `${tookMs}`);
+});
+
+test('all reads of one call share one wait; a call without its own record shares it among its attempts', async t => {
+  const f = peers(t); await heldGuard(t, f.file); const waits = [];
+  const acquireGuard = (file, options) => { if (options.wait) waits.push(options.timeoutMs); return acquireKernelGuard(file, options); };
+  let fail = 0; const { read } = f.bridge({ ...slowDia, acquireGuard, read: async () => { if (fail-- > 0) throw new Error('osascript timed out after 25000ms'); return inventory; } });
+  await toolCall(async () => { await read({ retry: true }); await read({ retry: true }); await read(readonly); });
+  assert.equal(waits.length, 1); assert.equal(waits[0], scaled(20));
+  fail = 1; await inventoryCall.run({}, () => read({ retry: true })); assert.equal(waits.length, 2, 'the retry does not queue again');
+});
+
+test('the wait leaves room for the reads that a call still has before its deadline', async t => {
+  const f = peers(t); await heldGuard(t, f.file); const waits = [];
+  const { read } = f.bridge({ ...slowDia, acquireGuard: (file, options) => { if (options.wait) waits.push(options.timeoutMs); return acquireKernelGuard(file, options); }, read: async () => inventory });
+  const from = seconds => ({ deadlineAt: Date.now() + scaled(seconds) });
+  await toolCall(() => read({ retry: true }), from(62)); assert.ok(waits[0] > 0 && waits[0] <= scaled(62 - 57.5), `${waits[0]}`);
+  await toolCall(() => read({ retry: true }), from(55)); await toolCall(() => read(readonly), from(28)); await toolCall(() => read(), from(-1));
+  assert.equal(waits.length, 1, 'no time left: read at once');
+});
+
+test('five bridges on a hung Dia each report its timeout before their tool deadline', async t => {
+  const f = peers(t); let reads = 0;
+  const read = async () => { reads++; await new Promise(resolve => setTimeout(resolve, scaled(25))); throw new Error('osascript timed out after 25000ms'); };
+  const results = await Promise.all(Array.from({ length: 5 }, () => { const bridge = f.bridge({ ...slowDia, read }); return toolCall(() => bridge.read({ retry: true })); }));
+  for (const { error, tookMs } of results) { assert.match(error?.message || '', /osascript timed out/); assert.ok(tookMs < scaled(90), `${tookMs}`); }
+  assert.equal(reads, 10, 'one read and one retry each');
+});
+
+for (const failure of ['exits 75', 'exits 1', 'returns null']) test(`a waiting read guard whose helper ${failure} neither stops nor crashes the reader`, async t => {
+  const f = peers(t), helper = join(f.file, '..', 'helper.sh'); let calls = 0;
+  fs.writeFileSync(helper, `#!/bin/sh\nexit ${failure === 'exits 1' ? 1 : 75}\n`, { mode: 0o755 });
+  const acquireGuard = async (file, options) => {
+    calls++;
+    if (!options.wait || failure === 'returns null') return null;
+    return acquireKernelGuard(file, { ...options, perl: helper });
+  };
+  const { read } = f.bridge({ acquireGuard, read: async () => inventory });
+  for (const options of [{ retry: true }, readonly]) assert.deepEqual((await read(options)).inventory, inventory);
+  assert.equal(calls, 4);
+  // The guard is released a turn after the read: a bad release would throw here, uncaught.
+  for (let turn = 0; turn < 5; turn++) await new Promise(resolve => setImmediate(resolve));
 });
