@@ -1699,8 +1699,10 @@ export async function createTarget({ browserContextId, url }) {
   }
 }
 
-// A new top-level window in Dia's default browser context. Chromium opens it behind the
-// current window and does not activate Dia (verified on Dia 1.50 / Chrome 156).
+// A new top-level window in Dia's default browser context. While another app is
+// frontmost this does not activate Dia. When Dia is already frontmost, the window opens
+// at windows()[0], on top of the user's, despite background: true (verified on Dia
+// 1.61.0); keepFocus in server.js then restores the previous front window.
 export async function createWindowTarget(url) {
   const refused = refusedNavigationUrlError(url, { tool: 'dia_window_create' });
   if (refused) throw refused;

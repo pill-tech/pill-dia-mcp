@@ -1009,6 +1009,52 @@ JSON.stringify({ profile: profileName, windowId, windowIndex, diaPid, diaWasFron
   return { profile: native.profile, ...verified };
 }
 
+// Puts Dia's previous front window back over an agent window that a create opened
+// on top of it. Dia opens a background CDP window behind other apps, but in front
+// of its own windows when Dia is already the frontmost app.
+//
+// Every check runs in the same script as the focus(), so a user who has moved on
+// is left alone: nothing is focused unless Dia is still the frontmost app and the
+// agent window is still its front window. A minimized window stays minimized.
+// focus() goes to the tab (else the profile) the window already shows, so neither
+// changes. Dia's own scripting and NSWorkspace only: no System Events.
+export async function restoreDiaFrontWindow(previousWindowId, agentWindowId, { run = runJxa } = {}) {
+  const previous = typeof previousWindowId === "string" ? previousWindowId : "";
+  const source = `
+const Dia = Application(${quoteAppleScriptString(DIA_BUNDLE_ID)});
+${JXA_WINDOW_BY_ID}
+${jxaReadDiaWasFrontmost()}
+const previousId = ${quoteAppleScriptString(previous)}, agentId = ${quoteAppleScriptString(String(agentWindowId))};
+const frontId = ids => ids.length ? ids[0] : null;
+function restoreFront() {
+  if (diaWasFrontmost !== true) return { restored: false, reason: "app_not_frontmost", frontWindowId: null };
+  const ids = Dia.windows.id().map(String);
+  const currentFront = frontId(ids);
+  const skip = reason => ({ restored: false, reason, frontWindowId: currentFront });
+  if (currentFront !== agentId) return skip("agent_not_frontmost");
+  const prev = previousId && previousId !== agentId && ids.includes(previousId) ? diaWindowById(previousId, null) : null;
+  if (!prev) return skip("previous_missing");
+  let minimized;
+  try { minimized = Boolean(prev.minimized()); } catch (_) { return skip("previous_missing"); }
+  if (minimized) return skip("previous_minimized");
+  let focused = false;
+  try { prev.activeTab().focus(); focused = true; } catch (_) {}
+  if (!focused) { try { prev.activeProfile().focus(); focused = true; } catch (_) {} }
+  if (!focused) return skip("focus_failed");
+  // AppKit can commit the new order a moment after focus() returns.
+  let afterFront = frontId(Dia.windows.id().map(String));
+  for (let attempt = 0; attempt < ${FOCUS_RAISE_ATTEMPTS} && afterFront !== previousId; attempt++) {
+    if (typeof delay === "function") delay(${FOCUS_RAISE_SETTLE_S});
+    afterFront = frontId(Dia.windows.id().map(String));
+  }
+  const restored = afterFront === previousId;
+  return { restored, reason: restored ? null : "not_raised", frontWindowId: afterFront };
+}
+JSON.stringify(restoreFront());
+`;
+  return changesInventory(() => run(source, "restore Dia front window", "refocus"));
+}
+
 function diaTabLookupJxa(wantedExpr) {
   return `
 ${JXA_STEP}

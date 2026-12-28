@@ -72,6 +72,10 @@ export function createBridge({ owner = currentOwner(), runTool = fn => fn(), sha
   // a bridge with an injected reader keeps the full-read poll unless it injects this too.
   const findSeedWindows = dia.findDiaSeedWindows || (readInventorySource === defaultReadInventory ? diaDefaults.findDiaSeedWindows : undefined);
   const getWindowInventory = dia.getDiaWindowInventory || (readInventorySource === defaultReadInventory ? diaDefaults.getDiaWindowInventory : undefined);
+  // Real osascript only for a bridge on the real Dia: one with an injected reader or
+  // front app restores no Dia window unless it injects this too.
+  const restoreDiaFrontWindow = dia.restoreDiaFrontWindow !== undefined ? dia.restoreDiaFrontWindow
+    : (readInventorySource === defaultReadInventory && !dia.frontmostApp ? diaDefaults.restoreDiaFrontWindow : undefined);
   let logInventory = [];
   function resolveLogProfile(_tool, args) {
     if (args?.profileName) return { profile: args.profileName, profileSource: 'argument' };
@@ -479,7 +483,8 @@ loggedServer.tool("dia_tab_execute", "Execute JavaScript through Dia's supported
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // Dia's native tab creation can bring Dia forward. If it took focus from another app,
-// give focus straight back so agent work never interrupts the user.
+// give focus straight back so agent work never interrupts the user. If the user was in
+// Dia already, a new agent window opens over theirs instead: put theirs back in front.
 async function readFrontmost(read) {
   const started = performance.now();
   let app = null;
@@ -495,6 +500,25 @@ async function keepFocus(fn) {
   try { before = await readFrontmost('before'); }
   finally { endBefore(); }
   throwIfCancelled();
+  // fn reports a window it opened (never an adopted one) as soon as it exists, so a
+  // failed navigation that keeps the window open is covered too.
+  let windowMeta = null;
+  const onWindowCreated = meta => { windowMeta = meta; };
+  const canRestoreDiaWindow = () => Boolean(isDiaApp(before) && windowMeta?.windowId && windowMeta.previousFrontWindowId
+    && windowMeta.previousFrontWindowId !== windowMeta.windowId && typeof restoreDiaFrontWindow === 'function');
+  // Best effort: only cancellation escapes. The cheap front app read comes first, so a
+  // user who left Dia costs no osascript; the script then checks both windows itself.
+  const restoreDiaWindow = async () => {
+    markFocusGuardSkipped(null);
+    const after = await readFrontmost('after');
+    try {
+      // As below: an overlapping dia_tab_focus or dia_profile_focus chose the front window.
+      if (!isDiaApp(after) || focusIntent.covers(startedAt)) return false;
+      throwIfCancelled();
+      const outcome = await withinCall(restoreDiaFrontWindow(windowMeta.previousFrontWindowId, windowMeta.windowId));
+      return Boolean(outcome?.restored);
+    } catch (_) { throwIfCancelled(); return false; }
+  };
   // Only a non-Dia front app can lose focus to Dia. The settle gives a steal by the
   // native tab creation time to show before the after-read, so it starts when fn
   // reports that creation; the CDP navigation and seed close after it never
@@ -517,12 +541,13 @@ async function keepFocus(fn) {
   };
   let result;
   try {
-    result = await fn(startAfterCheck);
+    result = await fn(startAfterCheck, onWindowCreated);
     throwIfCancelled();
     let restored = false;
     const endAfter = startWindowPhase('focusGuardAfter');
     try {
       if (!before) markFocusGuardSkipped('before_unavailable');
+      else if (canRestoreDiaWindow()) restored = await restoreDiaWindow();
       else if (isDiaApp(before)) markFocusGuardSkipped('dia_frontmost');
       else {
         startAfterCheck();
@@ -535,6 +560,12 @@ async function keepFocus(fn) {
     // A check that already started finishes (and restores at most once) before
     // cleanup, so a failed create never leaves Dia in front.
     if (afterCheck) await afterCheck.catch(() => {});
+    // A failed navigation keeps its agent window open, so the user's still goes back on top.
+    if (error instanceof tabsDefaults.TabNavigationError && canRestoreDiaWindow()) {
+      const endAfter = startWindowPhase('focusGuardAfter');
+      try { await restoreDiaWindow(); }
+      finally { endAfter(); }
+    }
     markFocusGuardSkipped('create_failed');
     if (error instanceof tabsDefaults.TabNavigationError || !result?.window) throw error;
     try { await result.window.creation.close(); }
@@ -555,9 +586,10 @@ async function recordCreatedTab(windowId, profileName, { tabId, targetId }) {
   finally { endRegistry(); }
 }
 
-async function createAgentTab({ profileName, url, label, keepOpen, excludeWindowIds, initialInventory, onNativeCreated }) {
+async function createAgentTab({ profileName, url, label, keepOpen, excludeWindowIds, initialInventory, onNativeCreated, onWindowCreated }) {
   // newWindow is a dia_tab_create phase only; dia_window_create times these steps itself.
   const window = await windowPhase('newWindow', () => createAgentWindow({ profileName, label, keepOpen, excludeWindowIds, initialInventory }));
+  if (!window.adopted) onWindowCreated?.({ windowId: window.windowId, previousFrontWindowId: window.previousFrontWindowId });
   let succeeded = false;
   try {
     throwIfCancelled();
@@ -587,10 +619,10 @@ async function createAgentTab({ profileName, url, label, keepOpen, excludeWindow
 
 loggedServer.tool("dia_window_create", "Open a separate Dia agent window behind the user's windows and create a tab for the given profile in it. Use this for agent browsing so the user's own Dia window, tabs and selected profile are never touched. Returns windowId, tabId and targetId; pass tabId to the page tools and close the window with dia_window_close when finished. The window stays behind other apps; call dia_tab_focus only when a step truly needs the user (OAuth approval, 2FA, payment confirmation).", { profileName: z.string().min(1).describe("Dia profile name exactly as dia_profiles lists it, e.g. Work"), url: z.string().url().default("about:blank"), label: z.string().max(80).optional().describe("Short note about the task, shown in dia_windows"), keepOpen: z.boolean().default(false).describe("Keep the window after this session ends (for a hand-off to the user); otherwise it is closed when the session ends, or, for a conversation that keeps its windows across turns, once nobody has used it for a while") }, async ({ profileName, url, label, keepOpen }) => safely(async () => {
   assertNavigable(url, "dia_window_create");
-  const { result: created, focusRestored, frontAppBefore } = await keepFocus(async onNativeCreated => {
-    return createAgentTab({ profileName, url, label, keepOpen, onNativeCreated });
+  const { result: created, focusRestored, frontAppBefore } = await keepFocus(async (onNativeCreated, onWindowCreated) => {
+    return createAgentTab({ profileName, url, label, keepOpen, onNativeCreated, onWindowCreated });
   });
-  return { windowId: created.window.windowId, ...created.tab, agentWindow: true, swept: created.window.swept, frontAppBefore, focusRestored };
+  return { windowId: created.window.windowId, ...created.tab, agentWindow: true, mayChangeActiveProfile: false, swept: created.window.swept, frontAppBefore, focusRestored };
 }, "dia_window_create"));
 
 loggedServer.tool("dia_windows", "List Dia windows with their owner: user (the user's own windows; do not open tabs there), this_session (agent windows this session, or an earlier turn of this conversation, opened), other_agent (another live agent session, or another conversation's window kept for its next turn) or orphaned_agent (session ended and the window is no longer kept); unknown means unresolved pending ownership and is excluded from main-window routing. By default one compact row per window (id, owner, profile, tab count, active tab title; focused: true on the focused window only), under 4 KB: agent windows are kept first (kept rows stay in listing order) and omitted counts windows left out; filter with profile and owner (agent = any agent window). detail \"full\" returns every field plus pendingAgentWindows (unmatched records) and agentWindowCreations, paged with a next cursor. Read-only: it never launches or restarts Dia; when Dia is not in debug mode the list comes from scripting alone, with cdp.reachable false.", { detail: detailParam, cursor: cursorParam, profile: profileFilterParam, owner: z.enum(OWNER_FILTERS).optional().describe("Only windows with this owner; agent matches this_session, other_agent and orphaned_agent") }, async (args = {}) => safely(async () => {
@@ -992,7 +1024,7 @@ loggedServer.tool("dia_tab_create", "Create a new Dia tab in a selected profile.
     setLogTabRef(agentWindowAge(own));
     const { result, focusRestored } = await keepFocus(onNativeCreated => createTabIn(own.windowId, true, onNativeCreated));
     await recordCreatedTab(own.windowId, profileName, result);
-    return { windowId: own.windowId, ...result, agentWindow: true, newWindow: false, focusRestored };
+    return { windowId: own.windowId, ...result, agentWindow: true, mayChangeActiveProfile: false, newWindow: false, focusRestored };
   }
   const initialState = await windowPhase('inventoryWait', () => readInventory({ retry: true }));
   const { inventory } = initialState;
@@ -1005,10 +1037,10 @@ loggedServer.tool("dia_tab_create", "Create a new Dia tab in a selected profile.
     if (!existing) {
       endLookup();
       setLogTabRef({ tabSeen: false, tabAgeBucket: 'never_seen', tabAgeSource: 'new_window' });
-      const { result: created, focusRestored } = await keepFocus(async onNativeCreated => {
-        return createAgentTab({ profileName, url, label: "", initialInventory: isPreparedInventory(initialState) ? inventory : undefined, onNativeCreated });
+      const { result: created, focusRestored } = await keepFocus(async (onNativeCreated, onWindowCreated) => {
+        return createAgentTab({ profileName, url, label: "", initialInventory: isPreparedInventory(initialState) ? inventory : undefined, onNativeCreated, onWindowCreated });
       });
-      return { windowId: created.window.windowId, ...created.tab, agentWindow: true, newWindow: true, focusRestored };
+      return { windowId: created.window.windowId, ...created.tab, agentWindow: true, mayChangeActiveProfile: false, newWindow: true, focusRestored };
     }
     windowId = existing.windowId;
   }
@@ -1034,7 +1066,7 @@ loggedServer.tool("dia_tab_create", "Create a new Dia tab in a selected profile.
     // The wake above already holds this window's lease; only the new tab is left to record.
     await recordCreatedTab(windowId, profileName, result);
     if (recovered) await windowPhase('seedClose', () => closeRecoveredSeed(recovered, { targets: getBrowserTargets, closeTarget }).catch(() => {}));
-    return { windowId, ...result, agentWindow: true, newWindow: false, focusRestored };
+    return { windowId, ...result, agentWindow: true, mayChangeActiveProfile: false, newWindow: false, focusRestored };
   }
   const { active: activeBefore } = await windowPhase('activeProfile', () => readActiveProfile(windowId));
   const created = await run();
@@ -1063,7 +1095,7 @@ loggedServer.tool("dia_tab_recreate", "Explicitly replace a hung or unwakeable s
     // or create one, so the old window can be retired after verification.
     const existing = reusableWindow(profileName, own, registry);
     if (!existing) {
-      const { result } = await keepFocus(onNativeCreated => createAgentTab({ profileName, url, keepOpen, label, excludeWindowIds: [oldWindowId], initialInventory: inventory, onNativeCreated }));
+      const { result } = await keepFocus((onNativeCreated, onWindowCreated) => createAgentTab({ profileName, url, keepOpen, label, excludeWindowIds: [oldWindowId], initialInventory: inventory, onNativeCreated, onWindowCreated }));
       return { ...result.tab, windowId: result.window.windowId, keepOpen };
     }
     assertWindowNotClosing(existing.windowId, readRegistry());

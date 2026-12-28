@@ -120,6 +120,9 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
       }
       const baseline = counts(inventory);
       Object.assign(diagnostics, { beforeWindows: baseline.windows, beforeTabs: baseline.tabs, afterWindows: baseline.windows, afterTabs: baseline.tabs });
+      // Dia's front window before the create, for keepFocus to put back: when Dia is
+      // the frontmost app, the new window opens on top of it.
+      const previousFrontWindowId = inventory.find(window => window.frontmost === true)?.id ?? inventory[0]?.id ?? null;
       const seed = `about:blank#dia-agent-window-${randomUUID()}`;
       let beforeTargets;
       const endTargets = startWindowPhase('windowPrepare');
@@ -371,7 +374,7 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
         registerWindow(window.id, { ...pending, seed, seedTargetId: created.targetId });
         unregisterPendingWindow(seed);
         creation.resource.identity.ownership = "recorded as an agent window";
-        return { windowId: window.id, seedTargetId: created.targetId, swept, creation, closeSeed };
+        return { windowId: window.id, previousFrontWindowId, seedTargetId: created.targetId, swept, creation, closeSeed };
       } catch (error) {
         diagnostics.targetEvents ||= trace?.events;
         if (creation.resource.disposed) throw error;
