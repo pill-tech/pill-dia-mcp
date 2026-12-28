@@ -1047,7 +1047,7 @@ loggedServer.tool("dia_tab_recreate", "Explicitly replace a hung or unwakeable s
   tabId: z.string().min(1).optional(), targetId: z.string().min(1).optional(),
   profile: z.string().min(1).optional(), closeOld: z.boolean().default(true), label: z.string().max(80).optional()
 }, async args => safely(() => recreateTab(args, {
-  targets: getBrowserTargets, inventory: readInventorySource, readRegistry, classify: classifyWindows, bindings: tabBindings,
+  targets: getBrowserTargets, inventory: readInventorySource, readRegistry, classify: classifyWindows, bindings: tabBindings, history: tabHistory,
   getWindowForTarget, assertNotClosing: assertWindowNotClosing, closeTarget: (id, options) => closeTargetViaBrowser(id, { ...options, waitForDestroyed: true }),
   create: async ({ profileName, url, keepOpen, label, oldWindowId, initialInventory }) => {
     assertNavigable(url, "dia_tab_recreate");

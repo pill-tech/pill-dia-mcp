@@ -112,9 +112,11 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
   // natively like any shareable read, stale fallback included. reuse: false
   // skips hot, page and in-flight reuse but keeps a shareable read's publishing
   // and stale fallback (a mapper that needs native evidence for a shared read).
+  // joinProof lets it still join another reuse: false read in flight, so parallel
+  // mappers that need such evidence make one read, not one each.
   // askDespiteSibling skips only another process's cooldown: parallel callers still
   // join one read, and once that times out this process's own cooldown holds.
-  async function readInventory({ allowStale = false, retry = false, pageReuseMs = 0, pageReuseIf, reuse = true, askDespiteSibling = false, tool = inventoryCall.getStore()?.tool || "unknown" } = {}) {
+  async function readInventory({ allowStale = false, retry = false, pageReuseMs = 0, pageReuseIf, reuse = true, joinProof = false, askDespiteSibling = false, tool = inventoryCall.getStore()?.tool || "unknown" } = {}) {
     const call = inventoryCall.getStore();
     const guarded = Boolean(call?.trackMutation) || Number.isInteger(call?.mutationGuardFd);
     const shareable = allowStale && !retry && !guarded;
@@ -215,7 +217,7 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
     // caller wants Dia asked although another process saw it time out.
     const startShared = timing => {
       const controller = new AbortController();
-      const shared = { epoch: inventoryEpoch(), timing, ask: askDespiteSibling, controller, callers: new Set() };
+      const shared = { epoch: inventoryEpoch(), timing, ask: askDespiteSibling, proof: !reuse, controller, callers: new Set() };
       inFlight = shared;
       shared.result = inventoryCall.run({ ...call, signal: controller.signal }, async () => {
         try { return await fresh(reuse ? shared : null, timing); }
@@ -250,7 +252,7 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
         const result = await observed("inventory", "inventory.read", async () => { try {
           throwIfCancelled();
           let result;
-          const joined = shareable && reuse && inFlight?.epoch === inventoryEpoch() ? inFlight : null;
+          const joined = shareable && inFlight?.epoch === inventoryEpoch() && (reuse || (joinProof && inFlight.proof)) ? inFlight : null;
           if (joined) {
             fields.props.shared = 'inflight';
             timing = joined.timing;
@@ -406,7 +408,8 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
   reuseMs = Number(process.env.DIA_EVALUATE_INVENTORY_REUSE_MS ?? 60_000) } = {}) {
   // lastMappedInventory: the native inventory lastMapped was proved from.
   let lastMapped, lastMappedInventory;
-  // Mappings still running that may yet prove an inventory, oldest first.
+  // Mappings still running that may yet prove an inventory. rows: the native inventory
+  // it maps, once read. A call that got cached rows proves nothing and leaves at once.
   const mappings = new Set();
   // Whether a fresh mapping proved every window/profile row and tab of this
   // inventory: the same proof the cached branch below asks of shared reads.
@@ -414,23 +417,26 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
     lastMapped?.some(previous => previous.profile === profile.name && previous.windowId === window.id &&
       profile.tabs.every(tab => previous.tabs.some(prior => prior.id === tab.id)))));
   async function readMappedState(options = {}) {
-    const earlier = [...mappings];
-    let release;
-    const done = new Promise(resolve => { release = resolve; });
-    const finish = () => { mappings.delete(done); release(); };
-    mappings.add(done);
-    try { return await mapState(options, earlier, finish); }
-    finally { finish(); }
+    const mapping = { mutation: Boolean(options.mutation) };
+    mapping.ended = new Promise(resolve => { mapping.end = () => { mappings.delete(mapping); resolve(); }; });
+    mappings.add(mapping);
+    try { return await mapState(options, mapping); }
+    finally { mapping.end(); }
   }
-  // Waits until the read's own mapping has proved it, or no earlier one can any more.
-  // Each call waits only for mappings that started before it, so waits never form a circle.
-  async function awaitProof(inventory, earlier) {
-    const waiting = new Set(earlier);
-    while (waiting.size && lastMappedInventory !== inventory) {
-      await withinCall(Promise.race([...waiting].map(done => done.then(() => waiting.delete(done)))));
+  // Waits until the read's own mapping has proved it, or no running one can any more.
+  // Rows that an earlier mapping covers wait only for a mapping that may be their own:
+  // a mutation's read is never shared, so it is not one. Only calls with cached rows
+  // wait, and they have left the set, so waits never form a circle or a queue.
+  async function awaitProof(inventory) {
+    const waiting = new Set(mappings);
+    const mayOwn = ({ mutation, rows }) => rows ? rows === inventory : !mutation;
+    while (lastMappedInventory !== inventory) {
+      const useful = mappingCovers(inventory) ? [...waiting].filter(mayOwn) : [...waiting];
+      if (!useful.length) return;
+      await withinCall(Promise.race(useful.map(mapping => mapping.ended.then(() => waiting.delete(mapping)))));
     }
   }
-  async function mapState({ mutation = false, reusedInventory, preparedInventory, requireMappingProof = true, pageReuseMs = 0, reuse = true, askDespiteSibling = false }, earlier, finish) {
+  async function mapState({ mutation = false, retry = mutation, reusedInventory, preparedInventory, requireMappingProof = true, pageReuseMs = 0, reuse = true, joinProof = false, askDespiteSibling = false }, mapping) {
     // A tool that already read native inventory itself in this call hands it over,
     // so the lookup does not spawn a second AppleScript read. Only a genuine fresh
     // read qualifies: cached, shared or reused inventory always reads again.
@@ -440,15 +446,13 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
     // after a wasted page reuse, targets() call and mapping, so read natively
     // (shareable, with fallback) now instead.
     const state = reusedInventory || (isPreparedInventory(preparedInventory) ? preparedInventory
-      : await inventory({ allowStale: !mutation, retry: mutation, ...(reuse ? {} : { reuse: false }), ...(askDespiteSibling ? { askDespiteSibling } : {}),
+      : await inventory({ allowStale: !mutation, retry, ...(reuse ? {} : { reuse: false, joinProof }), ...(askDespiteSibling ? { askDespiteSibling } : {}),
         ...(!mutation && reuse && pageReuseMs > 0 ? { pageReuseMs, pageReuseIf: result => mappingCovers(result.inventory) } : {}) }));
     const cached = isCachedInventory(state);
     // Inventory can finish before its starter proves the native/CDP identity.
     // Joiners wait for that proof, retaining their own cancellation and result.
-    if (state.inventoryShared) await awaitProof(state.inventory, earlier);
-    // Cached rows prove nothing new, so later joiners need not wait for this mapping,
-    // unless the proof check below is about to read natively.
-    if (cached && !(state.inventoryShared && requireMappingProof && !mappingCovers(state.inventory))) finish();
+    if (cached) mapping.end(); else mapping.rows = state.inventory;
+    if (state.inventoryShared) await awaitProof(state.inventory);
     for (const tabId of bindings.keys()) history.record(tabId);
     if (!cached) history.inventory(state.inventory);
     const targetInfos = await withinCall(targets());
@@ -488,8 +492,9 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
         // for a hot or in-flight read. Obtain fresh native evidence rather than
         // matching cached URLs to CDP, through a read-only native read: it keeps
         // the stale fallback a page read has, instead of a mutation's retried read
-        // with none. Its result is never shared, so this check cannot repeat.
-        return readMappedState({ reuse: false });
+        // with none. Parallel callers share that read and its mapping. Should this
+        // fail too, the next read is this call's own, so the check cannot repeat again.
+        return readMappedState({ reuse: false, joinProof: reuse });
       }
     } else {
       let memory = {};
@@ -562,16 +567,25 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
         // removed its binding and the fresh inventory offers a URL match.
         targetId ||= reusedBinding.targetId;
       }
-      const proveShared = async () => {
+      const unproved = () => {
         // Nothing Dia answers brings a closed target back: resolve() reports it.
-        if (!state.inventoryShared || closedTarget(state, profileName, tabId)) return;
+        if (!state.inventoryShared || closedTarget(state, profileName, tabId)) return false;
         const binding = bindings.get(boundTabId);
         const rows = state.profiles.filter(profile => profile.profile === profileName);
         const proved = rows.length && rows.every(profile => profile.mappingStatus === 'mapped');
         const tabProved = !tabId || rows.some(profile => profile.tabs.some(tab => tab.id === tabId && tab.targetMatches.length));
         // A new binding proves its target even if the cache predates creation.
         // Unbound tabs need fresh evidence when no earlier mapping proves them.
-        if (binding?.profileName !== profileName && (!proved || !tabProved)) state = await readMappedState({ mutation: true });
+        return binding?.profileName !== profileName && (!proved || !tabProved);
+      };
+      const proveShared = async () => {
+        if (!unproved()) return;
+        // Parallel calls that need this evidence share one read. Its own mapping proves
+        // these rows as well as another read here would.
+        state = await readMappedState({ reuse: false, joinProof: true, requireMappingProof: false });
+        if (!state.inventoryStale && (!unproved() || lastMappedInventory === state.inventory)) return;
+        // After a timeout this read is the retry: a third deadline would outlast the tool's.
+        state = await readMappedState({ mutation: true, retry: !state.inventoryTimeout });
       };
       await proveShared();
       const resolve = () => resolveFromState(state, { profileName, tabId, targetId, boundTabId });

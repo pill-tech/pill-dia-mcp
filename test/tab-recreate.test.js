@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { recreateTab } from '../src/tab-recreate.js';
 import { logContext, safeLine } from '../src/toollog.js';
 import { assertMayCloseWindow } from '../src/window-close.js';
+import { createTabHistory } from '../src/error-metadata.js';
 
 const oldId = 'A'.repeat(32), newId = 'B'.repeat(32);
 function fixture({ owner = 'this_session', failNew = false, keepOpen = false, closeFails = false, moved = false } = {}) {
@@ -79,6 +80,30 @@ test('old resolution uses browser methods only; tabId resolves saved lifecycle i
   f.deps.bindings.clear();
   await f.run({ targetId: undefined, tabId: 'abcd' });
   assert.ok(f.methods.every(method => ['Target.getTargets', 'Browser.getWindowForTarget', 'Runtime.evaluate:new'].includes(method)));
+});
+// The tab was bound until its target closed, and its window's record does not list it.
+function closedTab({ listed = false, other = 'https://example.test/private?q=secret' } = {}) {
+  const f = fixture(), pages = f.deps.targets;
+  f.bindings.clear(); f.registry[0].lifecycleTargets = [{ targetId: newId, tabId: 'other' }];
+  f.deps.history = createTabHistory(); f.deps.history.close('abcd', { profileName: 'Alpha', targetId: oldId });
+  f.deps.targets = async () => [...(await pages()).filter(page => listed || page.targetId !== oldId), { type: 'page', targetId: newId, url: other, browserContextId: 'context' }];
+  return f;
+}
+for (const targetId of [undefined, newId]) test(`a closed bound tab is never replaced through another page with its URL${targetId ? ' that the call names' : ''}`, async () => {
+  const f = closedTab();
+  await assert.rejects(f.run({ tabId: 'abcd', targetId }), error => error.errorClass === 'target_closed' && /tab abcd is gone; nothing was opened or closed/.test(error.message));
+  assert.deepEqual(f.created, []); assert.deepEqual(f.closed, []);
+  assert.equal(f.logs.find(line => line.name === 'tab.recreate').ok, false);
+});
+test('a closed target that is listed again is the only page its tab may name', async () => {
+  const again = closedTab({ listed: true, other: 'https://other.test/' });
+  again.registry[0].lifecycleTargets = [];
+  await again.run({ tabId: 'abcd', targetId: undefined, closeOld: false }); assert.equal(again.created.length, 1);
+  const named = closedTab({ listed: true });
+  await assert.rejects(named.run({ tabId: 'abcd', targetId: newId }), /different tabs/);
+  // The old target moved on, and another page has the tab's URL now.
+  const moved = closedTab({ listed: true }); moved.navigateOld('https://moved.test/');
+  await assert.rejects(moved.run({ tabId: 'abcd', targetId: undefined })); assert.deepEqual([...named.created, ...moved.created], []);
 });
 test('mismatched tabId/targetId and profile refused', async () => {
   for (const args of [{ targetId: newId, tabId: 'abcd' }, { profile: 'lima' }]) {

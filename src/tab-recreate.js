@@ -4,6 +4,7 @@ import { inventoryCall, withinCall, throwIfCancelled } from './inventory-context
 import { commitCreations } from './creation.js';
 import { observed, safeHost, setLogProfile, setLogTarget } from './toollog.js';
 import { safeErrorMessage } from './redact.js';
+import { tabLookupError } from './error-metadata.js';
 
 // Runs the old tab's cleanup on its own deadline, early enough before the tool's that the
 // caller still gets the verified replacement's ids. Cancelling the call still ends it.
@@ -26,7 +27,7 @@ async function withCloseDeadline(closeTimeoutMs, fn) {
 
 // Discovery deliberately avoids tabTarget/lifecycle.touch: even a navigation
 // history read or wake attempt can wait forever on the page being replaced.
-export async function recreateTab(args, { targets, inventory, readRegistry, classify, bindings,
+export async function recreateTab(args, { targets, inventory, readRegistry, classify, bindings, history,
   getWindowForTarget, assertNotClosing, create, check, closeTarget, closeEmptyWindow, commit = commitCreations, closeTimeoutMs }) {
   const props = { phaseMs: {}, outcome: 'resolve_failed', closedOld: false, closedOldWindow: false };
   const ids = {};
@@ -86,6 +87,14 @@ export async function recreateTab(args, { targets, inventory, readRegistry, clas
       const saved = registry.filter(row => !row.pending).flatMap(row => (row.lifecycleTargets || []).map(ref => ({ ...ref, windowId: row.windowId })));
       const tabTargets = new Set([...refs, ...saved].filter(ref => ref.tabId === args.tabId).map(ref => ref.targetId));
       if (args.tabId && args.targetId && tabTargets.size && !tabTargets.has(args.targetId)) throw new Error('tabId and targetId identify different tabs');
+      // The page of a bound tab whose target closed is gone: matching the tab by URL below
+      // would find another page. A target that is listed again never closed.
+      const closed = args.tabId && !tabTargets.size ? history?.closedBinding(args.tabId) : null;
+      if (closed) {
+        if (!pages.some(page => page.type === 'page' && page.targetId === closed.targetId)) throw tabLookupError(`Bound CDP target for tab ${args.tabId} is gone; nothing was opened or closed`, 'target_closed');
+        if (args.targetId && args.targetId !== closed.targetId) throw new Error('tabId and targetId identify different tabs');
+        tabTargets.add(closed.targetId);
+      }
       const state = await withinCall(inventory({ retry: true, allowStale: false }));
       if (state.inventoryStale) throw new Error('Fresh inventory is required to establish old tab ownership');
       native = state.inventory;

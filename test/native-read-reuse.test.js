@@ -226,7 +226,7 @@ function createFixture(t, { agents = [], sweep = async () => [], snapshots = fal
       { frozen: { at: Date.now(), windowId: CHROMIUM_IDS[id], targetIds: [targetId] } }, dir),
     register: (id, value) => registry.registerWindow(id, value), unregister: id => registry.unregisterWindow(id),
     requestClose: id => windows.requestWindowClose(registry.readRegistry().find(entry => entry.windowId === id), dir),
-    addWindow, bindings, call, readNative: () => readInventory(),
+    addWindow, bindings, dir, call, readNative: () => readInventory(),
     closeNativeTab: tabId => { for (const window of inventory) for (const profile of window.profiles) profile.tabs = profile.tabs.filter(tab => tab.id !== tabId); },
     moveNativeTab: (tabId, id) => { const tabs = inventory.flatMap(window => window.profiles.flatMap(profile => profile.tabs)); const tab = tabs.find(tab => tab.id === tabId);
       for (const window of inventory) window.profiles[0].tabs = [...window.profiles[0].tabs.filter(tab => tab.id !== tabId), ...(window.id === id ? [tab] : [])]; },
@@ -629,6 +629,17 @@ test('naming the other page beside the closed tab fails too, but its own targetI
   const f = await agedWindow(t); f.closeTarget('new-target'); f.addTarget('other-target', URL_A);
   assert.equal((await f.call('dia_evaluate', { ...EVALUATE, tabId: 'new-tab', targetId: 'other-target' })).props.errorClass, 'target_closed');
   await f.run('dia_evaluate', { ...EVALUATE, targetId: 'other-target' }); assert.equal(f.events.at(-1), 'evaluate other-target');
+});
+
+test('dia_tab_recreate by the closed tab never replaces another page with its URL', async t => {
+  const f = await agedWindow(t); f.closeTarget('new-target');
+  assert.equal((await f.call('dia_evaluate', { ...EVALUATE, tabId: 'new-tab' })).props.errorClass, 'target_closed');
+  // The window's record no longer lists the tab, but does list the other page.
+  f.forget('created', 'new-tab'); f.addTarget('other-target', URL_A);
+  windows.updateWindowLifecycle(f.entry('created'), { lifecycleTargets: [{ targetId: 'other-target' }] }, f.dir);
+  const before = f.events.length, { result, props } = await f.call('dia_tab_recreate', { tabId: 'new-tab', closeOld: true });
+  assert.equal(result.isError, true); assert.match(result.content[0].text, /Bound CDP target for tab new-tab is gone/); assert.equal(props.errorClass, 'target_closed');
+  assert.deepEqual(f.events.slice(before), [], 'no read, no new tab');
 });
 
 test('a bound target missing from one listing only is not held closed', async t => {

@@ -410,6 +410,106 @@ test('a mutation maps its own fresh read without waiting for a read-only mapping
   pages.resolve(profileTargets()); assertProfileMappings(await leader);
 });
 
+// A clock-free reader: hot rows stay hot, and each native read waits until it is settled.
+function mapper({ targets = async () => profileTargets(), ...options } = {}) {
+  const reads = [], bindings = new Map();
+  const read = createInventoryReader({ file: null, hotMs: 60_000, log() {}, read: () => { const pending = deferred(); reads.push(pending); return pending.promise; }, ...options });
+  return { reads, read, bindings, ...createMappedStateReader({ inventory: read, bindings, targets }) };
+}
+const turns = async (count = 20) => { for (let turn = 0; turn < count; turn++) await new Promise(resolve => setImmediate(resolve)); };
+
+for (const kind of ['tab lookup', 'dia_profiles']) test(`rows an earlier mapping covers do not wait for an unrelated slow mutation: ${kind}`, async () => {
+  const f = mapper(), first = f.readMappedState(); f.reads[0].resolve(profileInventory()); await first;
+  const raw = f.read({ allowStale: true, reuse: false }); f.reads[1].resolve(profileInventory()); await raw;
+  const mutation = f.readMappedState({ mutation: true });
+  if (kind === 'tab lookup') assert.equal((await f.tabTarget({ profileName: 'Alpha', tabId: 'p' })).target.targetId, 'alpha-target');
+  else assertProfileMappings(await f.readMappedState());
+  assert.equal(f.reads.length, 3); f.reads[2].resolve(profileInventory()); await mutation;
+});
+
+test('covered rows still wait for the mapping of their own read, not for an outdated one', async () => {
+  let pages = profileTargets().map(target => ({ ...target, targetId: `old-${target.targetId}` })), gate;
+  const entered = deferred(), f = mapper({ hotMs: 0, targets: async () => { const now = pages; entered.resolve(); await gate; return now; } });
+  const first = f.readMappedState(); f.reads[0].resolve(profileInventory()); await first;
+  // Dia replaced both pages' targets, which the first mapping cannot know.
+  pages = profileTargets(); const hold = deferred(); gate = hold.promise;
+  const leader = f.readMappedState(), joining = f.readMappedState(), lookup = f.tabTarget({ profileName: 'Alpha', tabId: 'p' });
+  f.reads[1].resolve(profileInventory()); await turns(); hold.resolve();
+  for (const state of await Promise.all([leader, joining])) assertProfileMappings(state);
+  assert.equal((await lookup).target.targetId, 'alpha-target'); assert.equal(f.reads.length, 2);
+});
+
+const withClosedTab = () => { const rows = profileInventory(); rows[0].profiles[0].tabs.push({ id: 'closed', url: 'https://example.test/closed' }); return rows; };
+// Rows from a raw read that nothing mapped, listing a tab that has closed since: no later
+// mapping covers them, so every joiner needs native evidence.
+async function unprovedJoiners({ mappers = 5, lookups = ['p', 'e'], ...options } = {}) {
+  const f = mapper(options), raw = f.read(readonly); f.reads[0].resolve(withClosedTab()); await raw;
+  const controllers = Array.from({ length: mappers }, () => new AbortController());
+  const maps = controllers.map(controller => cancellable(controller, () => f.readMappedState()));
+  const tabs = lookups.map(tabId => f.tabTarget({ profileName: tabId === 'p' ? 'Alpha' : 'Charlie', tabId }));
+  await turns(); return { ...f, controllers, maps, tabs };
+}
+const assertLookups = async tabs => assert.deepEqual((await Promise.all(tabs)).map(state => state.target.targetId), ['alpha-target', 'charlie-target']);
+
+test('unproved joiners share one proof read instead of reading one after another', async () => {
+  const f = await unprovedJoiners(); assert.equal(f.reads.length, 2, 'the raw read and one proof');
+  f.reads[1].resolve(profileInventory());
+  for (const state of await Promise.all(f.maps)) { assertProfileMappings(state); assert.equal(state.profiles[0].tabs.length, 1); }
+  await assertLookups(f.tabs); assert.equal(f.reads.length, 2);
+});
+
+for (const cancelled of [0, 1, 2, 3, 4]) test(`cancelling mapper ${cancelled + 1} of 5 leaves the shared proof read to the others`, async () => {
+  const f = await unprovedJoiners(), reason = Error('cancelled by client'), rejected = assert.rejects(f.maps[cancelled], error => error === reason);
+  f.controllers[cancelled].abort(reason); await rejected; f.reads[1].resolve(profileInventory());
+  for (const state of await Promise.all(f.maps.filter((_, index) => index !== cancelled))) assertProfileMappings(state);
+  await assertLookups(f.tabs); assert.equal(f.reads.length, 2);
+});
+
+test('a proof whose own mapping fails sends each joiner to a read of its own, once', async () => {
+  let calls = 0; const failure = Error('CDP unavailable');
+  // Three mappers list targets for the unproved rows first; the next one maps the proof.
+  const f = await unprovedJoiners({ mappers: 3, lookups: [], targets: async () => { if (++calls === 4) throw failure; return profileTargets(); } });
+  const settled = Promise.allSettled(f.maps); assert.equal(f.reads.length, 2);
+  f.reads[1].resolve(withClosedTab()); await turns();
+  assert.equal(f.reads.length, 4, 'neither waits for the other'); for (const pending of f.reads.slice(2)) pending.resolve(profileInventory());
+  const results = await settled; assert.deepEqual(results.filter(result => result.status === 'rejected').map(result => result.reason), [failure]);
+  for (const { value } of results.filter(result => result.status === 'fulfilled')) assertProfileMappings(value);
+  assert.equal(f.reads.length, 4);
+});
+
+test('a shared proof read that times out gives every mapper its stale fallback', async () => {
+  const f = await unprovedJoiners({ lookups: [] }); f.reads[1].reject(Error('osascript timed out after 25000ms'));
+  for (const state of await Promise.all(f.maps)) { assert.equal(state.inventoryStale, true); assert.equal(state.inventoryTimeout, true); }
+  assert.equal(f.reads.length, 2);
+});
+
+for (const [name, message, own] of [['times out: once', 'osascript timed out after 25000ms', 1], ['fails otherwise: with its retries', 'Dia scripting: bulk_failed:identity_changed', 2]]) {
+  test(`a lookup reads for itself when the shared proof read ${name}`, async () => {
+    const f = await unprovedJoiners({ mappers: 1, lookups: ['p'], wait: async () => {} }), error = Error(message);
+    f.reads[1].reject(error); await Promise.all(f.maps); await turns(); assert.equal(f.reads.length, 3);
+    const failing = own === 1 ? assert.rejects(f.tabs[0], value => value === error) : null;
+    f.reads[2].reject(error); await turns(); assert.equal(f.reads.length, 2 + own);
+    if (failing) return failing;
+    f.reads[3].resolve(profileInventory()); assert.equal((await f.tabs[0]).target.targetId, 'alpha-target');
+  });
+}
+
+test('a lookup of a profile that stays unmapped shares the proof and reads no more', async () => {
+  const f = await unprovedJoiners({ targets: async () => profileTargets().slice(1) });
+  const failed = assert.rejects(f.tabs[0], /could not be mapped/);
+  f.reads[1].resolve(profileInventory()); await failed; await Promise.all(f.maps);
+  assert.equal((await f.tabs[1]).target.targetId, 'charlie-target'); assert.equal(f.reads.length, 2);
+});
+
+test('only a proof read in flight takes joiners that need a proof, and none after a window or tab change', async () => {
+  const f = mapper(), proof = { ...readonly, reuse: false, joinProof: true };
+  const plain = f.read(readonly), first = f.read(proof), second = f.read(proof), own = f.read({ ...readonly, reuse: false });
+  assert.equal(f.reads.length, 3); await changesInventory(async () => {});
+  const later = f.read(proof); assert.equal(f.reads.length, 4);
+  for (const pending of f.reads) pending.resolve(profileInventory());
+  assert.deepEqual((await Promise.all([plain, first, second, own, later])).map(result => result.inventoryShared), [false, false, true, false, false]);
+});
+
 // Bridges are processes; readers of their own that share one snapshot file stand in for
 // them, with the real kernel guard between them.
 function peers(t, { now = () => 10_000 } = {}) {
