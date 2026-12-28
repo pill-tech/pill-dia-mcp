@@ -148,13 +148,19 @@ test("a raw navigation history reports an OAuth callback's code and state cut", 
   f.history = { currentIndex: 4, entries: [...ordinary,
     { id: 3, url: "http://127.0.0.1:51180/callback", userTypedURL: `http://127.0.0.1:51180//callback?code=${SECRET}&state=${SECRET}`, title: "Signed in", transitionType: "typed" },
     { id: 4, url: `http://127.0.0.1:51180/callback?code=${SECRET}`, userTypedURL: `http://127.0.0.1:51180/callback?code=${SECRET}`, title: `127.0.0.1:51180/callback?code=${SECRET}`, transitionType: "link" },
-    { id: 5, url: "https://app.test/cb", userTypedURL: `https://user:${SECRET}@app.test/cb?code=4111111111111111&scope=email#access_token=${SECRET}`, title: "App", transitionType: "link" }] };
+    { id: 5, url: "https://app.test/cb", userTypedURL: `https://user:${SECRET}@app.test/cb?code=4111111111111111&scope=email#access_token=${SECRET}`, title: "App", transitionType: "link" },
+    { id: 6, url: "http://app.test:8080/done", userTypedURL: "", title: `app.test:8080/done?code=${SECRET}`, transitionType: "link" },
+    { id: 7, url: "https://app.test/home", userTypedURL: "", title: `app.test/signin-oidc?code=${SECRET}&scope=openid email`, transitionType: "link" },
+    { id: 8, url: `http://[::ffff:7f00:1]:51180/done?code=${SECRET}`, userTypedURL: "", title: "Done", transitionType: "link" }] };
   const reply = await f.run("dia_cdp", { ...target, method: "Page.getNavigationHistory", params: {} });
   assert.equal(reply.method, "Page.getNavigationHistory");
   assert.deepEqual(reply.result, { currentIndex: 4, entries: [...ordinary,
     { ...f.history.entries[2], userTypedURL: "http://127.0.0.1:51180//callback?code=[redacted]&state=[redacted]" },
     { ...f.history.entries[3], url: "http://127.0.0.1:51180/callback?code=[redacted]", userTypedURL: "http://127.0.0.1:51180/callback?code=[redacted]", title: "127.0.0.1:51180/callback?code=[redacted]" },
-    { ...f.history.entries[4], userTypedURL: "https://[redacted]@app.test/cb?code=[redacted]&scope=email#access_token=[redacted]" }] });
+    { ...f.history.entries[4], userTypedURL: "https://[redacted]@app.test/cb?code=[redacted]&scope=email#access_token=[redacted]" },
+    { ...f.history.entries[5], title: "app.test:8080/done?code=[redacted]" },
+    { ...f.history.entries[6], title: "app.test/signin-oidc?code=[redacted]&scope=openid email" },
+    { ...f.history.entries[7], url: "http://[::ffff:7f00:1]:51180/done?code=[redacted]" }] });
 });
 
 test("only a raw navigation history cuts a callback: a failed page's address and other commands keep it", async t => {

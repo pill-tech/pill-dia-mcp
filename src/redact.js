@@ -350,8 +350,8 @@ export function redactUrlSecrets(text) {
 // are everyday names too (?state=open, ?code=SAVE10), so they are cut only from a navigation history, and there only
 // where something marks the address as a callback.
 const OAUTH_CALLBACK_PARAM = /^(?:code|state|oauth[_-]?verifier|session[_-]?state)$/;
-const CALLBACK_SEGMENT = /^(?:oauth2?|oidc|auth|sso|cb|callback)(?:\.[a-z0-9]+)?$|oauth|callback/i;
-const LOOPBACK_HOST = /^(?:(?:.+\.)?localhost|127(?:\.\d{1,3}){3}|\[::1\])\.?$/i;
+const CALLBACK_SEGMENT = /^(?:oauth2?|oidc|auth|sso|cb|callback)(?:\.[a-z0-9]+)?$|oauth|callback|oidc/i;
+const LOOPBACK_HOST = /^(?:(?:.+\.)?localhost|127(?:\.\d{1,3}){3}|\[::1\]|\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\])\.?$/i;
 
 // `text` with its callback parameters cut, and the names of those holding a value, cut already or not.
 function cutCallbackParams(text) {
@@ -374,11 +374,11 @@ function cutCallbackParams(text) {
   return { cut, names };
 }
 
-// The address `text` is, or null. Chromium titles an untitled page with its address less the scheme, and
-// `localhost:8080/` alone would parse as a scheme.
-function parseAddress(text) {
-  if (/\s/.test(text)) return null;
-  for (const address of /^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? [text] : [`https://${text}`, text]) {
+// The address `text` is, or null. Chromium titles an untitled page with its address, which may lack its scheme (read as
+// `scheme`, as `localhost:8080/` alone would parse as one) and hold plain spaces after its path.
+function parseAddress(text, scheme = "https:") {
+  if (/\s/.test(text.split(/[?#]/, 1)[0])) return null;
+  for (const address of /^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? [text] : [`${scheme}//${text}`, text]) {
     try { return new URL(address); } catch (_) { /* Not an address written this way. */ }
   }
   return null;
@@ -389,31 +389,32 @@ const plainPath = url => decode(url.pathname, 0, url.pathname.length).replace(/\
 function isCallback(text, names) {
   if (names.has("code") && names.has("state")) return true;
   if (names.has("oauthverifier") || names.has("sessionstate")) return true;
-  const url = names.size ? parseAddress(text) : null;
+  const url = parseAddress(text);
   return !!url && (LOOPBACK_HOST.test(url.hostname) || plainPath(url).split("/").some(segment => CALLBACK_SEGMENT.test(segment)));
 }
 
-// Whether the page at `current` took the callback parameter out of the address `typed` it was opened at. There is one in
-// `names`: any two are a callback already.
-function isScrubbed(typed, names, current) {
+// Whether the page at `current` took the callback parameter out of `earlier`, the address it was opened at or is titled
+// with. There is one in `names`: any two are a callback already.
+function isScrubbed(earlier, names, current) {
   const kept = cutCallbackParams(current).names;
   if ([...names].every(name => kept.has(name))) return false;
-  const from = parseAddress(typed), to = parseAddress(current);
+  const to = parseAddress(current), from = parseAddress(earlier, /^https?:$/.test(to?.protocol) ? to.protocol : undefined);
   return !!from && !!to && from.protocol === to.protocol && from.host === to.host && plainPath(from) === plainPath(to);
 }
 
 function redactCallback(text, current) {
   const { cut, names } = cutCallbackParams(text);
+  if (!names.size) return text;
   return isCallback(text, names) || (typeof current === "string" && isScrubbed(text, names, current)) ? cut : text;
 }
 
 function redactHistoryEntry(entry) {
-  if (!entry || typeof entry !== "object") return entry;
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
   const { userTypedURL: typed, url, title } = entry, out = { ...entry };
   if (typeof typed === "string") out.userTypedURL = redactCallback(typed, url);
   if (typeof url === "string") out.url = redactCallback(url);
   if (typeof title === "string") {
-    out.title = out.userTypedURL !== typed || out.url !== url ? cutCallbackParams(title).cut : redactCallback(title);
+    out.title = out.userTypedURL !== typed || out.url !== url ? cutCallbackParams(title).cut : redactCallback(title, url);
   }
   return out;
 }

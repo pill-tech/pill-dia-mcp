@@ -655,11 +655,12 @@ test("an OAuth verifier or session state marks a history address as a callback b
 
 test("a loopback host or a callback path marks a history address with a code or state alone", () => {
   for (const base of ["http://localhost:8080/", "http://LOCALHOST/", "http://localhost./", "http://app.localhost/x", "http://127.0.0.1:51180/", "http://127.8.9.1/x", "http://[::1]:5000/",
+    "http://[::ffff:127.0.0.1]:51180/done", "http://[::ffff:127.1.2.3]/done", "http://[0:0:0:0:0:ffff:7f00:1]/done",
     ...["/oauth/callback", "/oauth/callback.html", "//oauth/callback", "/x//oauth", "/%6fauth/done", "/%256fauth/done", "/a%2Foauth%2Fb", "/callback", "/Callback", "/auth/callback", "/auth", "/auth.html",
-      "/oauth2/cb", "/cb", "/cb.php", "/oidc", "/sso/return", "/api/auth/callback/github", "/oauth2redirect", "/signin-callback", "/%zz/callback"].map(path => `https://app.test${path}`)]) {
+      "/oauth2/cb", "/cb", "/cb.php", "/oidc", "/sso/return", "/api/auth/callback/github", "/oauth2redirect", "/signin-callback", "/signin-oidc", "/%zz/callback"].map(path => `https://app.test${path}`)]) {
     for (const name of ["code", "state"]) assertCallback([[`${base}?${name}=S3CR3T&x=1`, `${base}?${name}=${HIDDEN}&x=1`], [`${base}#${name}=S3CR3T`, `${base}#${name}=${HIDDEN}`]]);
   }
-  assertNoCallback(["https://localhost.test/?code=abc", "https://notlocalhost/?code=abc", "https://127.0.0.1.test/?code=abc", "https://app.test/author?code=abc", "https://app.test/authors/x?state=abc",
+  assertNoCallback(["https://localhost.test/?code=abc", "https://notlocalhost/?code=abc", "https://127.0.0.1.test/?code=abc", "http://[::ffff:128.0.0.1]/?code=abc", "http://[::7f00:1]/?code=abc", "https://app.test/author?code=abc", "https://app.test/authors/x?state=abc",
     "https://app.test/cbd?code=abc", "https://app.test/x?next=/callback&code=abc", "https://callback.test/x?code=abc"]);
 });
 
@@ -726,9 +727,51 @@ test("a history title that is a callback address, or stands by one, is cut", () 
   assert.equal(cutEntry({ title, url: "https://app.test/done", userTypedURL: "https://app.test/done?code=S3CR3T" }).title, cut);
 });
 
+test("a history title with plain spaces in its query or fragment is still an address", () => {
+  for (const [title, expected] of [
+    ["127.0.0.1:51180/callback?code=S3CR3T&scope=openid email", `127.0.0.1:51180/callback?code=${HIDDEN}&scope=openid email`],
+    ["https://app.test/callback?scope=openid email&code=S3CR3T", `https://app.test/callback?scope=openid email&code=${HIDDEN}`],
+    ["https://app.test/callback?code=S3CR3T&error_description=user cancelled", `https://app.test/callback?code=${HIDDEN}&error_description=user cancelled`],
+    ["app.test/callback#code=S3CR3T&scope=a b", `app.test/callback#code=${HIDDEN}&scope=a b`],
+  ]) {
+    for (const entry of [{ title }, { title, userTypedURL: "", url: "https://app.test/home" }]) {
+      const once = cutEntry(entry);
+      assert.equal(once.title, expected); assert.deepEqual(cutEntry(once), once);
+    }
+  }
+  for (const title of ["Sign in callback?code=1", "Loading app.test/callback?code=1 now", "foo/callback bar?code=1", " app.test/callback?code=1", "shop.example/cart?code=SAVE10&note=two words"]) {
+    assert.equal(cutEntry({ title }).title, title);
+  }
+});
+
+test("a title still showing what the page took out of its own address is cut, with nothing typed", () => {
+  for (const [title, url, expected] of [
+    ["app.test/done?code=S3CR3T", "https://app.test/done", `app.test/done?code=${HIDDEN}`],
+    ["https://app.test/done?code=S3CR3T", "https://app.test/done", `https://app.test/done?code=${HIDDEN}`],
+    ["app.test:8080/done?code=S3CR3T", "http://app.test:8080/done", `app.test:8080/done?code=${HIDDEN}`],
+    ["app.test/done?code=S3CR3T&scope=a b", "http://app.test/done?scope=a%20b", `app.test/done?code=${HIDDEN}&scope=a b`],
+    ["app.test:443/done?state=S3CR3T", "https://app.test/done", `app.test:443/done?state=${HIDDEN}`],
+  ]) {
+    for (const typed of [{}, { userTypedURL: "" }]) {
+      const once = cutEntry({ ...typed, url, title });
+      assert.deepEqual(once, { ...typed, url, title: expected }); assert.deepEqual(cutEntry(once), once);
+    }
+  }
+  for (const [title, url] of [
+    ["shop.example/cart?code=SAVE10", "https://shop.example/cart?code=SAVE10"],
+    ["shop.example/promo?code=SAVE10", "https://shop.example/checkout"],
+    ["shop.example/promo?code=SAVE10", "https://b.test/promo"],
+    ["http://shop.example/promo?code=SAVE10", "https://shop.example/promo"],
+    ["shop.example/promo?code=SAVE10", "chrome-extension://shop.example/promo"],
+    ["shop.example/promo?code=SAVE10", "not an address"],
+    ["Checkout?code=SAVE10", "https://shop.example/checkout"],
+    ["Loading app.test/done?code=abc now", "https://app.test/done"],
+  ]) assert.equal(cutEntry({ userTypedURL: "", url, title }).title, title, `${title} ${url}`);
+});
+
 test("a cut history is a copy, and what is no history comes back as it is", () => {
   const history = { currentIndex: 1, extra: { a: 1 }, entries: [
-    { id: 1, url: "https://app.test/", userTypedURL: "https://app.test/", title: "App", transitionType: "typed" }, null, "x", 7,
+    { id: 1, url: "https://app.test/", userTypedURL: "https://app.test/", title: "App", transitionType: "typed" }, null, "x", ["https://app.test/cb?code=abc"],
     { id: 2, url: "https://app.test/cb", userTypedURL: "https://app.test/cb?code=S3CR3T", title: "App", transitionType: "link" }, { id: 3, url: null, userTypedURL: 4 }] };
   const before = structuredClone(history);
   for (const entry of history.entries) if (entry) Object.freeze(entry);
