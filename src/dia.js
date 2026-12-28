@@ -473,10 +473,10 @@ export function scriptFailureDetail(error, detail) {
   return 'osascript failed without an error message';
 }
 
-async function runJxa(source, operation, step = "other") {
+async function runJxa(source, operation, step = "other", timeoutMs = OSASCRIPT_TIMEOUT_MS) {
   await assertDiaRunningForReads();
   try {
-    const { stdout, stderr, ...metadata } = await runOsascript(["-l", "JavaScript", "-e", source], 8 * 1024 * 1024, OSASCRIPT_TIMEOUT_MS, operation, execFileAsync, step);
+    const { stdout, stderr, ...metadata } = await runOsascript(["-l", "JavaScript", "-e", source], 8 * 1024 * 1024, timeoutMs, operation, execFileAsync, step);
     const detail = consumeProfileMetadata(stderr).replaceAll(BULK_FALLBACK_MARKER, "").trim();
     if (detail) throw Object.assign(new Error(detail), { bulkFallback: stderr.includes(BULK_FALLBACK_MARKER) });
     const parsed = parseJxaJson(stdout, operation);
@@ -506,6 +506,38 @@ export async function getDiaInventory() {
   Object.defineProperty(inventory, "bulkFallback", { value: bulkFallback });
   for (const [key, value] of Object.entries(inventoryFallbackMetadata(metadata))) Object.defineProperty(inventory, key, { value });
   return inventory;
+}
+
+// One window as getDiaInventory lists it, or [] when Dia does not. A few Apple Events for
+// the window, whatever else is open. Its tabs may also be in other windows, which only a
+// full inventory shows, so this never proves that a tab belongs to this window alone.
+export function jxaWindowInventory(windowId) {
+  return String.raw`
+${JXA_STEP}
+scriptStep("find_window");
+const Dia = Application("${DIA_BUNDLE_ID}");
+const zipInventory = ${zipInventory.toString()};
+const wanted = ${JSON.stringify(String(windowId))};
+const at = Dia.windows.id().map(String).indexOf(wanted);
+const appFrontmost = (() => { try { ObjC.import('AppKit'); return ObjC.unwrap($.NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier) === "${DIA_BUNDLE_ID}"; } catch { return false; } })();
+function readWindow() {
+  // By id: another window can take this one's place in the list at any time.
+  const w = Dia.windows.byId(wanted);
+  const identity = () => ({ ids: [String(w.id())], profileNames: [w.profiles.name()], profileIndexes: [w.profiles.index()], tabIds: [w.profiles.tabs.id()] });
+  const active = (key, property) => { try { const value = w[key]()[property](); return value === null || value === undefined ? "" : String(value); } catch (_) { return ""; } };
+  const before = identity();
+  const raw = { ...before, names: [w.name()], titles: [w.profiles.tabs.title()], urls: [w.profiles.tabs.url()], loading: [w.profiles.tabs.loading()],
+    activeProfiles: [active("activeProfile", "name")], activeTabs: [active("activeTab", "id")] };
+  if (before.ids[0] !== wanted || JSON.stringify(before) !== JSON.stringify(identity())) throw new Error("Dia window changed during its inventory");
+  // Dia lists windows front to back, so its front window is the first one.
+  return zipInventory(raw).map(row => ({ ...row, frontmost: appFrontmost && at === 0 }));
+}
+JSON.stringify(at === -1 ? [] : readWindow());
+`;
+}
+
+export async function getDiaWindowInventory(windowId, { run = runJxa, timeoutMs } = {}) {
+  return run(jxaWindowInventory(windowId), `read Dia window ${windowId}`, "find_window", timeoutMs);
 }
 
 // The inventory has one profile row per window. A profile open in several windows
@@ -1117,9 +1149,25 @@ JSON.stringify({ profileName, response });
   return response;
 }
 
-export async function closeDiaWindow(windowId) {
-  await changesInventory(() => runAppleScript(`tell application id "${DIA_BUNDLE_ID}" to close window id ${quoteAppleScript(windowId)}`, `close Dia window ${windowId}`, "close"));
-  return { windowId, closed: true };
+// confirmedAbsent: whether Dia no longer lists the window, asked in the same script after a
+// short settle for its closing animation. null when Dia would not say: the close itself
+// succeeded, so that never makes it look failed.
+export async function closeDiaWindow(windowId, { run = runAppleScript } = {}) {
+  const id = quoteAppleScript(windowId);
+  const listed = await changesInventory(() => run(`tell application id "${DIA_BUNDLE_ID}"
+  close window id ${id}
+  try
+    repeat 5 times
+      if not (exists window id ${id}) then return "gone"
+      delay 0.1
+    end repeat
+    if exists window id ${id} then return "listed"
+    return "gone"
+  on error
+    return "unknown"
+  end try
+end tell`, `close Dia window ${windowId}`, "close"));
+  return { windowId, closed: true, confirmedAbsent: listed === "gone" ? true : listed === "listed" ? false : null };
 }
 
 // Fallback window creation through Dia's dictionary. The CDP route is preferred

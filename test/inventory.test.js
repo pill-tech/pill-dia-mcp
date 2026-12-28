@@ -143,7 +143,7 @@ test("single retry logs each timeout and returns first error on exhaustion", asy
 
 test("slow reads and bulk fallback log once each; log lines contain required fields and no error contents", async () => {
   let time = 0; const logs = [];
-  const read = createInventoryReader({ hotMs: 0, now: () => time, read: async () => { time += 5001; return { inventory, bulkFallback: true }; }, log: l => logs.push(l) });
+  const read = createInventoryReader({ hotMs: 0, file: null, now: () => time, read: async () => { time += 5001; return { inventory, bulkFallback: true }; }, log: l => logs.push(l) });
   await read({ tool: "dia_profiles" });
   assert.deepEqual(logs.map(l => l.event), ["bulk_to_walk", "slow_read"]);
   const lines = [];
@@ -399,17 +399,17 @@ test("timeout retry keeps its 2000ms back-off and timeout event", async () => {
   assert.deepEqual(f.logs.map(l => [l.event, l.recovered, l.recovery]), [["timeout", true, "retry"]]);
 });
 
-for (const [name, second, secondEvent] of [
-  ["skipped identity again", () => skippedIdentity({ bulkFirstMs: 9000 }), "script_error"],
-  ["timeout", timeout, "timeout"],
-  ["unskipped identity", () => skippedIdentity({ bulkRetried: true, bulkRetrySkipped: false }), "script_error"],
-  ["non-script failure", () => new Error("unrelated failure"), null]
+for (const [name, second, secondEvent, reads] of [
+  ["skipped identity again", () => skippedIdentity({ bulkFirstMs: 9000 }), "script_error", 3],
+  ["timeout", timeout, "timeout", 2],
+  ["unskipped identity", () => skippedIdentity({ bulkRetried: true, bulkRetrySkipped: false }), "script_error", 3],
+  ["non-script failure", () => new Error("unrelated failure"), null, 2]
 ]) test(`skipped bulk identity retry exhaustion (${name}) logs each failure and throws the first error`, async () => {
   const f = readerFixture(); const first = skippedIdentity(), retried = second(); f.fail(n => n === 1 ? first : retried);
   await assert.rejects(f.read({ retry: true, tool: "dia_window_create" }), e => e === first);
-  assert.deepEqual(f.waits, [100]); assert.equal(f.reads(), 2);
+  assert.deepEqual(f.waits, [100, 200].slice(0, reads - 1)); assert.equal(f.reads(), reads);
   assert.deepEqual(f.logs.map(l => [l.event, l.recovered, l.recovery]), [
-    ["script_error", false, "retry"], ...(secondEvent ? [[secondEvent, false, undefined]] : [])]);
+    ...Array(reads - 1).fill(["script_error", false, "retry"]), ...(secondEvent ? [[secondEvent, false, undefined]] : [])]);
   assert.ok(f.logs.every(l => l.tool === "dia_window_create"));
 });
 
@@ -431,7 +431,24 @@ for (const phase of ["wait", "second read"]) test(`cancellation during the skipp
 for (const [name, error] of [
   ["identity retried in JXA", skippedIdentity({ bulkRetried: true, bulkRetrySkipped: false })],
   ["identity without skip flag", skippedIdentity({ bulkRetrySkipped: undefined })],
-  ["skip flag as string", skippedIdentity({ bulkRetrySkipped: "true" })],
+  ["identity known by its message alone", skippedIdentity({ fallbackReason: undefined, bulkRetrySkipped: undefined })]
+]) test(`mutation read recovers from two bulk identity changes: ${name}`, async () => {
+  const f = readerFixture(); f.fail(n => n <= 2 ? error : null);
+  const result = await f.read({ retry: true });
+  assert.deepEqual(result.inventory, inventory); assert.equal(result.inventoryStale, false);
+  assert.deepEqual(f.waits, [100, 200]); assert.equal(f.reads(), 3);
+  assert.deepEqual(f.logs.map(l => [l.event, l.recovered, l.recovery]), Array(2).fill(["script_error", true, "retry"]));
+});
+
+test("a mutation read whose deadline ends in the second identity retry logs both failures and stops", async () => {
+  const logs = [], controller = new AbortController(), reason = new Error("deadline"); let reads = 0;
+  const read = createInventoryReader({ hotMs: 0, file: null, log: line => logs.push(line), read: async () => { reads++; throw skippedIdentity(); },
+    wait: async ms => { if (ms === 200) controller.abort(reason); } });
+  await inventoryCall.run({ signal: controller.signal }, () => assert.rejects(read({ retry: true }), e => e === reason));
+  assert.equal(reads, 2); assert.deepEqual(logs.map(l => [l.recovered, l.recovery]), [[false, "retry"], [false, "cancelled"]]);
+});
+
+for (const [name, error] of [
   ["native_timeout", skippedIdentity({ fallbackReason: "native_timeout", nativeCode: -1712 })],
   ["native_error", skippedIdentity({ fallbackReason: "native_error", nativeCode: -1728 })],
   ["automation_denied", skippedIdentity({ fallbackReason: "automation_denied", nativeCode: -1743 })],
@@ -565,7 +582,7 @@ function snapshotPath(t) {
 
 test("0.1.12 M6: a timeout that lands while a sibling's successful read is still saving its snapshot starts no cooldown", async t => {
   let time = 1000; const file = snapshotPath(t), reads = [];
-  const read = createInventoryReader({ hotMs: 0, file, now: () => time, log() {}, read: () => { const call = Promise.withResolvers(); reads.push(call); return call.promise; } });
+  const read = createInventoryReader({ hotMs: 0, file, readGuardFile: null, now: () => time, log() {}, read: () => { const call = Promise.withResolvers(); reads.push(call); return call.promise; } });
   const slow = read(shared);
   time = 5000; const sibling = read();
   time = 26_000; reads[1].resolve(inventory);
@@ -644,7 +661,8 @@ test("a window or tab change here ignores another process's timeout until a nati
 
 test("a timeout of a read that began before another process's newer snapshot cools down this process alone", async t => {
   const file = snapshotPath(t); let time = 1000; const calls = [];
-  const slow = createInventoryReader({ hotMs: 0, file, now: () => time, log() {}, read: () => { const call = Promise.withResolvers(); calls.push(call); return call.promise; } });
+  // Without the read guard, as for a bridge that could not get it: reads overlap.
+  const slow = createInventoryReader({ hotMs: 0, file, readGuardFile: null, now: () => time, log() {}, read: () => { const call = Promise.withResolvers(); calls.push(call); return call.promise; } });
   const pending = slow(shared); const c = cooldownFixture({ file });
   c.at(9000); await c.read();
   time = 26_000; calls[0].reject(timeout());

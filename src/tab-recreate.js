@@ -1,13 +1,33 @@
 import { assertMayCloseWindow } from './window-close.js';
 import { provenWindowTargets } from './window-targets.js';
-import { withinCall, throwIfCancelled } from './inventory-context.js';
+import { inventoryCall, withinCall, throwIfCancelled } from './inventory-context.js';
+import { commitCreations } from './creation.js';
 import { observed, safeHost, setLogProfile, setLogTarget } from './toollog.js';
 import { safeErrorMessage } from './redact.js';
+
+// Runs the old tab's cleanup on its own deadline, early enough before the tool's that the
+// caller still gets the verified replacement's ids. Cancelling the call still ends it.
+const MAX_HEADROOM_MS = 5_000;
+async function withCloseDeadline(closeTimeoutMs, fn) {
+  const call = inventoryCall.getStore();
+  const budgetMs = closeTimeoutMs ?? (Number.isFinite(call?.deadlineAt)
+    ? call.deadlineAt - Date.now() - Math.min(MAX_HEADROOM_MS, Math.floor(call.toolTimeoutMs * 0.15)) : null);
+  if (budgetMs === null) return fn();
+  const controller = new AbortController(), upstream = call?.signal;
+  const cancel = () => controller.abort(upstream.reason);
+  const expire = () => controller.abort(new Error('Old tab cleanup ran out of time; the replacement is kept'));
+  if (upstream?.aborted) cancel(); else upstream?.addEventListener('abort', cancel, { once: true });
+  if (budgetMs <= 0) expire();
+  const timer = setTimeout(expire, Math.max(0, budgetMs));
+  try {
+    return await inventoryCall.run({ ...call, signal: controller.signal }, async () => { throwIfCancelled(); return fn(); });
+  } finally { clearTimeout(timer); upstream?.removeEventListener('abort', cancel); }
+}
 
 // Discovery deliberately avoids tabTarget/lifecycle.touch: even a navigation
 // history read or wake attempt can wait forever on the page being replaced.
 export async function recreateTab(args, { targets, inventory, readRegistry, classify, bindings,
-  getWindowForTarget, assertNotClosing, create, check, closeTarget, closeEmptyWindow }) {
+  getWindowForTarget, assertNotClosing, create, check, closeTarget, closeEmptyWindow, commit = commitCreations, closeTimeoutMs }) {
   const props = { phaseMs: {}, outcome: 'resolve_failed', closedOld: false, closedOldWindow: false };
   const ids = {};
   const phase = async (name, fn) => {
@@ -43,6 +63,20 @@ export async function recreateTab(args, { targets, inventory, readRegistry, clas
       if (location?.windowId !== oldLocation.windowId) throw new Error('Old tab moved windows; old tab kept');
       assertStable(pages);
       return pages;
+    };
+    // Another live page of this window proves that it is not empty, without a native read.
+    // Finding none proves nothing: then closeEmptyWindow decides. Only recorded targets
+    // count, never a URL: the replacement has the old tab's.
+    const liveSibling = async pages => {
+      const current = readRegistry().find(row => !row.pending && row.windowId === entry.windowId);
+      if (!current) return false;
+      const known = provenWindowTargets(current, { pages, bindings });
+      for (const page of pages) {
+        if (page.type !== 'page' || !page.url || page.targetId === old.targetId || !known.has(page.targetId)) continue;
+        try { if ((await withinCall(getWindowForTarget(page.targetId)))?.windowId === oldLocation.windowId) return true; }
+        catch { throwIfCancelled(); }
+      }
+      return false;
     };
     await phase('resolve', async () => {
       if (!args.tabId && !args.targetId) throw new Error('Provide tabId or targetId');
@@ -100,6 +134,9 @@ export async function recreateTab(args, { targets, inventory, readRegistry, clas
       Object.assign(ids, { targetId: replacement.targetId, tabId: replacement.tabId, windowId: replacement.windowId });
       setLogTarget({ targetId: replacement.targetId });
       await phase('check', () => check(replacement));
+      throwIfCancelled();
+      // From here on the replacement is the caller's, also if the cleanup below runs out of time.
+      commit();
     } catch (error) {
       // A refused address is not a failed page: the caller and the log need its reason.
       if (error?.tag === 'cdp_method_refused') throw Object.assign(new Error(`${error.message} Old tab kept (${old.targetId}).`, { cause: error }), { tag: error.tag, errorClass: error.errorClass });
@@ -112,7 +149,7 @@ export async function recreateTab(args, { targets, inventory, readRegistry, clas
     if (args.closeOld !== false) {
       props.outcome = 'close_failed';
       try {
-        await phase('close', async () => {
+        await withCloseDeadline(closeTimeoutMs, () => phase('close', async () => {
           const pages = await assertOwner(true);
           const current = assertStable(pages);
           if (current) {
@@ -122,11 +159,13 @@ export async function recreateTab(args, { targets, inventory, readRegistry, clas
             } }));
             if (closed?.success === false) throw new Error('Old target close was refused');
           }
-          if ((await withinCall(targets())).some(page => page.targetId === old.targetId)) throw new Error('Old target still exists');
+          const remaining = await withinCall(targets());
+          if (remaining.some(page => page.targetId === old.targetId)) throw new Error('Old target still exists');
           result.closedOld = props.closedOld = true;
           for (const [tabId, binding] of bindings) if (binding.targetId === old.targetId) bindings.delete(tabId);
+          if (await liveSibling(remaining)) return;
           result.closedOldWindow = props.closedOldWindow = await closeEmptyWindow(entry, old);
-        });
+        }));
         props.outcome = 'replaced';
       } catch (error) {
         // The replacement is already usable. Always return its rebind ids even

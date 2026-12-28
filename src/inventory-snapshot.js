@@ -15,6 +15,7 @@ const text = value => typeof value === 'string';
 const optional = (value, valid) => value === undefined || valid(value);
 function validSnapshot(value) {
   return object(value) && Number.isSafeInteger(value.readAt) && value.readAt >= 0 &&
+    optional(value.startedAt, at => Number.isSafeInteger(at) && at >= 0 && at <= value.readAt) &&
     Number.isSafeInteger(value.pid) && value.pid > 0 && /^(?:[a-f0-9]{8}|unknown)$/.test(value.build) &&
     Array.isArray(value.inventory) && value.inventory.every(window => object(window) && text(window.id) &&
       optional(window.name, text) && optional(window.activeProfile, text) && optional(window.activeTabId, text) &&
@@ -44,30 +45,84 @@ export function loadInventorySnapshot(file = inventorySnapshotFile()) {
   } finally { try { if (fd !== undefined) fs.closeSync(fd); } catch { /* Best-effort cache read. */ } }
 }
 
+function replaceSnapshot(file, snapshot) {
+  const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(snapshot), { flag: 'wx', mode: 0o600 });
+    fs.renameSync(temporary, file);
+  } finally { try { fs.unlinkSync(temporary); } catch { /* Already renamed, or best-effort cleanup. */ } }
+}
+
+// Native reads take turns across bridges: one Dia answers one bulk read at a time, and
+// overlapping ones only slow each other into their timeouts. A caller that has to wait
+// says when it asked, so the reader in front of it publishes despite the write throttle.
+const wantedFile = file => `${file}.read.wanted`;
+export const inventoryReadGuardFile = file => file ? `${file}.read.guard` : null;
+const lastWantedAt = file => {
+  try { const at = Number(fs.readFileSync(wantedFile(file), 'utf8')); return Number.isSafeInteger(at) ? at : -1; } catch { return -1; }
+};
+
+// Returns { fd, waited }, or null when no guard could be had: a broken lock must never
+// stop a read. Only the caller's own cancellation ends the wait with an error.
+export async function acquireInventoryReadGuard(file, guardFile, { signal, now = Date.now } = {}) {
+  if (!file || !guardFile) return null;
+  try {
+    fs.mkdirSync(dirname(guardFile), { recursive: true, mode: 0o700 });
+    const free = await acquireKernelGuard(guardFile, { signal });
+    if (free !== null) return { fd: free, waited: false };
+    try { fs.writeFileSync(wantedFile(file), String(now()), { mode: 0o600 }); } catch { /* The reader in front may then stay throttled. */ }
+    return { fd: await acquireKernelGuard(guardFile, { wait: true, signal }), waited: true };
+  } catch {
+    signal?.throwIfAborted();
+    debug('read_failed');
+    return null;
+  }
+}
+
 export async function saveInventorySnapshot(snapshot, file = inventorySnapshotFile(), now = Date.now) {
   if (!file || !validSnapshot(snapshot)) return;
   const at = now(), previous = lastAttempt.get(file);
-  if (previous !== undefined && at - previous < writeIntervalMs) return;
+  // A bridge waiting for this read cannot use a snapshot older than its own request.
+  const throttled = readAt => at - readAt < writeIntervalMs && lastWantedAt(file) < readAt;
+  if (previous !== undefined && throttled(previous)) return;
   lastAttempt.set(file, at);
-  let guard, temporary;
+  let guard;
   try {
     const recent = loadInventorySnapshot(file);
-    if (recent && (recent.readAt >= snapshot.readAt || at - recent.readAt < writeIntervalMs)) return;
+    if (recent && (recent.readAt >= snapshot.readAt || throttled(recent.readAt))) return;
     fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     // Reuse the sweep's kernel lock: a paused writer cannot lose its lock to a
     // lease expiry and later overwrite a newer snapshot. Contention never queues.
     guard = await acquireKernelGuard(`${file}.guard`);
     if (guard === null) { debug('writer_busy'); return; }
     const current = loadInventorySnapshot(file);
-    if (current && (current.readAt >= snapshot.readAt || at - current.readAt < writeIntervalMs)) return;
-    temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
-    fs.writeFileSync(temporary, JSON.stringify(snapshot), { flag: 'wx', mode: 0o600 });
-    fs.renameSync(temporary, file);
+    if (current && (current.readAt >= snapshot.readAt || throttled(current.readAt))) return;
+    replaceSnapshot(file, snapshot);
   } catch { debug('write_failed'); }
   finally {
-    try { if (temporary) fs.unlinkSync(temporary); } catch { /* Already renamed, or best-effort cleanup. */ }
     try { if (guard !== undefined && guard !== null) fs.closeSync(guard); } catch { /* Best-effort lock cleanup. */ }
   }
+}
+
+export const withoutWindows = (snapshot, gone) => snapshot.inventory.some(window => gone(window.id))
+  ? { ...snapshot, inventory: snapshot.inventory.filter(window => !gone(window.id)) } : snapshot;
+
+// Drops a window this bridge closed from the shared snapshot, which keeps its age. A
+// busy writer is publishing a newer one; the closed-window record covers that gap.
+export async function forgetInventoryWindow(windowId, file = inventorySnapshotFile()) {
+  if (!file) return;
+  const listed = () => {
+    const snapshot = loadInventorySnapshot(file), pruned = snapshot && withoutWindows(snapshot, id => id === windowId);
+    return pruned !== snapshot ? pruned : null;
+  };
+  let guard;
+  try {
+    if (!listed()) return;
+    guard = await acquireKernelGuard(`${file}.guard`);
+    const pruned = guard === null ? null : listed();
+    if (pruned) replaceSnapshot(file, pruned);
+  } catch { debug('write_failed'); }
+  finally { try { if (guard !== undefined && guard !== null) fs.closeSync(guard); } catch { /* Best-effort lock cleanup. */ } }
 }
 
 export function loadInventoryTimeout(file = inventoryTimeoutFile()) {
@@ -104,4 +159,7 @@ export function saveInventoryTimeout(record, file = inventoryTimeoutFile(), now 
   finally { try { if (temporary) fs.unlinkSync(temporary); } catch { /* Already renamed, or best-effort cleanup. */ } }
 }
 
-export const inventorySnapshot = (inventory, readAt) => ({ readAt, pid: process.pid, build: getLogBuild(), inventory });
+// startedAt: when the native read began. What changed after that may be missing from it,
+// however late it finished. Snapshots of older bridges have none.
+export const inventorySnapshot = (inventory, readAt, startedAt) => ({ readAt, ...(startedAt === undefined ? {} : { startedAt }), pid: process.pid, build: getLogBuild(), inventory });
+export const snapshotStartedAt = snapshot => snapshot.startedAt ?? snapshot.readAt;

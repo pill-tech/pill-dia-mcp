@@ -807,3 +807,93 @@ for (const tool of ['dia_navigate', 'dia_page_state', 'dia_cdp', 'dia_screenshot
   assert.equal(reads[0].allowStale, false); assert.equal(reads[0].retry, true);
   assert.equal(f.visible, 'visible'); assert.equal(f.read()[0].frozen, null);
 });
+
+// A tool call's own context: its lease ends with release(), as safely() does it.
+const toolCall = (signal) => {
+  const context = { signal, windowLeases: new Map(), windowReleases: [] };
+  return { context, run: fn => inventoryCall.run(context, fn), release: () => { for (const release of context.windowReleases.splice(0)) release(); } };
+};
+const bySibling = (f, manager, call, ref, options) => call.run(() => manager.touch({ ...f.window, owner: 'this_session' }, ref, 'tool', f.inventory, options));
+const turns = async (count = 20) => { for (let turn = 0; turn < count; turn++) await new Promise(resolve => setImmediate(resolve)); };
+
+test('sibling tabs of an unfrozen window hold their leases together, over one kernel lock, and freeze stays busy until the last', async t => {
+  const f = fixture(t), locks = [];
+  const manager = f.make({ acquire: async (file, options) => { locks.push(options); return acquireKernelGuard(file, options); } }), other = f.make({ acquire: undefined });
+  const calls = [toolCall(), toolCall(), toolCall()];
+  const refs = calls.map((_, index) => ({ tabId: `tab${index}`, targetId: `target${index}` }));
+  // None is released yet, so an exclusive lock would leave the second one waiting forever.
+  await Promise.all(calls.map((call, index) => bySibling(f, manager, call, refs[index])));
+  assert.equal(locks.length, 1); assert.equal(locks[0].shared, true); assert.equal(locks[0].wait, true);
+  for (const ref of refs) assert.ok(f.read()[0].lifecycleTargets.some(row => row.targetId === ref.targetId), 'no concurrent update lost a target');
+  f.at += 600_001;
+  for (const call of calls) {
+    for (const freezer of [manager, other]) {
+      await freezer.freeze({ windows: f.inventory, assertLeader() {} });
+      assert.equal(f.logs.findLast(row => row.name === 'window.freeze_tick').props.windows[0].reason, 'busy');
+    }
+    call.release();
+  }
+  assert.equal(f.calls.length, 0);
+  await other.freeze({ windows: f.inventory, assertLeader() {} }); assert.ok(f.read()[0].frozen, 'the last release freed the kernel lock');
+});
+
+test('two bridges share one unfrozen window', async t => {
+  const f = fixture(t), first = f.make({ acquire: undefined }), second = f.make({ acquire: undefined }), calls = [toolCall(), toolCall()];
+  await bySibling(f, first, calls[0]); await bySibling(f, second, calls[1]);
+  assert.deepEqual(calls.map(call => call.context.windowReleases.length), [1, 1]);
+  for (const call of calls) call.release();
+});
+
+test('parallel calls on a frozen window wake it once and then share it while the first still runs', async t => {
+  const f = fixture(t); await f.freeze(); f.calls.length = 0;
+  const manager = f.make({ acquire: undefined }), calls = [toolCall(), toolCall(), toolCall()];
+  // All hold their lease at once: a waiter must not sit out the first caller's action.
+  await Promise.all(calls.map(call => bySibling(f, manager, call)));
+  assert.equal(f.read()[0].frozen, null);
+  assert.equal(f.calls.filter(call => call.method === 'Browser.setWindowBounds' && call.params.bounds.width === 1001).length, 1);
+  assert.equal(f.logs.filter(row => row.name === 'window.unfreeze').length, 1);
+  assert.deepEqual(calls.map(call => call.context.windowReleases.length), [1, 1, 1]);
+  f.at += 600_001; await manager.freeze({ windows: f.inventory, assertLeader() {} }); assert.equal(f.read()[0].frozen, null, 'busy');
+  for (const call of calls) call.release();
+  await manager.freeze({ windows: f.inventory, assertLeader() {} }); assert.ok(f.read()[0].frozen);
+});
+
+test('a wake that fails still leaves its caller a lease, and the next caller tries again after it', async t => {
+  const f = fixture(t); await f.freeze();
+  f.fail = method => { if (method === 'Page.setWebLifecycleState') throw Error('still hung'); };
+  const calls = [toolCall(), toolCall()];
+  assert.equal(await bySibling(f, f.manager, calls[0]), true); assert.ok(f.read()[0].frozen);
+  f.fail = undefined;
+  const second = bySibling(f, f.manager, calls[1]); await turns();
+  assert.ok(f.read()[0].frozen, 'never while another call uses the window'); calls[0].release();
+  assert.equal(await second, true); assert.equal(f.read()[0].frozen, null); calls[1].release();
+});
+
+test('a cached call on a frozen window asks for fresh inventory and leaves nothing held', async t => {
+  const f = fixture(t); await f.freeze(); const call = toolCall();
+  assert.equal(await bySibling(f, f.manager, call, undefined, { cached: true }), 'fresh');
+  assert.equal(call.context.windowReleases.length, 0); assert.ok(f.read()[0].frozen);
+  await f.freeze(); assert.equal(f.logs.findLast(row => row.name === 'window.freeze_tick').props.windows[0].reason, 'already_frozen');
+});
+
+for (const who of ['the only caller', 'one of two callers']) test(`${who} leaving while the shared lock is awaited strands neither a lock nor the others`, async t => {
+  const f = fixture(t), fds = [], pending = [], signals = [];
+  const manager = f.make({ acquire: async (_file, { wait, signal }) => {
+    if (wait) { signals.push(signal); await new Promise(resolve => pending.push(resolve)); }
+    const fd = openSync('/dev/null', 'r'); fds.push(fd); return fd;
+  } });
+  const controller = new AbortController(), leaver = toolCall(controller.signal), stayer = toolCall();
+  const left = bySibling(f, manager, leaver), stayed = who === 'the only caller' ? null : bySibling(f, manager, stayer);
+  await turns(); controller.abort(Error('left')); await left; await turns();
+  assert.equal(signals[0].aborted, stayed === null, 'the lock request ends with its last caller only');
+  pending[0](); await turns();
+  if (stayed) { assert.equal(await stayed, true); assert.doesNotThrow(() => fstatSync(fds[0])); stayer.release(); }
+  assert.throws(() => fstatSync(fds[0]), { code: 'EBADF' }); assert.equal(pending.length, 1);
+});
+
+test('a failed lock request is not kept: the next call takes its own', async t => {
+  const f = fixture(t); let attempts = 0;
+  const manager = f.make({ acquire: async () => { if (++attempts === 1) throw Error('helper failed'); return openSync('/dev/null', 'r'); } });
+  assert.equal(await bySibling(f, manager, toolCall()), undefined);
+  assert.equal(await bySibling(f, manager, toolCall()), true); assert.equal(attempts, 2);
+});

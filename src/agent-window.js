@@ -14,7 +14,7 @@ import { sweepFailureMetadata } from "./sweep-metadata.js";
 import { recoverPendingCreation, pendingRecoveryHint } from './pending-creation.js';
 
 export function createAgentWindowFactory({ readInventory, readRegistry, sweepAgentWindows,
-  closeDiaWindow, createWindowTarget, closeTarget, getBrowserTargets, registerWindow, registerPendingWindow, unregisterPendingWindow, unregisterWindow = () => {}, resolvePendingWindows, getWindowForTarget, observeTargets = async () => ({ events: [], stop() {} }), findSeedWindows, wait = delay, attempts = Infinity, pollTimeoutMs = 15_000, seedLookupMs = 2000, now = () => performance.now() }) {
+  closeDiaWindow, createWindowTarget, closeTarget, getBrowserTargets, registerWindow, registerPendingWindow, unregisterPendingWindow, unregisterWindow = () => {}, requestWindowClose = () => null, resolvePendingWindows, getWindowForTarget, observeTargets = async () => ({ events: [], stop() {} }), findSeedWindows, wait = delay, attempts = Infinity, pollTimeoutMs = 15_000, seedLookupMs = 2000, now = () => performance.now() }) {
   const timedWrite = fn => (...args) => windowPhase('registryWrite', () => fn(...args));
   registerWindow = timedWrite(registerWindow);
   registerPendingWindow = timedWrite(registerPendingWindow);
@@ -185,17 +185,25 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
                 const owner = readRegistry().find(entry => !entry.pending && entry.windowId === identity.windowId) || pending;
                 // Cancellation can return the caller while the native close is
                 // still running. Recovery must stay blocked until it settles.
+                let result;
                 try {
                   registerWindow(identity.windowId, { ...owner, seed, seedTargetId: identity.seedTargetId, closing: true });
                   registerPendingWindow(seed, { ...pending, seedTargetId: identity.seedTargetId, windowId: identity.windowId, closing: true });
-                  await observed("windows", "window.close", () => closeDiaWindow(identity.windowId), { ids: { windowId: identity.windowId } });
+                  result = await observed("windows", "window.close", () => closeDiaWindow(identity.windowId), { ids: { windowId: identity.windowId } });
                 } catch (error) {
                   const current = readRegistry().find(entry => !entry.pending && entry.windowId === identity.windowId);
                   if (current?.closing && ownerMatches(current, owner) && current.createdAt === owner.createdAt) registerWindow(identity.windowId, { ...current, closing: false });
                   registerPendingWindow(seed, { ...pending, seedTargetId: identity.seedTargetId, closing: false });
                   throw error;
                 }
-                unregisterWindow(identity.windowId); unregisterPendingWindow(seed); return;
+                if (result?.confirmedAbsent === false) {
+                  // Dia still lists it: keep it an agent window for the sweep to close.
+                  registerWindow(identity.windowId, { ...owner, seed, seedTargetId: identity.seedTargetId, closing: false });
+                  const kept = readRegistry().find(entry => !entry.pending && entry.windowId === identity.windowId);
+                  if (kept) requestWindowClose(kept);
+                  identity.ownership = "close requested; Dia still lists the window";
+                } else unregisterWindow(identity.windowId);
+                unregisterPendingWindow(seed); return;
               }
               catch (error) { if (creation.resource.profileTabStarted) throw error; }
             }

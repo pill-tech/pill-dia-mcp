@@ -177,7 +177,7 @@ test('clock moving backwards never serves a future hot snapshot', async () => {
 
 test('hot reuse never refreshes the last-good file or its 5s write throttle', async t => {
   const dir = fs.mkdtempSync(join(tmpdir(), 'dia-coalesce-')); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const file = join(dir, 'last-good.json'), f = fixture({ file });
+  const file = join(dir, 'last-good.json'), f = fixture({ file, readGuardFile: null });
   const first = f.run(); f.reads[0].resolve(inventory); await first;
   const inode = fs.statSync(file).ino;
   for (const at of [11000, 11900]) { f.at(at); await f.run(); }
@@ -407,4 +407,106 @@ test('a mutation maps its own fresh read without waiting for a read-only mapping
   const mutation = await mapped.readMappedState({ mutation: true });
   assertProfileMappings(mutation); assert.equal(mutation.inventoryShared, false); assert.equal(reads, 2);
   pages.resolve(profileTargets()); assertProfileMappings(await leader);
+});
+
+// Bridges are processes; readers of their own that share one snapshot file stand in for
+// them, with the real kernel guard between them.
+function peers(t, { now = () => 10_000 } = {}) {
+  const dir = fs.mkdtempSync(join(tmpdir(), 'dia-peers-')); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'inventory-last-good.json'), state = { running: 0, most: 0 };
+  const bridge = (options = {}) => {
+    const reads = [], logs = [];
+    const read = createInventoryReader({ file, hotMs: 0, now, wait: async () => {}, log: line => logs.push(line), read: async () => {
+      const pending = deferred(); reads.push(pending);
+      state.most = Math.max(state.most, ++state.running);
+      try { return await pending.promise; } finally { state.running--; }
+    }, ...options });
+    return { read, reads, logs };
+  };
+  return { file, state, bridge };
+}
+const until = async check => { for (let turn = 0; turn < 2000; turn++) { if (check()) return; await new Promise(resolve => setTimeout(resolve, 2)); } assert.fail('condition not reached'); };
+const waiting = file => until(() => fs.existsSync(`${file}.read.wanted`));
+
+test('a bridge that waited for another one answers with its snapshot, despite the write throttle', async t => {
+  let at = 10_000; const f = peers(t, { now: () => at }), a = f.bridge(), b = f.bridge(), c = f.bridge();
+  const earlier = a.read(); await until(() => a.reads.length === 1); a.reads[0].resolve([]); await earlier;
+  at = 11_000; const first = a.read({ retry: true }); await until(() => a.reads.length === 2);
+  at = 12_000; const joined = [b.read(readonly), b.read(readonly), c.read(readonly)]; await waiting(f.file);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  at = 13_000; a.reads[1].resolve(inventory);
+  assert.equal((await first).inventoryShared, false);
+  for (const result of await Promise.all(joined)) {
+    assert.deepEqual(result.inventory, inventory); assert.equal(result.inventoryShared, true); assert.equal(result.inventoryStale, false);
+    assert.equal(result.readAt, 13_000);
+  }
+  assert.deepEqual([b.reads.length, c.reads.length, f.state.most], [0, 0, 1]);
+  assert.equal(b.read.freshSnapshot(), undefined, 'never a native read of its own');
+  assert.deepEqual(loadInventorySnapshot(f.file).inventory, inventory);
+});
+
+for (const [name, options, context] of [...freshCases, ['reuse: false', { allowStale: true, reuse: false }, {}]]) {
+  test(`${name} waits for another bridge's read but still reads itself`, async t => {
+    const f = peers(t), a = f.bridge(), b = f.bridge();
+    const first = a.read(); await until(() => a.reads.length === 1);
+    const second = inventoryCall.run({ ...context }, () => b.read(options)); await waiting(f.file);
+    assert.equal(b.reads.length, 0); a.reads[0].resolve([]); await first;
+    await until(() => b.reads.length === 1); b.reads[0].resolve(inventory);
+    const result = await second;
+    assert.deepEqual(result.inventory, inventory); assert.equal(result.inventoryShared, false); assert.equal(f.state.most, 1);
+  });
+}
+
+test("a bridge that changed a window does not take another one's read that began before the change", async t => {
+  let at = 10_000; const f = peers(t, { now: () => at }), a = f.bridge(), b = f.bridge();
+  const first = a.read(); await until(() => a.reads.length === 1);
+  await changesInventory(async () => {});
+  at = 11_000; const second = b.read(readonly); await waiting(f.file);
+  at = 12_000; a.reads[0].resolve([]); await first;
+  // It ended after b asked, yet began before: it cannot show the change.
+  await until(() => b.reads.length === 1); b.reads[0].resolve(inventory);
+  assert.equal((await second).inventoryShared, false);
+});
+
+test("a bridge that waited through another one's timeout serves its stale snapshot instead of a second deadline", async t => {
+  let at = 10_000; const f = peers(t, { now: () => at }), a = f.bridge(), b = f.bridge();
+  const good = b.read(); await until(() => b.reads.length === 1); b.reads[0].resolve(inventory); await good;
+  at = 20_000; const failing = a.read(); await until(() => a.reads.length === 1);
+  const context = {}, waited = inventoryCall.run(context, () => b.read(readonly)); await waiting(f.file);
+  at = 45_000; a.reads[0].reject(new Error('osascript timed out after 25000ms')); await assert.rejects(failing);
+  const result = await waited;
+  assert.deepEqual([result.inventoryStale, result.inventoryTimeout, result.inventorySiblingCooldown, result.inventoryAgeMs], [true, true, true, 35_000]);
+  assert.equal(b.reads.length, 1); assert.equal(context.stale, result, 'the reply says so');
+  // A caller that asks despite the cooldown still gets Dia's own answer.
+  const asked = b.read({ ...readonly, askDespiteSibling: true }); await until(() => b.reads.length === 2); b.reads[1].resolve([]);
+  assert.equal((await asked).inventoryStale, false);
+});
+
+test('a caller cancelled while it waits for another bridge leaves the guard free and reads nothing', async t => {
+  const f = peers(t), a = f.bridge(), b = f.bridge(), controller = new AbortController();
+  const first = a.read(); await until(() => a.reads.length === 1);
+  const cancelled = inventoryCall.run({ signal: controller.signal }, () => b.read(readonly)); await waiting(f.file);
+  controller.abort(new Error('caller left')); await assert.rejects(cancelled, /caller left/);
+  a.reads[0].resolve(inventory); await first;
+  const next = b.read(); await until(() => b.reads.length === 1); b.reads[0].resolve(inventory); await next;
+});
+
+test("another bridge's snapshot never maps a tab by its cached URL", async t => {
+  const f = peers(t), a = f.bridge(), b = f.bridge();
+  const rows = url => [{ id: 'w', profiles: [{ name: 'Alpha', index: 1, tabs: [{ id: 'tab', title: '', url, loading: false }] }] }];
+  const targets = async () => [{ type: 'page', targetId: 'other', browserContextId: 'wrong', url: 'https://moved.test/' }, { type: 'page', targetId: 'own', browserContextId: 'right', url: 'https://now.test/' }];
+  const mapped = createMappedStateReader({ inventory: b.read, targets, bindings: new Map(), prune() {} });
+  const first = a.read(); await until(() => a.reads.length === 1);
+  const mapping = mapped.readMappedState(); await waiting(f.file);
+  a.reads[0].resolve(rows('https://moved.test/')); await first;
+  await until(() => b.reads.length === 1); b.reads[0].resolve(rows('https://now.test/'));
+  const [profile] = (await mapping).profiles;
+  assert.equal(profile.browserContextId, 'right'); assert.deepEqual(profile.tabs[0].targetMatches.map(match => match.targetId), ['own']);
+});
+
+test('a guard that cannot be had never stops a read', async t => {
+  const f = peers(t), blocked = join(f.file, 'not-a-directory'); fs.writeFileSync(f.file, '{', { mode: 0o600 });
+  const { read, reads } = f.bridge({ file: join(blocked, 'snapshot.json') });
+  const result = read(); await until(() => reads.length === 1); reads[0].resolve(inventory);
+  assert.deepEqual((await result).inventory, inventory);
 });

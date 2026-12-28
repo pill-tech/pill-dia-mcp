@@ -18,7 +18,7 @@ function fixture(stage, { existing = false, closeTabGate, nativeTransport = fals
   let windowSeed, tabSeed;
   const pause = async name => { if (stage === name) { reached.resolve(); await release.promise; } };
   const handlers = new Map();
-  const readInventory = createInventoryReader({ log: () => {}, read: async () => [
+  const readInventory = createInventoryReader({ file: null, log: () => {}, read: async () => [
     ...(windowSeed ? [{ id: "agent-window", name: "agent", profiles: [{ name: "Alpha", index: 1, tabs: [{ id: "seed", url: windowSeed }] }] }] : []),
     { id: "user-window", name: "main", profiles: [{ name: "Alpha", index: 1, tabs: [] }] }
   ] });

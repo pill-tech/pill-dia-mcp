@@ -28,6 +28,95 @@ export function idleMs(entry, now) {
   return Number.isFinite(last) ? Math.max(0, now - last) : null;
 }
 
+// Per-window reader/writer gate. Tool calls share an unfrozen window, so one slow tab never
+// holds up its siblings; a freeze or a wake needs it alone. The kernel lock beside it says
+// the same to other bridges: one LOCK_SH for all of this process's readers, or one LOCK_EX.
+function createWindowGates(acquire) {
+  const gates = new Map();
+  const drain = (key, gate) => {
+    while (gate.queue.length && !gate.writer && (gate.queue[0].shared || !gate.readers)) {
+      const next = gate.queue.shift();
+      if (next.shared) gate.readers++; else gate.writer = true;
+      next.resolve(true);
+    }
+    if (!gate.readers && !gate.writer && !gate.queue.length && gates.get(key) === gate) gates.delete(key);
+  };
+  // Resolves to true once entered. False: busy without wait, or a wake that waited here
+  // was overtaken by another's, after which a shared lease may be all it needs.
+  const enter = (key, gate, shared, wait, signal) => {
+    if (!gate.queue.length && !gate.writer && (shared || !gate.readers)) {
+      if (shared) gate.readers++; else gate.writer = true;
+      return true;
+    }
+    if (!wait) return false;
+    return new Promise((resolve, reject) => {
+      const settle = done => value => { signal?.removeEventListener('abort', abort); done(value); };
+      const waiter = { shared, resolve: settle(resolve) };
+      const abort = () => {
+        gate.queue.splice(gate.queue.indexOf(waiter), 1);
+        settle(reject)(signal.reason);
+        drain(key, gate);
+      };
+      gate.queue.push(waiter);
+      if (signal?.aborted) abort(); else signal?.addEventListener('abort', abort, { once: true });
+    });
+  };
+  // One lock for all readers, so none of their signals ends it for the others.
+  const holdShared = (gate, file) => gate.lock ||= (() => {
+    const controller = new AbortController(), lock = { controller };
+    lock.fd = (async () => {
+      const fd = await acquire(file, { wait: true, shared: true, signal: controller.signal });
+      if (fd === null) throw new Error('Window guard unavailable');
+      return lock.held = fd;
+    })();
+    // A failed acquisition is not kept: the next reader tries again.
+    lock.fd.catch(() => { if (gate.lock === lock) gate.lock = null; });
+    return lock;
+  })();
+  const dropShared = lock => {
+    if (!lock) return;
+    if (lock.held !== undefined) { closeSync(lock.held); return; }
+    lock.controller.abort(new Error('Window guard no longer needed'));
+    lock.fd.then(closeSync, () => {});
+  };
+  const once = fn => { let done = false; return () => { if (!done) { done = true; fn(); } }; };
+  const share = async (key, gate, file) => {
+    const release = once(() => {
+      if (--gate.readers === 0) { const lock = gate.lock; gate.lock = null; dropShared(lock); }
+      drain(key, gate);
+    });
+    try { await withinCall(holdShared(gate, file).fd); return release; }
+    catch (error) { release(); throw error; }
+  };
+  // Returns the release, or null when the window is busy (see enter). An exclusive
+  // release has downgrade(): it lets the waiting tool calls in and keeps a shared lease.
+  return async function guard(key, file, { wait, mode }) {
+    const shared = mode === 'shared', signal = inventoryCall.getStore()?.signal;
+    if (!gates.has(key)) gates.set(key, { readers: 0, writer: false, queue: [], lock: null });
+    const gate = gates.get(key);
+    if (!await enter(key, gate, shared, wait, signal)) return null;
+    if (shared) return share(key, gate, file);
+    let fd;
+    const leave = once(() => { gate.writer = false; if (fd !== undefined && fd !== null) closeSync(fd); });
+    try { fd = await acquire(file, { wait, signal }); }
+    catch (error) { leave(); drain(key, gate); throw error; }
+    const release = once(() => { leave(); drain(key, gate); });
+    if (fd === null) { release(); return null; }
+    release.downgrade = () => {
+      // No local freeze can come between, and lastUsedAt keeps another bridge's away.
+      leave();
+      gate.readers++;
+      const wakes = gate.queue.filter(waiter => !waiter.shared);
+      gate.queue = gate.queue.filter(waiter => waiter.shared);
+      for (const waiter of wakes) waiter.resolve(false);
+      const held = share(key, gate, file);
+      drain(key, gate);
+      return held;
+    };
+    return release;
+  };
+}
+
 export function createWindowLifecycle({ callTarget, callBrowser, breakTargetHang, targetList, targets, getWindowForTarget,
   captureProcesses, processSample,
   bindings = new Map(), read = readRegistry, update = updateWindowLifecycle, classify = classifyWindows,
@@ -35,7 +124,7 @@ export function createWindowLifecycle({ callTarget, callBrowser, breakTargetHang
   idleFreezeMs = Number(process.env.DIA_IDLE_FREEZE_MS) || 600_000,
   verifyPct = process.env.DIA_FREEZE_VERIFY_PCT,
   log = (name, options) => emit('windows', name, options) } = {}) {
-  const queues = new Map(), disabled = new Set();
+  const disabled = new Set(), lockGate = createWindowGates((...args) => acquire(...args));
   const frozenAge = entry => Math.max(0, now() - entry.frozen.at);
   const threshold = verifyPct !== undefined && verifyPct !== '' && Number.isFinite(Number(verifyPct)) && Number(verifyPct) >= 0 ? Number(verifyPct) : 2;
   const record = id => read().find(entry => !entry.pending && entry.windowId === id);
@@ -68,21 +157,9 @@ export function createWindowLifecycle({ callTarget, callBrowser, breakTargetHang
       else context.frozenWakeFailures.set(targetId, frozenAge(entry));
     }
   }
-  async function guard(id, wait) {
-    if (!wait && queues.has(id)) return null;
-    const previous = queues.get(id) || Promise.resolve();
-    let done;
-    const held = new Promise(resolve => { done = resolve; });
-    const tail = previous.then(() => held);
-    queues.set(id, tail);
-    const finish = () => { done(); if (queues.get(id) === tail) queues.delete(id); };
-    try {
-      await withinCall(previous);
-      mkdirSync(dir, { recursive: true });
-      const fd = await acquire(join(dir, `lifecycle-${id.replace(/[^A-Za-z0-9-]/g, '_')}.guard`), { wait, signal: inventoryCall.getStore()?.signal });
-      if (fd === null) { finish(); return null; }
-      return () => { closeSync(fd); finish(); };
-    } catch (error) { finish(); throw error; }
+  async function guard(id, options) {
+    mkdirSync(dir, { recursive: true });
+    return lockGate(id, join(dir, `lifecycle-${id.replace(/[^A-Za-z0-9-]/g, '_')}.guard`), options);
   }
   async function group(entry, window, reference, inventory) {
     const live = await targets();
@@ -230,24 +307,50 @@ export function createWindowLifecycle({ callTarget, callBrowser, breakTargetHang
       return true;
     }
     const use = (async () => {
-      const release = await guard(window.id, true);
-      try {
+      const usable = () => {
         const entry = record(window.id);
-        if (!entry || entry.closing || !allowed(classify([window], read()).find(row => row.id === window.id))) { release(); return; }
-        // A freeze can win the guard after a cached lookup. Its wake must use
-        // fresh inventory, while an unfrozen cache hit still holds the lease.
-        if (cached && entry.frozen) { release(); return 'fresh'; }
+        return entry && !entry.closing && allowed(classify([window], read()).find(row => row.id === window.id)) ? entry : null;
+      };
+      // Synchronous from the read of entry on: calls sharing the window lose no target.
+      const markUsed = entry => {
         // A later turn of the window's logical owner keeps it wakeable too.
         const patch = { lastUsedAt: now(), ...(entry.pid === pid || ownerMatches(entry, currentOwner()) ? { lifecycleVersion: 1 } : {}) };
         if (reference) patch.lifecycleTargets = [...(entry.lifecycleTargets || []).filter(ref => ref.tabId !== reference.tabId), reference];
         update(entry, patch);
-        if (!cached) await wake({ ...entry, ...(patch.lifecycleTargets ? { lifecycleTargets: patch.lifecycleTargets } : {}) }, window, reason, reference, inventory);
+        return { ...entry, ...(patch.lifecycleTargets ? { lifecycleTargets: patch.lifecycleTargets } : {}) };
+      };
+      let release;
+      try {
+        for (;;) {
+          let entry;
+          // A window already known to be frozen needs no shared lease first.
+          if (cached || !record(window.id)?.frozen) {
+            release = await guard(window.id, { wait: true, mode: 'shared' });
+            entry = usable();
+            if (!entry) { release(); return; }
+            if (!entry.frozen) { markUsed(entry); break; }
+            release();
+            // A freeze can win the guard after a cached lookup. Its wake must use
+            // fresh inventory, while an unfrozen cache hit still holds the lease.
+            if (cached) return 'fresh';
+          }
+          release = await guard(window.id, { wait: true, mode: 'exclusive' });
+          // Another call woke it while this one waited: a shared lease may do now.
+          if (!release) continue;
+          entry = usable();
+          if (!entry) { release(); return; }
+          entry = markUsed(entry);
+          if (entry.frozen) await wake(entry, window, reason, reference, inventory);
+          // The call ended meanwhile, with nothing left to hold a lease for.
+          if (!context?.signal?.aborted) release = await release.downgrade();
+          break;
+        }
         // A tool deadline can reply while the nudge's finally is restoring bounds.
         // That call already drained its release list, so release here after cleanup.
         if (context?.windowLeases && !context.signal?.aborted) context.windowReleases.push(release);
         else release();
         return true;
-      } catch (error) { release(); throw error; }
+      } catch (error) { release?.(); throw error; }
     })().catch(error => {
       disabled.add(window.id);
       const entry = record(window.id);
@@ -294,7 +397,7 @@ export function createWindowLifecycle({ callTarget, callBrowser, breakTargetHang
         const failures = [], skippedTargets = [];
         try {
           assertLeader();
-          release = await guard(window.id, false);
+          release = await guard(window.id, { wait: false, mode: 'exclusive' });
           if (!release) { reason = 'busy'; continue; }
           entry = record(window.id);
           if (!entry) { reason = 'no_record'; continue; }

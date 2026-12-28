@@ -8,14 +8,19 @@ import { getBrowserTargets, resolvePageProfile, resolveProfileContexts, resolveT
 import { pruneTabBindings, tabBindings } from "./tabs.js";
 
 import { recordInventoryCounts, inventoryFallbackMetadata } from "./osascript-metadata.js";
-import { inventorySnapshotFile, loadInventorySnapshot, saveInventorySnapshot, inventorySnapshot,
-  inventoryTimeoutFile, loadInventoryTimeout, saveInventoryTimeout } from './inventory-snapshot.js';
+import { inventorySnapshotFile, loadInventorySnapshot, saveInventorySnapshot, inventorySnapshot, snapshotStartedAt, withoutWindows, forgetInventoryWindow,
+  acquireInventoryReadGuard, inventoryReadGuardFile, inventoryTimeoutFile, loadInventoryTimeout, saveInventoryTimeout } from './inventory-snapshot.js';
+import { closedWindowRecords } from './windows.js';
+import { closeSync } from 'node:fs';
 
 const isScriptError = error => /osascript|Dia scripting|invalid JSON/.test(error?.message || "");
-// JXA skips its in-process identity retry once the first bulk pass ran past
-// BULK_RETRY_MAX_FIRST_MS, so it cannot outlive one osascript deadline. A
-// mutation's read owes that retry a fresh osascript process.
-export const isSkippedBulkIdentityRetry = error => error?.fallbackReason === 'identity_changed' && error?.bulkRetrySkipped === true;
+// Windows or tabs moved while the bulk read collected them, so it proves nothing. JXA
+// retries once in its own process, unless its first pass was already slow. Either way
+// Dia is answering, so a mutation's read tries again in a fresh osascript process.
+export const isBulkIdentityChanged = error => error?.fallbackReason ? error.fallbackReason === 'identity_changed'
+  : /bulk_failed:identity_changed/.test(error?.message || '');
+const IDENTITY_RETRY_MS = [100, 200];
+const TIMEOUT_RETRY_MS = [2000];
 
 export const isCachedInventory = state => Boolean(state.inventoryStale || state.inventoryShared || state.inventoryReused);
 // A fresh native read made earlier in the same tool call, safe to map instead of reading again.
@@ -28,6 +33,7 @@ export function inventoryNote(state) {
 export function createInventoryReader({ read = getDiaInventory, now = Date.now, wait = delay, log = logInventory,
   staleMs = Number(process.env.DIA_INVENTORY_STALE_MS) || 1_800_000,
   hotMs = Number(process.env.DIA_INVENTORY_HOT_MS ?? 2000), file = inventorySnapshotFile(), timeoutFile = inventoryTimeoutFile(file),
+  readGuardFile = inventoryReadGuardFile(file), closedWindows = () => new Map(),
   timeoutCooldownMs = Number(process.env.DIA_INVENTORY_TIMEOUT_COOLDOWN_MS ?? 15_000) } = {}) {
   const logFailure = (fields, error) => log({ ...fields, step: error?.step || 'read_inventory',
     errorClass: error?.errorClass || (isScriptTimeout(error) ? 'apple_event_timeout' : 'other'),
@@ -77,11 +83,18 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
     }
     return own === null ? null : { at: own, sibling: false };
   };
+  // A read that began before a bridge closed a window may still list it.
+  const withoutClosed = snapshot => {
+    let closed;
+    try { closed = closedWindows(); } catch { return snapshot; }
+    return closed.size ? withoutWindows(snapshot, id => closed.get(id)?.closedAt >= snapshotStartedAt(snapshot)) : snapshot;
+  };
   // The newest last-good snapshot, this process's or the shared file's, if young enough.
   const usableSnapshot = () => {
     const shared = loadInventorySnapshot(file);
     if (shared && (!lastGood || shared.readAt > lastGood.readAt)) { lastGood = shared; source = 'shared_file'; }
     if (!lastGood) return { reason: 'no_snapshot' };
+    lastGood = withoutClosed(lastGood);
     const age = now() - lastGood.readAt;
     return age < 0 || age >= staleMs ? { reason: 'too_old', ageMs: Math.max(0, age) } : { source, ageMs: age };
   };
@@ -109,15 +122,55 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
       if (age < hotMs) return 'hot';
       return Number.isFinite(pageReuseMs) && age < pageReuseMs && (!pageReuseIf || pageReuseIf(lastFresh)) ? 'page' : null;
     };
-    const fresh = async () => {
-      const started = now();
-      const epoch = inventoryEpoch();
+    // Another process's timeout or snapshot as this call's answer, without asking Dia.
+    const cooledFallback = (cooldown, ask = askDespiteSibling) => {
+      if (!cooldown || (cooldown.sibling && (ask || ownReuse()))) return null;
       throwIfCancelled();
-      const result = await withinCall(read());
+      const { reason, source, ageMs } = usableSnapshot();
+      // A snapshot newer than the timeout proves that Dia answers again.
+      if (reason || lastGood.readAt > cooldown.at) return null;
+      log({ tool, durationMs: 0, event: 'timeout', recovered: true, recovery: 'stale_cooldown', source, ageMs });
+      return { inventory: lastGood.inventory, inventoryStale: true, inventoryAgeMs: ageMs, inventoryTimeout: true,
+        ...(cooldown.sibling ? { inventorySiblingCooldown: true } : {}) };
+    };
+    // What another bridge's read, which this one just waited for, answers: its snapshot,
+    // or after its timeout the stale fallback, rather than one more deadline each.
+    // It is shared evidence: never lastFresh, and its URLs never prove a CDP identity.
+    const peerAnswer = (requested, flight) => {
+      const peer = loadInventorySnapshot(file), age = peer ? now() - peer.readAt : -1;
+      // After a window or tab change here only a read that began since can show it.
+      const changed = flight.epoch !== inventoryEpoch() || flight.epoch !== (lastGoodEpoch ?? initialEpoch);
+      if (peer && peer.readAt >= requested && age >= 0 && age < staleMs && (!changed || peer.startedAt >= requested)) {
+        const { inventory, readAt } = withoutClosed(peer);
+        return { inventory, readAt, inventoryShared: true };
+      }
+      return cooledFallback(activeTimeout(), flight.ask);
+    };
+    const fresh = async (flight = null, timing = { started: now() }) => {
+      throwIfCancelled();
+      const requested = now(), signal = inventoryCall.getStore()?.signal;
+      const guard = readGuardFile ? await acquireInventoryReadGuard(file, readGuardFile, { signal, now }) : null;
+      let native;
+      try {
+        throwIfCancelled();
+        const answer = flight && guard?.waited ? peerAnswer(requested, flight) : null;
+        if (answer) return answer;
+        timing.started = now();
+        const epoch = inventoryEpoch();
+        native = read();
+        return await finishRead(native, timing.started, epoch);
+      } finally {
+        // Not when a cancelled caller leaves, but once its read has settled, and a turn
+        // later: a timeout is on record then, so the next bridge need not run into its own.
+        if (guard) Promise.resolve(native).catch(() => {}).then(() => setImmediate(() => closeSync(guard.fd)));
+      }
+    };
+    const finishRead = async (native, started, epoch) => {
+      const result = await withinCall(native);
       throwIfCancelled();
       const inventory = Array.isArray(result) ? result : result.inventory;
       const durationMs = now() - started;
-      const snapshot = inventorySnapshot(inventory, now());
+      const snapshot = inventorySnapshot(inventory, now(), started);
       const freshResult = { inventory, readAt: snapshot.readAt, ...inventoryFallbackMetadata(result) };
       lastTimeoutAt = undefined;
       lastAnswerAt = snapshot.readAt;
@@ -142,14 +195,15 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
     };
     // A shared read belongs to all its callers, so none of their signals ends it for
     // the others: it stops once the last one has left. Each caller keeps its own
-    // deadline, and osascript's bounds the read. started: when the read began, so a
-    // joiner dates a failure by it rather than by its own later start.
-    const startShared = started => {
+    // deadline, and osascript's bounds the read. timing.started: when the read began, so
+    // a joiner dates a failure by it rather than by its own later start. ask: whether a
+    // caller wants Dia asked although another process saw it time out.
+    const startShared = timing => {
       const controller = new AbortController();
-      const shared = { epoch: inventoryEpoch(), started, controller, callers: new Set() };
+      const shared = { epoch: inventoryEpoch(), timing, ask: askDespiteSibling, controller, callers: new Set() };
       inFlight = shared;
       shared.result = inventoryCall.run({ ...call, signal: controller.signal }, async () => {
-        try { return await fresh(); }
+        try { return await fresh(reuse ? shared : null, timing); }
         finally { if (inFlight === shared) inFlight = undefined; }
       });
       shared.result.catch(() => {}); // Callers that left no longer handle it.
@@ -174,9 +228,8 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
       } finally { signal?.removeEventListener('abort', leave); }
     };
     const attempt = async () => {
-      const started = now();
       // When the native read this attempt waits on began: its own, or the joined one's.
-      let readStarted = started;
+      let timing = { started: now() };
       const fields = { props: { shared: null, sharedAgeMs: null, postKillMs: null } };
       try {
         const result = await observed("inventory", "inventory.read", async () => { try {
@@ -185,7 +238,8 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
           const joined = shareable && reuse && inFlight?.epoch === inventoryEpoch() ? inFlight : null;
           if (joined) {
             fields.props.shared = 'inflight';
-            readStarted = joined.started;
+            timing = joined.timing;
+            joined.ask ||= askDespiteSibling;
             const answer = await awaitShared(joined);
             result = answer.result;
             if (answer.owner) fields.props.shared = null;
@@ -196,10 +250,13 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
               result = lastFresh;
             } else if (shareable) {
               // Only read-only work is published.
-              ({ result } = await awaitShared(startShared(started)));
-            } else result = await fresh();
+              ({ result } = await awaitShared(startShared(timing)));
+            } else result = await fresh(null, timing);
           }
           throwIfCancelled();
+          if (result.inventoryStale) return result;
+          // The read another process was already running.
+          if (result.inventoryShared) fields.props.shared = 'inflight';
           const age = Math.max(0, now() - result.readAt);
           fields.props.sharedAgeMs = fields.props.shared ? age : null;
           const failedSince = fields.props.shared === 'page' && lastFailed && lastFailed.at > result.readAt;
@@ -215,31 +272,23 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
         throwIfCancelled();
         // The failed read's start, so a slow failure never marks a scan that began
         // after it stale, and never moves lastFailed back past a newer failure.
-        if (isScriptError(error) && !(lastFailed?.at > readStarted)) lastFailed = { at: readStarted, timeout: isScriptTimeout(error) };
+        if (isScriptError(error) && !(lastFailed?.at > timing.started)) lastFailed = { at: timing.started, timeout: isScriptTimeout(error) };
         // Not lastFresh: a read that just succeeded sets that only once its snapshot is saved.
-        if (isScriptTimeout(error) && !(lastGood?.readAt > readStarted || lastAnswerAt > readStarted)) {
+        if (isScriptTimeout(error) && !(lastGood?.readAt > timing.started || lastAnswerAt > timing.started)) {
           lastTimeoutAt = now();
           lastTimeoutEpoch = inventoryEpoch();
           // Dia answered another process meanwhile: cool down here, but not everywhere.
-          if (!(loadInventorySnapshot(file)?.readAt > readStarted)) saveInventoryTimeout({ timeoutAt: lastTimeoutAt, pid: process.pid }, timeoutFile, now);
+          if (!(loadInventorySnapshot(file)?.readAt > timing.started)) saveInventoryTimeout({ timeoutAt: lastTimeoutAt, pid: process.pid }, timeoutFile, now);
         }
-        if (error.bulkFallback || /bulk_to_walk/.test(error.message)) logFailure({ tool, durationMs: now() - started, event: "bulk_to_walk", recovered: false }, error);
-        return { error, durationMs: now() - started };
+        if (error.bulkFallback || /bulk_to_walk/.test(error.message)) logFailure({ tool, durationMs: now() - timing.started, event: "bulk_to_walk", recovered: false }, error);
+        return { error, durationMs: now() - timing.started };
       }
     };
-    const cooldown = shareable && reuse ? activeTimeout() : null;
     // Another process's timeout says nothing about a read this one can still reuse.
-    if (cooldown && !(cooldown.sibling && (askDespiteSibling || ownReuse()))) {
-      throwIfCancelled();
-      const { reason, source, ageMs } = usableSnapshot();
-      // A snapshot newer than the timeout proves that Dia answers again.
-      if (!reason && !(lastGood.readAt > cooldown.at)) {
-        log({ tool, durationMs: 0, event: 'timeout', recovered: true, recovery: 'stale_cooldown', source, ageMs });
-        const cooled = { inventory: lastGood.inventory, inventoryStale: true, inventoryAgeMs: ageMs, inventoryTimeout: true,
-          ...(cooldown.sibling ? { inventorySiblingCooldown: true } : {}) };
-        if (call) call.stale = cooled;
-        return cooled;
-      }
+    const cooled = shareable && reuse ? cooledFallback(activeTimeout()) : null;
+    if (cooled) {
+      if (call) call.stale = cooled;
+      return cooled;
     }
     const first = await attempt();
     // A stale page reuse sets the call's stale note; a later fresh native read
@@ -261,20 +310,27 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
       return { inventory: lastGood.inventory, inventoryStale: true, inventoryAgeMs: snapshot.ageMs, inventoryTimeout: isScriptTimeout(first.error) };
     };
     const fallback = stale();
-    if (retry && (isScriptTimeout(first.error) || isSkippedBulkIdentityRetry(first.error))) {
-      const firstEvent = isScriptTimeout(first.error) ? "timeout" : "script_error";
-      // The skipped retry gets JXA's own 0.1 s settle pause, not the timeout back-off.
-      const settleMs = isScriptTimeout(first.error) ? 2000 : 100;
-      const cancelled = error => {
-        logFailure({ tool, durationMs: first.durationMs, event: firstEvent, recovered: false, recovery: "cancelled" }, first.error);
-        throw error;
-      };
-      try { await withinCall(wait(settleMs)); } catch (error) { cancelled(error); }
-      let second;
-      try { second = await attempt(); } catch (error) { cancelled(error); }
-      logFailure({ tool, durationMs: first.durationMs, event: firstEvent, recovered: !second.error, recovery: "retry" }, first.error);
-      if (!second.error) return settled(second);
-      if (isScriptError(second.error)) logFailure({ tool, durationMs: second.durationMs, event: isScriptTimeout(second.error) ? "timeout" : "script_error", recovered: false }, second.error);
+    if (retry && (isScriptTimeout(first.error) || isBulkIdentityChanged(first.error))) {
+      const logAttempt = ({ error, durationMs }, fields) => logFailure({ tool, durationMs, event: isScriptTimeout(error) ? "timeout" : "script_error", ...fields }, error);
+      // A changed identity gets JXA's own short settle pause, not the timeout back-off,
+      // and another try only while that stays the reason: a timeout is never tried a third time.
+      const pauses = isScriptTimeout(first.error) ? TIMEOUT_RETRY_MS : IDENTITY_RETRY_MS;
+      const failed = [first];
+      let latest = first;
+      for (const pauseMs of pauses) {
+        if (latest !== first && !isBulkIdentityChanged(latest.error)) break;
+        try { await withinCall(wait(pauseMs)); latest = await attempt(); }
+        catch (error) {
+          for (const row of failed) logAttempt(row, { recovered: false, recovery: row === latest ? "cancelled" : "retry" });
+          throw error;
+        }
+        if (!latest.error) break;
+        failed.push(latest);
+      }
+      const recovered = !latest.error;
+      for (const row of failed) if (recovered || row !== latest) logAttempt(row, { recovered, recovery: "retry" });
+      if (recovered) return settled(latest);
+      if (isScriptError(latest.error)) logAttempt(latest, { recovered: false });
     } else if (isScriptError(first.error)) {
       logFailure({ tool, durationMs: first.durationMs, event: isScriptTimeout(first.error) ? "timeout" : "script_error", recovered: Boolean(fallback), ...recovery }, first.error);
     }
@@ -291,11 +347,18 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
     const at = now();
     return { inventory: lastFresh.inventory, inventoryAgeMs: at - lastFresh.readAt, readAt: lastFresh.readAt, inventoryEpoch: lastFreshEpoch };
   };
+  // A window this process closed must not come back from anything it read before.
+  readInventory.forgetWindow = async windowId => {
+    const gone = id => id === windowId;
+    if (lastGood) lastGood = withoutWindows(lastGood, gone);
+    if (lastFresh) lastFresh = withoutWindows(lastFresh, gone);
+    await forgetInventoryWindow(windowId, file);
+  };
   return readInventory;
 }
 
 // Keep a fast in-memory snapshot and share a private last-good file with new bridges.
-export const readInventory = createInventoryReader();
+export const readInventory = createInventoryReader({ closedWindows: closedWindowRecords });
 
 // Whether this process created the bound tab after the snapshot's read began.
 const predatesTab = ({ inventoryEpoch: epoch }, { createdEpoch }) => Number.isInteger(createdEpoch) && Number.isInteger(epoch) && epoch < createdEpoch;

@@ -25,7 +25,7 @@ import { matchAgentSeed } from './window-match.js';
 import { readScriptActivity } from './osascript-inflight.js';
 import { completeInventory, recentlyGone } from './gone-windows.js';
 import { inventoryCall, inventoryNote, isCachedInventory, isPreparedInventory, readInventory as defaultReadInventory, createMappedStateReader } from "./inventory.js";
-import { throwIfCancelled, withinCall } from "./inventory-context.js";
+import { isScriptTimeout, throwIfCancelled, withinCall } from "./inventory-context.js";
 import { randomUUID } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -53,18 +53,25 @@ export function createBridge({ owner = currentOwner(), runTool = fn => fn(), sha
   }, afterCall: info => { armSweeps(); burst?.afterTool(info); }, resolveProfile: resolveLogProfile, scriptActivity: readScriptActivity }));
   const { activateTarget, breakTargetHang, closeTargetViaBrowser, callTarget, closeDownloadSubscriptions, releaseDownloadSubscriptions, closeTarget, createWindowTarget, evaluateTarget, getBrowserContexts, getBrowserTargets, getSystemProcessInfo, getWindowForTarget, getVersion, navigateTarget, screenshotTarget, uploadFilesTarget, withStaleRetry } = { ...cdpDefaults, ...cdp };
   const { activateApp, closeDiaTab, closeDiaWindow, createDiaTab, describeDiaProfiles, executeDiaJavascript, findDiaProfileForTab, findDiaProfiles, focusDiaProfile, focusDiaTab, frontmostApp, getDiaActiveProfile, isDiaApp } = { ...diaDefaults, ...dia };
-  const { pidAlive, reconcileAbandonedClosingWindows, assertWindowNotClosing, requestWindowClose, claimRecoveredWindow, closeRecoveredSeed, classifyWindows, mainWindowId, readRegistry, registerWindow, registerWindowIfAbsent, retainConflictedWindow, registerPendingWindow, unregisterPendingWindow, resolvePendingWindows, pendingAgentWindows, sessionWindowFor, sweepAgentWindows, unregisterWindow } = { ...windowsDefaults, ...windows };
+  const { pidAlive, reconcileAbandonedClosingWindows, assertWindowNotClosing, requestWindowClose, claimRecoveredWindow, closeRecoveredSeed, classifyWindows: classifyWith, mainWindowId: mainWindowWith, readRegistry, registerWindow, registerWindowIfAbsent, retainConflictedWindow, registerPendingWindow, unregisterPendingWindow, resolvePendingWindows, pendingAgentWindows, sessionWindowFor, sweepAgentWindows, unregisterWindow } = { ...windowsDefaults, ...windows };
   // Every bridge in the process shares one focus intent per state dir, mirrored to
   // disk for other processes. Unit tests without their own state dir keep an
   // isolated in-memory one: no disk I/O and no cross-talk between parallel tests.
   const focusIntent = injectedFocusIntent || (sweepOptions.dir || !process.env.NODE_TEST_CONTEXT
     ? sharedFocusIntent({ dir: sweepOptions.dir || windowsDefaults.WINDOW_STATE_DIR, alive: sweepOptions.alive || pidAlive })
     : createFocusIntent());
+  // Windows this Mac's bridges closed, so a snapshot from before never lists one as the user's.
+  const closedWindows = windowsDefaults.createClosedWindows({ now: sweepOptions.now,
+    dir: sweepOptions.dir || (process.env.NODE_TEST_CONTEXT ? null : windowsDefaults.WINDOW_STATE_DIR) });
+  const classifyWindows = (inventory, registry, options) => classifyWith(inventory, registry, { closedWindows: closedWindows.active(), ...options });
+  const mainWindowId = (inventory, registry, options) => mainWindowWith(inventory, registry, { closedWindows: closedWindows.active(), ...options });
+  const recordClosed = entry => { try { closedWindows.record(entry); } catch { /* Best effort: the close itself succeeded. */ } };
   const { createMappedTab: mapTab, pruneTabBindings, tabBindings } = { ...tabsDefaults, ...(owner.sessionId ? { tabBindings: new Map() } : {}), ...tabs };
   const tabHistory = createTabHistory();
   // The narrow create lookup talks to the same Dia as the default inventory reader;
   // a bridge with an injected reader keeps the full-read poll unless it injects this too.
   const findSeedWindows = dia.findDiaSeedWindows || (readInventorySource === defaultReadInventory ? diaDefaults.findDiaSeedWindows : undefined);
+  const getWindowInventory = dia.getDiaWindowInventory || (readInventorySource === defaultReadInventory ? diaDefaults.getDiaWindowInventory : undefined);
   let logInventory = [];
   function resolveLogProfile(_tool, args) {
     if (args?.profileName) return { profile: args.profileName, profileSource: 'argument' };
@@ -90,7 +97,8 @@ export function createBridge({ owner = currentOwner(), runTool = fn => fn(), sha
     let state = await evaluatePhase('inventoryWait', () => readInventorySource(options));
     if (inventoryCall.getStore()?.tool === 'dia_tab_recreate') return state;
     const creating = inventoryCall.getStore()?.tool === 'dia_window_create';
-    if (await sweeper.inventoryRead(state, { reuseUnchanged: creating })) {
+    // A startup sweep that changed nothing validated this very read: keep it.
+    if (await sweeper.inventoryRead(state, { reuseUnchanged: true })) {
       if (creating) countWindowInventoryRead();
       state = await evaluatePhase('inventoryWait', () => readInventorySource({ ...options, allowStale: false, retry: true }));
     }
@@ -115,7 +123,7 @@ export function createBridge({ owner = currentOwner(), runTool = fn => fn(), sha
     gpuBurst: burst, intervalMs: sweepOptions.intervalMs, ...resourceOptions });
   const sweeper = createWindowSweeper({ readInventory: readInventorySource, readRegistry, sweepAgentWindows, resourceSample, idleFreeze: lifecycle.freeze,
     close: closeDiaWindow, targets: getBrowserTargets, closeTarget, getWindowForTarget,
-    register: registerWindow, registerIfAbsent: registerWindowIfAbsent, retain: retainConflictedWindow, unregister: unregisterWindow, unregisterPending: unregisterPendingWindow, logger, ...sweepOptions });
+    register: registerWindow, registerIfAbsent: registerWindowIfAbsent, retain: retainConflictedWindow, unregister: unregisterWindow, unregisterPending: unregisterPendingWindow, requestClose: requestWindowClose, recordClosed, logger, ...sweepOptions });
   // lazySweeps: an idle bridge (initialize and tools/list only) makes no AppleScript
   // calls and schedules no timer. Sweeps arm once the first tool call has finished;
   // the startup sweep runs only when the registry holds work for it.
@@ -238,7 +246,7 @@ async function safely(fn, label = "Dia tool call") {
   const creation = label === "dia_window_create" || label === "dia_tab_create";
   // Read-only tools never restart Dia (no auto-heal) and never launch it (noLaunch).
   const readOnly = READ_ONLY_TOOLS.has(label);
-  const call = { tool: label, caller: "tool", noAutoHeal: readOnly || label === "dia_tab_recreate" || label === "dia_tab_close" || context?.args?.breakHang === true, noLaunch: readOnly, stale: null, signal: controller.signal, creations: [], creationLog, windowLeases: new Map(), windowReleases: [] };
+  const call = { tool: label, caller: "tool", noAutoHeal: readOnly || label === "dia_tab_recreate" || label === "dia_tab_close" || context?.args?.breakHang === true, noLaunch: readOnly, stale: null, signal: controller.signal, creations: [], creationLog, deadlineAt: Date.now() + TOOL_TIMEOUT_MS, toolTimeoutMs: TOOL_TIMEOUT_MS, windowLeases: new Map(), windowReleases: [] };
   if (context) context.creations = call.creations;
   return inventoryCall.run(call, async () => {
     let timer;
@@ -535,8 +543,8 @@ async function keepFocus(fn) {
   }
 }
 
-const createAgentWindow = createAgentWindowFactory({ readInventory, readRegistry, sweepAgentWindows: options => inventoryCall.getStore()?.tool === "dia_tab_recreate" ? Promise.resolve([]) : sweeper.prepareCreate({ inventory: options.windows }),
-  closeDiaWindow, createWindowTarget, closeTarget, getBrowserTargets, getWindowForTarget, resolvePendingWindows, registerWindow, registerPendingWindow, unregisterPendingWindow, unregisterWindow,
+const createAgentWindow = createAgentWindowFactory({ readInventory, readRegistry, sweepAgentWindows: options => inventoryCall.getStore()?.tool === "dia_tab_recreate" ? Promise.resolve({ closed: [], changed: false, complete: true }) : sweeper.prepareCreate({ inventory: options.windows }),
+  closeDiaWindow, createWindowTarget, closeTarget, getBrowserTargets, getWindowForTarget, resolvePendingWindows, registerWindow, registerPendingWindow, unregisterPendingWindow, unregisterWindow, requestWindowClose,
   findSeedWindows, observeTargets: cdp.observeWindowTargets || (cdp.createWindowTarget ? undefined : cdpDefaults.observeWindowTargets) });
 
 // Records a tab this call just created in an agent window. The create itself proves
@@ -643,6 +651,8 @@ async function windowCloseGuard(windowId, bound, acknowledgeNavigation, strict =
 }
 
 const registryOwner = entry => ownerMatches(entry, owner) ? 'this_session' : entryAlive(entry, { alive: pidAlive, dir: sweepOptions.dir || windowsDefaults.WINDOW_STATE_DIR }) ? 'other_agent' : 'orphaned_agent';
+const reusableWindow = (profileName, inventory, registry) => sessionWindowFor(profileName, inventory, registry, owner.pid, readRegistry, undefined, { alive: sweepOptions.alive || pidAlive,
+  dir: sweepOptions.dir || windowsDefaults.WINDOW_STATE_DIR, now: (sweepOptions.now || Date.now)(), logicalGraceMs: sweepOptions.logicalGraceMs });
 const replacesEntry = (current, entry) => Boolean(current && (!entry || !ownerMatches(current, entry) || current.createdAt !== entry.createdAt));
 async function closeWithoutInventory(entry, { force, acknowledgeNavigation, error, inventory = 'failed', nativeInventory } = {}) {
   return inventoryCall.run({ ...inventoryCall.getStore(), noAutoHeal: true }, async () => {
@@ -734,9 +744,53 @@ async function peerClosedWindow(entry) {
     // Never remove a replacement owner's record after an awaited native read.
     if (!provesAbsence(state) || state.inventory.some(window => window.id === entry.windowId) ||
         (current && (current.pid !== entry.pid || current.createdAt !== entry.createdAt))) return null;
-    if (current) unregisterWindow(entry.windowId);
+    await forgetClosed(entry, Boolean(current));
     return { windowId: entry.windowId, closed: true, owner: registryOwner(entry), closedBy: 'peer_sweep' };
   } catch { throwIfCancelled(); return null; }
+}
+
+// A closed window leaves the registry. The closed-window record goes first, so that no
+// other bridge's older snapshot can show it as the user's window in between.
+async function forgetClosed(entry, registered = true) {
+  recordClosed(entry);
+  if (registered) unregisterWindow(entry.windowId);
+  try { await readInventorySource.forgetWindow?.(entry.windowId); } catch { /* The record above covers it. */ }
+}
+
+// Reads one agent window instead of every window and tab. Null when that cannot decide:
+// the caller then reads the full inventory, as it does without this reader.
+async function readOwnWindow(windowId, { timeoutMs, rethrow = () => false } = {}) {
+  try {
+    const [window] = await windowPhase('inventoryWait', () => withinCall(getWindowInventory(windowId, { timeoutMs })));
+    return window?.id === windowId ? window : null;
+  } catch (error) {
+    throwIfCancelled();
+    if (rethrow(error)) throw error;
+    return null;
+  }
+}
+
+// This session's agent window for a new tab, when the registry alone can name it and one
+// small read confirms it. Anything unsettled (a pending or recovered creation, a close, a
+// frozen window, whose wake needs the full inventory) is left to the full path.
+const OWN_WINDOW_READ_MS = Math.min(10_000, diaDefaults.OSASCRIPT_TIMEOUT_MS);
+async function ownWindowForTab(profileName, windowId) {
+  if (!getWindowInventory) return null;
+  const registry = readRegistry();
+  const usable = entry => entry && !entry.pending && !entry.closing && !entry.closeRequested && !entry.recoveredFromPending && !entry.frozen &&
+    entry.profileName === profileName && ownerMatches(entry, owner);
+  if (registry.some(row => ownerMatches(row, owner) && row.profileName === profileName && (row.pending || (row.recoveredFromPending && !row.adopted)))) return null;
+  const entry = windowId ? registry.find(row => !row.pending && row.windowId === windowId)
+    : reusableWindow(profileName, registry.filter(row => !row.pending).map(row => ({ id: row.windowId })), registry);
+  if (!usable(entry)) return null;
+  const window = await readOwnWindow(entry.windowId, { timeoutMs: OWN_WINDOW_READ_MS });
+  if (!window || findDiaProfiles([window], profileName).length !== 1) return null;
+  const fresh = readRegistry(), current = fresh.find(row => !row.pending && row.windowId === entry.windowId);
+  if (!usable(current) || replacesEntry(current, entry)) return null;
+  const row = classifyWindows([window], fresh)[0];
+  if (row.owner !== 'this_session' || row.closing) return null;
+  // cached: a freeze that wins the guard here sends the call to the full path to wake it.
+  return await windowPhase('wake', () => touchWindow(entry.windowId, [window], undefined, { cached: true })) === true ? current : null;
 }
 
 function takeOverPending(entry) {
@@ -748,7 +802,7 @@ function takeOverPending(entry) {
   return current;
 }
 
-async function closeAgentWindow({ windowId, force = false, acknowledgeNavigation, emptyAfter }) {
+async function closeAgentWindow({ windowId, force = false, acknowledgeNavigation, emptyAfter, fullRead = false }) {
   const pending = readRegistry().find(row => row.pending && pendingRecordId(row) === windowId);
   if (pending) {
     // The creating process recovers its own pending record; a later turn of its
@@ -814,16 +868,24 @@ async function closeAgentWindow({ windowId, force = false, acknowledgeNavigation
     assertWindowNotClosing(windowId, readRegistry(), { allowOrphan: true, allowRequested: true });
     if (registryOwner(entry) === 'other_agent' && !force) throw new Error(`Window ${windowId} belongs to another agent session (still running, or kept for that conversation's next turn; opened by pid ${entry.pid}); pass force:true only if that session is finished with it.`);
   }
-  let inventoryState;
-  try { inventoryState = await windowPhase('inventoryWait', () => readInventory(entry ? { retry: false, allowStale: false } : { retry: true })); }
-  catch (error) {
+  // A settled agent window needs no full inventory to be closed. A frozen one does: its
+  // wake must know which tabs it shares with other windows.
+  let inventoryState, single = false;
+  try {
+    const unsettled = !entry || entry.closing || entry.frozen || readRegistry().some(row => row.pending && (row.windowId === windowId || ownerMatches(row, entry)));
+    const own = fullRead || emptyAfter || unsettled || !getWindowInventory ? null : await readOwnWindow(windowId, { rethrow: isScriptTimeout });
+    single = Boolean(own);
+    inventoryState = own ? { inventory: [own] }
+      : await windowPhase('inventoryWait', () => readInventory(entry ? { retry: false, allowStale: false } : { retry: true }));
+  } catch (error) {
     if (emptyAfter) return { windowId, closed: false, reason: 'inventory_unavailable' };
     if (!entry || !isScriptFailure(error)) throw error;
     return closeWithoutInventory(entry, { force, acknowledgeNavigation, error });
   }
   const { inventory } = inventoryState;
-  const { registry, targets } = await windowRegistry(inventory);
+  const { registry, targets } = single ? { registry: readRegistry(), targets: [] } : await windowRegistry(inventory);
   const window = classifyWindows(inventory, registry, { targets }).find(candidate => candidate.id === windowId);
+  if (single && !registry.some(row => !row.pending && row.windowId === windowId && !replacesEntry(row, entry))) return closeAgentWindow({ windowId, force, acknowledgeNavigation, fullRead: true });
   if (window) {
     const profiles = new Set(window.profiles.filter(profile => profile.tabs.length).map(profile => profile.name));
     setLogProfile(window.agentProfile || window.activeProfile || (profiles.size === 1 ? [...profiles][0] : undefined));
@@ -835,7 +897,7 @@ async function closeAgentWindow({ windowId, force = false, acknowledgeNavigation
   if (!window && emptyAfter) {
     const current = readRegistry().find(row => !row.pending && row.windowId === windowId);
     if (current?.pid !== emptyAfter.entry.pid || current?.createdAt !== emptyAfter.entry.createdAt) return { windowId, closed: false };
-    unregisterWindow(windowId);
+    if (provesAbsence(inventoryState)) await forgetClosed(current); else unregisterWindow(windowId);
     return { windowId, closed: true };
   }
   if (!window) {
@@ -847,18 +909,21 @@ async function closeAgentWindow({ windowId, force = false, acknowledgeNavigation
     const current = readRegistry().find(row => !row.pending && row.windowId === windowId);
     const replaced = replacesEntry(current, entry);
     if (requestedAndGone && !replaced) {
-      if (current) unregisterWindow(windowId);
+      await forgetClosed(entry, Boolean(current));
       await observed('windows', 'window.close', async () => {}, { ids: { windowId }, props: { route: 'native', inventory: 'fresh', closedTargets: 0, closedBy: 'peer_sweep' } });
       return { windowId, closed: true, owner: registryOwner(entry), closedBy: 'peer_sweep' };
     }
     if (!replaced) unregisterWindow(windowId);
     throw new Error(`Unknown Dia window: ${windowId}`);
   }
+  if (!registry.some(row => row.windowId === windowId) && closedWindows.active().has(windowId)) throw new Error(`Dia window ${windowId} was already closed; Dia may still list it for a moment`);
   // Identity-checked: a recycled owner PID must not hold an abandoned close forever.
   if (window.closing && pidAlive(window.ownerPid, registry.find(row => row.pid === window.ownerPid && row.createdAt === window.createdAt) || { createdAt: window.createdAt })) throw new Error(`Dia window ${windowId} is closing; wait for native cleanup to settle`);
   assertMayCloseWindow(window.owner, windowId, window.ownerPid, { force });
   entry ||= registry.find(row => !row.pending && row.windowId === windowId);
-  if (!emptyAfter) await touchWindow(windowId, inventory);
+  if (!emptyAfter && await touchWindow(windowId, inventory, undefined, { cached: single }) === 'fresh') {
+    return closeAgentWindow({ windowId, force, acknowledgeNavigation, fullRead: true });
+  }
   if (!force && !emptyAfter) {
     const tabIds = new Set(window.profiles.flatMap(profile => profile.tabs.map(tab => tab.id)));
     const bound = [...tabBindings].filter(([tabId]) => tabIds.has(tabId));
@@ -866,17 +931,15 @@ async function closeAgentWindow({ windowId, force = false, acknowledgeNavigation
     if (blocked) return blocked;
   }
   if (emptyAfter) {
-    const state = await withinCall(readInventorySource({ retry: true, allowStale: false }));
+    // The read above began after the old target closed, so it already decides.
     const current = readRegistry().find(row => !row.pending && row.windowId === windowId);
-    if (state.inventoryStale || current?.pid !== emptyAfter.entry.pid || current?.createdAt !== emptyAfter.entry.createdAt) return { windowId, closed: false };
-    const latest = classifyWindows(state.inventory, readRegistry()).find(row => row.id === windowId);
-    if (!latest || !emptyAfterTargetClose(latest, state.inventory, current, emptyAfter.old)) return { windowId, closed: false };
-    assertMayCloseWindow(latest.owner, windowId, latest.ownerPid);
+    if (isCachedInventory(inventoryState) || current?.pid !== emptyAfter.entry.pid || current?.createdAt !== emptyAfter.entry.createdAt ||
+      !emptyAfterTargetClose(window, inventory, current, emptyAfter.old)) return { windowId, closed: false };
   }
   throwIfCancelled();
   const closeProps = { route: 'native', inventory: 'fresh', closedTargets: 0 };
-  let peerResult;
-  try { await observed("windows", "window.close", async () => {
+  let peerResult, closeResult;
+  try { closeResult = await observed("windows", "window.close", async () => {
     if (emptyAfter) {
       const current = readRegistry().find(row => !row.pending && row.windowId === windowId);
       if (current?.pid !== emptyAfter.entry.pid || current?.createdAt !== emptyAfter.entry.createdAt) throw new Error('Agent window ownership changed before empty-window close');
@@ -892,10 +955,17 @@ async function closeAgentWindow({ windowId, force = false, acknowledgeNavigation
   catch (error) {
     if (emptyAfter) return { windowId, closed: false, reason: 'close_unavailable' };
     if (!entry || !isScriptFailure(error)) throw error;
-    return closeWithoutInventory(entry, { force, acknowledgeNavigation, error, inventory: 'fresh', nativeInventory: inventory });
+    return closeWithoutInventory(entry, { force, acknowledgeNavigation, error, inventory: 'fresh', nativeInventory: single ? undefined : inventory });
   }
   if (peerResult) return peerResult;
-  unregisterWindow(windowId);
+  if (closeResult?.confirmedAbsent === false) {
+    // Still listed: without its record it would pass for the user's window. The request
+    // keeps it an agent window that later sweeps close or, once it is gone, forget.
+    if (entry) requestWindowClose(entry);
+    return { windowId, closed: false, closeRequested: true, deferred: true, owner: window.owner, reason: 'window_still_listed',
+      hint: 'Dia was told to close it but still lists it; the sweep will confirm or close it' };
+  }
+  if (entry) await forgetClosed(entry); else unregisterWindow(windowId);
   await windowPhase('verify', () => reconcileOrphans(closingRegistry));
   return { windowId, closed: true, owner: window.owner };
 }
@@ -903,6 +973,21 @@ async function closeAgentWindow({ windowId, force = false, acknowledgeNavigation
 
 loggedServer.tool("dia_tab_create", "Create a new Dia tab in a selected profile. By default the tab goes into this session's agent window for that profile (created behind the user's windows if needed), never into the user's window. Pass windowId to target a specific agent window, or target:\"main\" only when the user explicitly wants the tab in their own window.", { profileName: z.string().min(1), url: z.string().url().default("about:blank"), windowId: z.string().min(1).optional(), target: z.enum(["agent", "main"]).default("agent").describe("agent (default): this session's agent window; main: the user's own window (foregrounds Dia and may change its selected profile)") }, async ({ profileName, url, windowId, target }) => safely(async () => {
   assertNavigable(url, "dia_tab_create");
+  const createTabIn = async (windowId, isAgent, onNativeCreated) => {
+    assertWindowNotClosing(windowId, readRegistry());
+    try { return await createMappedTab(profileName, url, { windowId, onNativeCreated, create: (profile, seed) => { assertWindowNotClosing(windowId, readRegistry()); return createDiaTab(profile, seed, windowId); } }); }
+    catch (error) {
+      if (isAgent && error instanceof tabsDefaults.TabNavigationError) error.message += `; agent window ${windowId} kept open with tab ${error.tabId}`;
+      throw error;
+    }
+  };
+  const own = windowId || target === "agent" ? await ownWindowForTab(profileName, windowId) : null;
+  if (own) {
+    setLogTabRef(agentWindowAge(own));
+    const { result, focusRestored } = await keepFocus(onNativeCreated => createTabIn(own.windowId, true, onNativeCreated));
+    await recordCreatedTab(own.windowId, profileName, result);
+    return { windowId: own.windowId, ...result, agentWindow: true, newWindow: false, focusRestored };
+  }
   const initialState = await windowPhase('inventoryWait', () => readInventory({ retry: true }));
   const { inventory } = initialState;
   const endLookup = startWindowPhase('profileLookup');
@@ -910,7 +995,7 @@ loggedServer.tool("dia_tab_create", "Create a new Dia tab in a selected profile.
   let recovered;
   if (!windowId && target === "agent") {
     recovered = claimRecoveredWindow(profileName, inventory, { read: readRegistry, register: registerWindow });
-    const existing = recovered || sessionWindowFor(profileName, inventory, registry, owner.pid, readRegistry, undefined, { alive: sweepOptions.alive || pidAlive, dir: sweepOptions.dir || windowsDefaults.WINDOW_STATE_DIR, now: (sweepOptions.now || Date.now)(), logicalGraceMs: sweepOptions.logicalGraceMs });
+    const existing = recovered || reusableWindow(profileName, inventory, registry);
     if (!existing) {
       endLookup();
       setLogTabRef({ tabSeen: false, tabAgeBucket: 'never_seen', tabAgeSource: 'new_window' });
@@ -923,7 +1008,9 @@ loggedServer.tool("dia_tab_create", "Create a new Dia tab in a selected profile.
   }
   if (!windowId) windowId = mainWindowId(inventory, registry, { targets });
   if (!windowId) throw new Error("No identifiable user main window");
-  if (classifyWindows(inventory, registry, { targets }).find(window => window.id === windowId)?.owner === "unknown") throw new Error("Window has unresolved pending agent ownership");
+  const selected = classifyWindows(inventory, registry, { targets }).find(window => window.id === windowId);
+  if (selected?.owner === "unknown") throw new Error("Window has unresolved pending agent ownership");
+  if (selected?.closing && !registry.some(entry => entry.windowId === windowId)) throw new Error(`Dia window ${windowId} was already closed; create a new agent window`);
   assertWindowNotClosing(windowId, readRegistry());
   setLogTabRef(agentWindowAge(registry.find(entry => !entry.pending && entry.windowId === windowId)));
   endLookup();
@@ -933,14 +1020,7 @@ loggedServer.tool("dia_tab_create", "Create a new Dia tab in a selected profile.
   endMatch();
   if (matches.length !== 1) throw new Error(`Expected exactly one Dia profile named ${profileName} in window ${windowId}, found ${matches.length}: ${describeDiaProfiles(matches)}`);
   const isAgent = registry.some(entry => entry.windowId === windowId);
-  const run = async onNativeCreated => {
-    assertWindowNotClosing(windowId, readRegistry());
-    try { return await createMappedTab(profileName, url, { windowId, onNativeCreated, create: (profile, seed) => { assertWindowNotClosing(windowId, readRegistry()); return createDiaTab(profile, seed, windowId); } }); }
-    catch (error) {
-      if (isAgent && error instanceof tabsDefaults.TabNavigationError) error.message += `; agent window ${windowId} kept open with tab ${error.tabId}`;
-      throw error;
-    }
-  };
+  const run = onNativeCreated => createTabIn(windowId, isAgent, onNativeCreated);
   if (isAgent) {
     const entry = registry.find(entry => entry.windowId === windowId);
     recovered ||= windowPhase('profileLookup', () => claimRecoveredWindow(entry.profileName, inventory.filter(window => window.id === windowId), { read: readRegistry, register: registerWindow }));
@@ -975,7 +1055,7 @@ loggedServer.tool("dia_tab_recreate", "Explicitly replace a hung or unwakeable s
     const own = classifyWindows(inventory, registry).filter(window => window.owner === 'this_session' && window.id !== oldWindowId);
     // A hung renderer can also wedge sibling tabs. Prefer another own window,
     // or create one, so the old window can be retired after verification.
-    const existing = sessionWindowFor(profileName, own, registry, owner.pid, readRegistry, undefined, { alive: sweepOptions.alive || pidAlive, dir: sweepOptions.dir || windowsDefaults.WINDOW_STATE_DIR, now: (sweepOptions.now || Date.now)(), logicalGraceMs: sweepOptions.logicalGraceMs });
+    const existing = reusableWindow(profileName, own, registry);
     if (!existing) {
       const { result } = await keepFocus(onNativeCreated => createAgentTab({ profileName, url, keepOpen, label, excludeWindowIds: [oldWindowId], initialInventory: inventory, onNativeCreated }));
       return { ...result.tab, windowId: result.window.windowId, keepOpen };
@@ -1279,7 +1359,8 @@ async function closeOwnWindows() {
       const failures = [];
       await sweepAgentWindows({ windows: inventory, registry: readRegistry().filter(ownOnExit), close: closeDiaWindow,
         targets: getBrowserTargets, closeTarget, alive: pidAlive, onFailure: error => failures.push(error),
-        register: registerWindow, unregister: unregisterWindow, unregisterPending: unregisterPendingWindow,
+        register: registerWindow, unregister: unregisterWindow, unregisterPending: unregisterPendingWindow, requestClose: requestWindowClose,
+        onClosed: (_id, entry) => recordClosed(entry),
         refreshRegistry: () => readRegistry().filter(ownOnExit), readWindows: async () => (await readInventory({ retry: true })).inventory });
       if (failures.length) await finishOwnClose(failures[0], 'fresh');
     } catch (error) { await finishOwnClose(error); }

@@ -169,7 +169,7 @@ test('an older read that finishes last does not hide a newer one', async () => {
 function ordered(t, { shared = false } = {}) {
   const dir = fs.mkdtempSync(join(tmpdir(), 'dia-read-order-')); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = shared ? join(dir, 'snapshot.json') : null, replies = [], clock = { now: 1000 };
-  const read = createInventoryReader({ hotMs: 0, timeoutCooldownMs: 15_000, file, now: () => clock.now, log() {},
+  const read = createInventoryReader({ hotMs: 0, timeoutCooldownMs: 15_000, file, readGuardFile: null, now: () => clock.now, log() {},
     read: () => new Promise((resolve, reject) => replies.push({ resolve, reject })) });
   return { file, replies, clock, read, timeout: () => Error('osascript timed out after 15000ms') };
 }

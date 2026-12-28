@@ -260,7 +260,8 @@ test('dia_tab_create wakes a frozen agent window from its single read before add
   const f = createFixture(t, { agents: ['agent'] });
   f.freeze('agent');
   await f.run('dia_tab_create', { profileName: 'Alpha', url: URL_A, target: 'agent' });
-  assert.deepEqual(f.events, ['read', 'lease', 'wake agent-target', 'tab']);
+  // Alone in the window for the wake, then sharing it for the tab.
+  assert.deepEqual(f.events, ['read', 'lease', 'wake agent-target', 'lease', 'tab']);
   assert.equal(f.entry('agent').frozen, null);
   assert.deepEqual(recorded(f, 'agent'), [NEW_TAB]);
 });
@@ -299,19 +300,18 @@ test('dia_tab_recreate wakes and leases a frozen sibling window from the read th
   f.freeze('sibling');
   const result = await f.run('dia_tab_recreate', { targetId: 'agent-target', closeOld: false });
   assert.equal(result.newWindowId, 'sibling');
-  assert.deepEqual(f.events, ['read', 'lease', 'wake sibling-target', 'tab']);
+  assert.deepEqual(f.events, ['read', 'lease', 'wake sibling-target', 'lease', 'tab']);
   assert.equal(f.leaseHeld(), true, 'the freezer cannot take the window while the tab is created');
   assert.equal(f.entry('sibling').frozen, null);
   assert.deepEqual(recorded(f, 'sibling'), [NEW_TAB]);
 });
 
-// This tool skips the sweep, so nothing proves the first read still holds: the
-// safety read before the seed stays, and is the only one besides the resolving read.
-test('dia_tab_recreate in a new agent window reads only to resolve the old tab and to confirm the baseline', async t => {
+// This tool skips the sweep, so nothing changed since the read that resolved the old tab.
+test('dia_tab_recreate in a new agent window makes the seed from the read that resolved the old tab', async t => {
   const f = createFixture(t, { agents: ['agent'] });
   const result = await f.run('dia_tab_recreate', { targetId: 'agent-target', closeOld: false });
   assert.equal(result.newWindowId, 'created');
-  assert.deepEqual(f.events, ['read', 'read', 'seed', 'tab', 'lease']);
+  assert.deepEqual(f.events, ['read', 'seed', 'tab', 'lease']);
   assert.deepEqual(recorded(f, 'created'), [NEW_TAB]);
 });
 
@@ -506,7 +506,7 @@ for (const [label, ids] of NEW_IDS) {
   test(`dia_evaluate by ${label} wakes this session's frozen window during another bridge's cooldown`, async t => {
     const f = await ownWindow(t); f.freeze('created', 'new-target');
     const result = await f.run('dia_evaluate', { ...EVALUATE, ...ids });
-    assert.deepEqual(f.events, ['read', 'lease', 'wake new-target', 'evaluate new-target']);
+    assert.deepEqual(f.events, ['read', 'lease', 'wake new-target', 'lease', 'evaluate new-target']);
     assert.equal(f.entry('created').frozen, null); assert.equal(result.inventory, undefined);
     assert.equal(result.props.inventoryReuse, 'too_old', 'the first lookup keeps its reason');
   });
@@ -539,6 +539,8 @@ for (const tool of ['dia_profiles', 'dia_windows']) test(`a ${tool} cursor conti
 async function parallel(f, calls) {
   const release = f.holdReads();
   const running = calls.map(ids => f.call('dia_evaluate', { ...EVALUATE, ...ids }));
+  // The read starts once the bridge holds the machine-wide read guard.
+  while (!f.reads()) await settle(1);
   await settle();
   assert.equal(f.reads(), 1, 'one native read for all of them'); release();
   return (await Promise.all(running)).map(({ result }) => ({ isError: result.isError, text: result.content[0].text }));

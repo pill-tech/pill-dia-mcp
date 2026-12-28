@@ -33,8 +33,8 @@ test('snapshot paths use the context-memory state overrides', () => {
 test('fresh reader and fresh process recover a private shared snapshot with its age', async t => {
   const f = fixture(t); await f.reader()();
   assert.equal(fs.statSync(f.file).mode & 0o777, 0o600);
-  assert.deepEqual(fs.readdirSync(dirname(f.file)).sort(), ['inventory-last-good.json', 'inventory-last-good.json.guard']);
-  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(f.file))), ['readAt', 'pid', 'build', 'inventory']);
+  assert.deepEqual(fs.readdirSync(dirname(f.file)).sort(), ['inventory-last-good.json', 'inventory-last-good.json.guard', 'inventory-last-good.json.read.guard']);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(f.file))), ['readAt', 'startedAt', 'pid', 'build', 'inventory']);
   f.at(52000);
   const recovered = await f.reader({ read: async () => { throw timeout(); } })({ allowStale: true });
   assert.deepEqual(recovered.inventory, inventory);
@@ -261,4 +261,34 @@ test('a timeout in one process cools down a new process, which answers from the 
     const value = await read({ allowStale: true }); console.log(JSON.stringify({ reads, stale: value.inventoryStale, timeout: value.inventoryTimeout, age: value.inventoryAgeMs, recovery: logs[0].recovery }));`;
   assert.deepEqual(JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', code, f.file], { encoding: 'utf8' })),
     { reads: 0, stale: true, timeout: true, age: 20000, recovery: 'stale_cooldown' });
+});
+
+test('a forgotten window leaves memory and the shared file, whose age and other windows stay', async t => {
+  const f = fixture(t), other = { ...inventory[0], id: 'other' }, error = timeout(); let fail = false;
+  const read = f.reader({ read: async () => { if (fail) throw error; return [...inventory, other]; } });
+  await read(); await read.forgetWindow('w');
+  assert.deepEqual(read.freshSnapshot().inventory, [other]);
+  const saved = loadInventorySnapshot(f.file);
+  assert.deepEqual(saved.inventory, [other]); assert.equal(saved.readAt, 10000); assert.equal(fs.statSync(f.file).mode & 0o777, 0o600);
+  fail = true; f.at(12000);
+  assert.deepEqual((await read({ allowStale: true })).inventory, [other]);
+  const inode = fs.statSync(f.file).ino; await read.forgetWindow('absent'); assert.equal(fs.statSync(f.file).ino, inode);
+  await f.reader({ file: null }).forgetWindow('w');
+});
+
+for (const [when, startedAt, closedAt, listed] of [['before the close', 9000, 9500, false], ['in the same millisecond', 9500, 9500, false], ['after the close', 9600, 9500, true]]) {
+  test(`a stale snapshot whose read began ${when} ${listed ? 'still lists' : 'does not list'} a window a bridge closed`, async t => {
+    const f = fixture(t); f.put(inventorySnapshot(inventory, 10000, startedAt)); f.at(12000);
+    const read = f.reader({ closedWindows: () => new Map([['w', { closedAt }]]), read: async () => { throw timeout(); } });
+    const result = await read({ allowStale: true });
+    assert.equal(result.inventoryStale, true); assert.deepEqual(result.inventory.map(window => window.id), listed ? ['w'] : []);
+  });
+}
+
+test("an older bridge's snapshot without a start time counts from when it ended; an unreadable close record hides nothing", async t => {
+  const f = fixture(t); f.put(inventorySnapshot(inventory, 10000)); f.at(12000);
+  const stale = closedWindows => f.reader({ closedWindows, read: async () => { throw timeout(); } })({ allowStale: true });
+  assert.deepEqual((await stale(() => new Map([['w', { closedAt: 10000 }]]))).inventory, []);
+  assert.equal((await stale(() => new Map([['w', { closedAt: 9999 }]]))).inventory.length, 1);
+  assert.equal((await stale(() => { throw new Error('unreadable'); })).inventory.length, 1);
 });

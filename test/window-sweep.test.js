@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
+import { closeSync, mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { acquireSweepLock, createWindowSweeper, devMaintenanceDisabled } from '../src/window-sweep.js';
+import { acquireKernelGuard, acquireSweepLock, createWindowSweeper, devMaintenanceDisabled } from '../src/window-sweep.js';
 import * as windows from '../src/windows.js';
 import { publishSessions } from '../src/session-owner.js';
 import { createBridge } from '../src/server.js';
@@ -805,16 +805,45 @@ for (const [name, flags, shared] of [['shared', { inventoryShared: true }, true]
   assert.deepEqual(seen.map(window => window.id), shared ? ['user', 'new'] : ['user']);
 });
 
-test('a tool-triggered startup sweep is followed by a fresh retry read', async t => {
+for (const closes of [false, true]) test(`a tool-triggered startup sweep that ${closes ? 'closed a window is followed by a fresh retry read' : 'changed nothing keeps the read it validated'}`, async t => {
   const f = fixture(t), handlers = new Map(), options = [];
+  if (closes) { f.inventory.push(page('dead')); f.register('dead', { pid: 99 }); }
   let first = true;
   const bridge = createBridge({ server: { tool: (name, _desc, _schema, fn) => handlers.set(name, fn) }, logger: () => {},
-    readInventory: async input => { options.push(input); if (first) { first = false; throw Error('inventory unavailable'); } return { inventory: [], inventoryStale: false }; },
-    windows: { readRegistry: () => [] }, cdp: { getBrowserTargets: async () => [] },
-    sweepOptions: { dir: f.dir, now: () => f.at }, lifecycleOptions: { inventory: async () => {} },
+    readInventory: async input => { options.push(input); if (first) { first = false; throw Error('inventory unavailable'); } return { inventory: f.inventory, inventoryStale: false }; },
+    windows: { readRegistry: f.readRegistry, unregisterWindow: f.unregister }, dia: { closeDiaWindow: f.options.close }, cdp: { getBrowserTargets: async () => [] },
+    sweepOptions: { dir: f.dir, now: () => f.at, alive: f.options.alive, pidGraceMs: 0 }, lifecycleOptions: { inventory: async () => {} },
     resourceOptions: { ps: async () => ({ stdout: '' }), processInfo: undefined } });
   t.after(() => bridge.stopSweeps());
   await bridge.startSweeps(); f.at += 600000;
   const result = await handlers.get('dia_windows')({}); assert.ok(!result.isError);
-  assert.deepEqual(options, [{ retry: true }, { allowStale: true }, { allowStale: false, retry: true }]);
+  assert.deepEqual(f.closed, closes ? ['dead'] : []);
+  assert.deepEqual(options, [{ retry: true }, { allowStale: true }, ...(closes ? [{ allowStale: false, retry: true }] : [])]);
+});
+
+test('kernel guard: shared holders admit each other, never an exclusive one, and the default stays exclusive', async t => {
+  const f = fixture(t), file = join(f.dir, 'test.guard'), first = await acquireKernelGuard(file, { shared: true }), second = await acquireKernelGuard(file, { shared: true });
+  assert.ok(Number.isInteger(first) && Number.isInteger(second));
+  closeSync(first); assert.equal(await acquireKernelGuard(file), null, 'one reader is enough');
+  const waiting = acquireKernelGuard(file, { wait: true }); closeSync(second);
+  const exclusive = await waiting; assert.ok(Number.isInteger(exclusive));
+  assert.equal(await acquireKernelGuard(file, { shared: true }), null); assert.equal(await acquireKernelGuard(file), null);
+  closeSync(exclusive);
+});
+
+for (const confirmedAbsent of [true, null, undefined, false]) test(`a swept window with confirmedAbsent=${confirmedAbsent} ${confirmedAbsent === false ? 'stays registered with a close request' : 'leaves a closed-window record'}`, async t => {
+  const f = fixture(t); f.inventory.push(page('dead')); f.register('dead', { pid: 99, label: 'task' }); const forgotten = [];
+  const listed = confirmedAbsent === false, close = async id => { f.closed.push(id); if (!listed) f.inventory = f.inventory.filter(window => window.id !== id); return { closed: true, confirmedAbsent }; };
+  const run = () => f.make({ close, forgetWindow: id => { forgotten.push(id); } }).run('create');
+  assert.deepEqual(await run(), listed ? [] : ['dead']);
+  assert.equal(f.logs.at(-1).props.closed, listed ? 0 : 1);
+  const records = windows.closedWindowRecords({ dir: f.dir, now: f.at });
+  const classify = () => windows.classifyWindows([page('dead')], f.readRegistry(), { dir: f.dir, now: f.at, alive: () => false })[0];
+  assert.equal(classify().owner, 'orphaned_agent');
+  if (!listed) { assert.equal(f.readRegistry().length, 0); assert.equal(records.get('dead').closedAt, f.at); assert.deepEqual(forgotten, ['dead']); return; }
+  assert.ok(f.readRegistry()[0].closeRequested); assert.equal(records.size, 0); assert.deepEqual(forgotten, []);
+  await run(); assert.deepEqual(f.closed, ['dead', 'dead'], 'the next sweep tries again');
+  f.inventory = [page('user')];
+  await run(); assert.equal(f.readRegistry().length, 0); assert.equal(windows.closedWindowRecords({ dir: f.dir, now: f.at }).size, 1, 'gone at last, and on record');
+  assert.equal(JSON.parse(readFileSync(join(f.dir, 'gone-dead.state'))).cause, 'closed_by_bridge');
 });

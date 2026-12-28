@@ -87,15 +87,15 @@ for (const tool of ["dia_window_create", "dia_tab_create"]) {
     assert.deepEqual(f.calls.waits, [100]);
     assert.deepEqual(f.calls.logs.map(l => [l.tool, l.event, l.recovered, l.recovery]), [[tool, "script_error", true, "retry"]]);
   });
-  test(`${tool} fails cleanly after two skipped bulk identity changes without creating anything`, async () => {
+  test(`${tool} fails cleanly after three bulk identity changes without creating anything`, async () => {
     const f = fixture(); f.fail(() => skippedIdentity());
     const result = await f.run(tool, { profileName: "Alpha", target: "agent", url: "about:blank" });
     // The fixture is already wrapped, so pin the message passes through unchanged; marker
     // stripping on real stderr is covered end to end in osascript-metadata.test.js.
     assert.equal(result.error, skippedIdentity().message);
-    assert.equal(f.reads(), 2); assert.equal(f.calls.windows, 0); assert.equal(f.calls.tabs, 0); assert.deepEqual(f.calls.closes, []);
-    assert.deepEqual(f.calls.waits, [100]);
-    assert.deepEqual(f.calls.logs.map(l => [l.event, l.recovered, l.recovery]), [["script_error", false, "retry"], ["script_error", false, undefined]]);
+    assert.equal(f.reads(), 3); assert.equal(f.calls.windows, 0); assert.equal(f.calls.tabs, 0); assert.deepEqual(f.calls.closes, []);
+    assert.deepEqual(f.calls.waits, [100, 200]);
+    assert.deepEqual(f.calls.logs.map(l => [l.event, l.recovered, l.recovery]), [["script_error", false, "retry"], ["script_error", false, "retry"], ["script_error", false, undefined]]);
   });
   test(`${tool} closes the sole seed target on two post-creation inventory timeouts`, async () => {
     const f = fixture(); f.fail((_, created) => created ? timeout() : null);

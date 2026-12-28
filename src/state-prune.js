@@ -2,6 +2,7 @@ import { readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { pidAlive } from './session-owner.js';
+import { CLOSED_WINDOW_TTL_MS } from './windows.js';
 
 export const PRUNE_LIMIT = Number(process.env.DIA_STATE_PRUNE_LIMIT) || 100;
 const GUARD_MIN_AGE_MS = 600_000;
@@ -81,6 +82,13 @@ export async function pruneBridgeState({ dir, inventory, registry, now = Date.no
     assertLeader();
     if (settledAt(file) !== at) continue;
     try { unlinkSync(file); pruned.creations++; } catch {}
+  }
+  // Closed-window records past their use. Readers already ignore them, so they are not counted.
+  for (const name of list(dir).filter(name => /^closed-[A-Za-z0-9_-]+\.state$/.test(name)).slice(0, limit)) {
+    const file = join(dir, name);
+    if (Math.abs(now - (read(file)?.closedAt ?? settledAt(file))) < CLOSED_WINDOW_TTL_MS) continue;
+    assertLeader();
+    try { unlinkSync(file); } catch {}
   }
   return pruned;
 }

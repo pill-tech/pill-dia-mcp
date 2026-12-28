@@ -2,7 +2,7 @@ import { mkdirSync, openSync, writeFileSync, appendFileSync, closeSync, readFile
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { WINDOW_STATE_DIR, pidAlive, classifyWindows, expireDeadPendingWindows } from './windows.js';
+import { WINDOW_STATE_DIR, pidAlive, classifyWindows, expireDeadPendingWindows, recordClosedWindow, requestWindowClose } from './windows.js';
 import { logContext, emit, getLogOrigin } from "./toollog.js";
 import { inventoryCall, throwIfCancelled, withinCall } from './inventory-context.js';
 import { PROCESS_LOCAL_SWEEP_FAILURES, SWEEP_STOPPED, sweepFailureMetadata, acquireLockCause, LOCK_TTL_MS } from './sweep-metadata.js';
@@ -36,10 +36,11 @@ const read = file => { try { return JSON.parse(readFileSync(file, 'utf8')); } ca
 // flock is held by this process's open file description, including after the
 // helper exits. The stable guard inode is never unlinked: kernel release on
 // process death avoids the stale-directory ABA race of mkdir-based locks.
-export async function acquireKernelGuard(file, { wait = false, signal } = {}) {
+// shared: any number of holders at once, but none beside an exclusive one.
+export async function acquireKernelGuard(file, { wait = false, shared = false, signal } = {}) {
   const fd = openSync(file, 'a+', 0o600);
   const helper = spawn('/usr/bin/perl', ['-MFcntl=:flock', '-e',
-    `open(my $guard, "+<&=3") or exit 70; exit(flock($guard, LOCK_EX${wait ? '' : ' | LOCK_NB'}) ? 0 : 75);`],
+    `open(my $guard, "+<&=3") or exit 70; exit(flock($guard, ${shared ? 'LOCK_SH' : 'LOCK_EX'}${wait ? '' : ' | LOCK_NB'}) ? 0 : 75);`],
   { stdio: ['ignore', 'ignore', 'ignore', fd] });
   try {
     const code = await new Promise((resolve, reject) => {
@@ -95,7 +96,8 @@ export async function acquireSweepLock({ dir = WINDOW_STATE_DIR, now = Date.now,
 }
 
 export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWindows, close, targets, closeTarget,
-  register, registerIfAbsent, retain, unregister, unregisterPending, getWindowForTarget, logger,
+  register, registerIfAbsent, retain, unregister, unregisterPending, requestClose = entry => requestWindowClose(entry, dir), getWindowForTarget, logger,
+  forgetWindow = id => readInventory?.forgetWindow?.(id), recordClosed = (entry, closedAt) => recordClosedWindow(entry, { dir, closedAt }),
   resourceSample, idleFreeze, longLived = reportLongLivedWindows, goneEvidence = restartEvidence, pruneState = pruneBridgeState,
   dir = WINDOW_STATE_DIR, acquire = acquireSweepLock, alive = pidAlive, now = Date.now, schedule = setInterval, cancel = clearInterval, origin = getLogOrigin(),
   // Machine-wide AppleScript calls in flight. Test processes share one marker
@@ -197,12 +199,18 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
       if (trigger === 'startup') freshStartup = true;
       return state;
     });
-    const mutations = new Set(), closedIds = new Set();
+    const mutations = new Set(), closedIds = new Set(), forgotten = [];
+    // Before its record goes: a sibling's older snapshot still lists this window.
+    const settleClosed = (id, entry) => {
+      if (entry) try { recordClosed(entry, now()); } catch { /* Best effort. */ }
+      forgotten.push((async () => forgetWindow(id))().catch(() => {}));
+    };
     const markClosed = id => {
       changed();
       if (closedIds.has(id)) return;
       closedIds.add(id); props.closed = closedIds.size;
       const entry = entriesSeen.get(id);
+      settleClosed(id, entry);
       if (!entry) return;
       if (props.closedWindows.length >= 20) { props.closedWindowsTruncated++; return; }
       try {
@@ -230,7 +238,8 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
       // drain set so no successor can overlap it after the guard is released.
       const pending = inventoryCall.run({ ...inventoryCall.getStore(), signal: undefined, trackMutation, mutationGuardFd: lock.guardFd },
         () => trackMutation(operation()));
-      if (windowId) pending.then(() => markClosed(windowId), () => {});
+      // Dia may still list a window it was told to close; that one keeps its record.
+      if (windowId) pending.then(result => result?.confirmedAbsent === false ? changed() : markClosed(windowId), () => {});
       return withinCall(pending).catch(error => {
         // A wrapper can fail before its native child exits. Stop this pass as
         // well as any successor until the dispatched mutations have drained.
@@ -312,12 +321,16 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
       // window may have appeared while the first native snapshot was read.
       if (registry().some(entry => !entry.pending && !windows.some(window => window.id === entry.windowId))) windows = await readWindows();
       observeWindows(windows, { dir, registry: registry(), now: inventoryReadAt });
-      await reconcileGoneWindows(snapshot, { dir, read: registry, unregister: registrations.unregister, now: now(), readAt: inventoryReadAt,
+      await reconcileGoneWindows(snapshot, { dir, read: registry, unregister: id => {
+        const entry = entriesSeen.get(id);
+        if (entry?.closeRequested) settleClosed(id, entry);
+        return registrations.unregister(id);
+      }, now: now(), readAt: inventoryReadAt,
         evidence: goneEvidence, assertLeader });
       props.pendingPruned = await at('expire_pending', () => expireDeadPendingWindows({ windows, registry: registry(), targets: readTargets,
         getWindowForTarget: trace('get_target_window', getWindowForTarget), ...registrations,
         refreshRegistry: registry, alive, now: now(), expireMs, onFailure: failure, assertLeader }));
-      const classified = at('classify_windows', () => classifyWindows(windows, registry(), { alive, now: now(), logicalGraceMs }));
+      const classified = at('classify_windows', () => classifyWindows(windows, registry(), { alive, now: now(), logicalGraceMs, dir }));
       props.keepOpenOrphans = classified.filter(window => window.owner === 'orphaned_agent' && window.keepOpen).length;
       for (const [key, owner] of [['otherAgent', 'other_agent'], ['user', 'user'], ['unknown', 'unknown']]) props[key] = classified.filter(window => window.owner === owner).length;
       const closed = await at('sweep_windows', () => sweepAgentWindows({ windows, registry: registry(),
@@ -328,7 +341,7 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
           if (result?.success !== false) changed();
           return result;
         });
-      }), ...registrations,
+      }), ...registrations, requestClose,
         refreshRegistry: registry, readWindows, alive, now: now(), onFailure: failure, assertLeader, onClosed: markClosed, forgetMissing: false, logicalGraceMs, pidGraceMs }));
       if (pruneState && trigger === 'timer') {
         // Housekeeping only: a failure is reported but never fails the sweep or
@@ -364,6 +377,7 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
     finally {
       if (freshStartup) startupDone = true;
       await Promise.allSettled([...mutations]);
+      await Promise.allSettled(forgotten);
       if (lock && !skipped && resourceSample && trigger !== 'create' && !inventoryCall.getStore()?.signal?.aborted) {
         const unavailable = code => {
           props.failedSample = true;
@@ -373,7 +387,7 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
           const offset = skipOffset();
           const result = await at('resource_sample', () => resourceSample({ trigger, skippedStartups: Math.max(0, offset - (stamp.skippedThrough || 0)),
             readInventory: () => snapshot && !snapshot.inventoryStale ? snapshot.inventory.filter(window => !closedIds.has(window.id)) : null,
-            readRegistry: registry, classify: (inventory, registry) => classifyWindows(inventory, registry, { alive, now: now(), logicalGraceMs }),
+            readRegistry: registry, classify: (inventory, registry) => classifyWindows(inventory, registry, { alive, now: now(), logicalGraceMs, dir }),
             signal: inventoryCall.getStore()?.signal }));
           if (result?.emitted !== false) stamp.skippedThrough = offset;
           if (result?.ok === false && result.emitted !== false) unavailable(result.failureCode);

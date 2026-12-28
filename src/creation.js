@@ -13,7 +13,7 @@ export function trackCreation(create, { kind, identify, cleanup, identity = {} }
   let closing;
   const record = event => (call?.creationLog || logCreation)({ tool: call?.tool || "unknown", event, kind, ...resource.identity });
   const close = () => {
-    if (resource.disposed || resource.pending || resource.status === "creation failed") return Promise.resolve();
+    if (resource.committed || resource.disposed || resource.pending || resource.status === "creation failed") return Promise.resolve();
     if (!closing) {
       resource.status = "cleanup pending";
       // Cleanup needs its own transport timeouts after the tool signal aborts.
@@ -30,9 +30,14 @@ export function trackCreation(create, { kind, identify, cleanup, identity = {} }
     }
     return closing;
   };
-  resource.close = close;
-  call?.creations?.push(resource);
   const abort = () => { close().catch(() => {}); };
+  // The caller verified this resource and keeps it: a later deadline must not close it.
+  const commit = () => {
+    resource.committed = true;
+    call?.signal?.removeEventListener("abort", abort);
+  };
+  Object.assign(resource, { close, commit });
+  call?.creations?.push(resource);
   call?.signal?.addEventListener("abort", abort, { once: true });
   const original = Promise.resolve().then(() => {
     throwIfCancelled();
@@ -42,7 +47,7 @@ export function trackCreation(create, { kind, identify, cleanup, identity = {} }
   }).then(value => {
     resource.pending = false;
     Object.assign(resource.identity, identify(value));
-    if (call?.signal.aborted) {
+    if (call?.signal.aborted && !resource.committed) {
       record("late_creation_identity");
       close().catch(() => {});
     }
@@ -52,7 +57,12 @@ export function trackCreation(create, { kind, identify, cleanup, identity = {} }
     resource.status = "creation failed";
     throw error;
   });
-  return { result: withinCall(original), close, resource };
+  return { result: withinCall(original), close, commit, resource };
+}
+
+// Everything this call created so far stays, whatever happens to the rest of the call.
+export function commitCreations(call = inventoryCall.getStore()) {
+  for (const resource of call?.creations || []) resource.commit?.();
 }
 
 export function creationTimeoutMessage(call, label, timeoutMs) {

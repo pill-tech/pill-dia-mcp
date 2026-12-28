@@ -254,6 +254,7 @@ export function registerWindow(windowId, options = {}) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (!exclusive) rememberOwner(entry, dir);
   const written = writeEntry(safeName(windowId), entry, dir, exclusive);
+  if (written) rmSync(closedFile(windowId, dir), { force: true });
   if (exclusive && written) rememberOwner(entry, dir);
   return written;
 }
@@ -451,6 +452,38 @@ export function unregisterWindow(windowId, dir = WINDOW_STATE_DIR) {
 
 export { pidAlive };
 
+// What stays of a window the bridge closed. A snapshot read before the close still lists
+// it, and without a record it would look like the user's window, even the main one. Dia
+// answers a read within seconds, and a stale snapshot is dated, so minutes are enough.
+export const CLOSED_WINDOW_TTL_MS = 600_000;
+const closedFile = (windowId, dir) => join(dir, `closed-${safeName(windowId)}.state`);
+const CLOSED_FIELDS = ['windowId', 'pid', 'ownerStartTime', 'sessionId', 'daemonStartedAt', 'logicalOwner', 'createdAt', 'profileName', 'label', 'keepOpen'];
+const closedRecord = (entry, closedAt) => ({ ...Object.fromEntries(CLOSED_FIELDS.filter(key => entry[key] !== undefined).map(key => [key, entry[key]])), closedAt });
+const recentlyClosed = (record, now) => typeof record?.windowId === 'string' && Number.isInteger(record.pid) && Math.abs(now - record.closedAt) < CLOSED_WINDOW_TTL_MS;
+
+export function recordClosedWindow(entry, { dir = WINDOW_STATE_DIR, closedAt = Date.now() } = {}) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = closedFile(entry.windowId, dir), temp = `${file}.${randomUUID()}.tmp`;
+  try { writeFileSync(temp, JSON.stringify(closedRecord(entry, closedAt)), { mode: 0o600 }); renameSync(temp, file); }
+  finally { rmSync(temp, { force: true }); }
+}
+
+export function closedWindowRecords({ dir = WINDOW_STATE_DIR, now = Date.now() } = {}) {
+  let names;
+  try { names = readdirSync(dir).filter(name => /^closed-[A-Za-z0-9_-]+\.state$/.test(name)); } catch { return new Map(); }
+  return new Map(names.map(name => optionalEntry(join(dir, name))).filter(record => recentlyClosed(record, now)).map(record => [record.windowId, record]));
+}
+
+// A bridge's view of these records. Without a dir they stay in memory, so test bridges
+// that share the suite's state dir never see each other's closed windows.
+export function createClosedWindows({ dir = null, now = Date.now } = {}) {
+  const memory = new Map();
+  return {
+    record: entry => { if (dir) recordClosedWindow(entry, { dir, closedAt: now() }); else memory.set(entry.windowId, closedRecord(entry, now())); },
+    active: () => dir ? closedWindowRecords({ dir, now: now() }) : new Map([...memory].filter(([, record]) => recentlyClosed(record, now())))
+  };
+}
+
 // The owner a PID-scoped lookup compares with. An explicit foreign PID never
 // inherits this process's logical owner or start time unless one is passed.
 const ownerFor = (pid, logicalOwner) => {
@@ -461,18 +494,22 @@ const ownerFor = (pid, logicalOwner) => {
 // owner: "this_session" (opened by this MCP process), "other_agent" (another live
 // agent session), "orphaned_agent" (its session ended), "user" (not an agent window),
 // or "unknown" (a candidate for an unresolved pending entry; never route as main).
-export function classifyWindows(windows, registry, { pid = currentOwner().pid, logicalOwner, alive = pidAlive, targets = [], now = Date.now(), logicalGraceMs = orphanGraceMs() } = {}) {
+// closedWindows: windows the bridge closed (closedWindowRecords), read from dir when only
+// that is given. One still listed keeps its agent owner, with closing: true.
+export function classifyWindows(windows, registry, { pid = currentOwner().pid, logicalOwner, alive = pidAlive, targets = [], now = Date.now(), logicalGraceMs = orphanGraceMs(),
+  dir, closedWindows = dir ? closedWindowRecords({ dir, now }) : new Map() } = {}) {
   const self = ownerFor(pid, logicalOwner);
   const { byId, ambiguous, conflicts } = ownership(windows, registry, targets);
   return windows.map(window => {
-    const entry = byId.get(window.id);
+    const closed = byId.has(window.id) ? undefined : closedWindows.get(window.id);
+    const entry = byId.get(window.id) || closed;
     if (conflicts.has(window.id)) return { ...window, owner: "unknown", ageMs: null };
     if (!entry) return { ...window, owner: ambiguous.has(window.id) ? "unknown" : "user", ageMs: null };
     const owner = ownerMatches(entry, self) ? "this_session" : entryAlive(entry, { alive: alive, dir: WINDOW_STATE_DIR, now, logicalGraceMs }) ? "other_agent" : "orphaned_agent";
     const last = entry.lastUsedAt ?? entry.createdAt;
     const used = typeof last === 'number' ? last : Date.parse(last);
     return { ...window, owner, ageMs: windowAge(entry, now), idleMs: Number.isFinite(used) ? Math.max(0, now - used) : null,
-      longLived: entry.longLived || null, label: entry.label || "", agentProfile: entry.profileName || "", keepOpen: Boolean(entry.keepOpen), ownerPid: entry.pid, createdAt: entry.createdAt, ...(entry.recoveredFromPending ? { creationState: entry.adopted ? "adopted" : "pending", creationReason: "seed_identity_resolved" } : {}), ...(entry.closeRequested ? { closeRequested: entry.closeRequested } : {}), ...(closingSibling(entry, registry) ? { closing: true } : {}) };
+      longLived: entry.longLived || null, label: entry.label || "", agentProfile: entry.profileName || "", keepOpen: Boolean(entry.keepOpen), ownerPid: entry.pid, createdAt: entry.createdAt, ...(entry.recoveredFromPending ? { creationState: entry.adopted ? "adopted" : "pending", creationReason: "seed_identity_resolved" } : {}), ...(entry.closeRequested ? { closeRequested: entry.closeRequested } : {}), ...(closed || closingSibling(entry, registry) ? { closing: true } : {}) };
   });
 }
 
@@ -530,10 +567,10 @@ export async function expireDeadPendingWindows({ windows, registry, targets, get
 
 // Dia lists windows front to back (macOS's own z-order), so windows[0] can still be an
 // agent window (right after one is created or focused). The user's window is the
-// frontmost one no agent registered.
-export function mainWindowId(windows, registry, { targets = [] } = {}) {
+// frontmost one no agent registered, nor one the bridge closed (see classifyWindows).
+export function mainWindowId(windows, registry, { targets = [], dir, closedWindows = dir ? closedWindowRecords({ dir }) : new Map() } = {}) {
   const { byId, ambiguous } = ownership(windows, registry, targets);
-  return windows.find(window => !byId.has(window.id) && !ambiguous.has(window.id))?.id || null;
+  return windows.find(window => !byId.has(window.id) && !ambiguous.has(window.id) && !closedWindows.has(window.id))?.id || null;
 }
 
 // Close requested windows and windows whose owning session is gone (unless kept open for a human step), and forget entries for windows that no
@@ -552,7 +589,7 @@ export function blankRecoveredWindow(entry, inventory) {
 
 export async function sweepAgentWindows({ windows, registry, close, targets = async () => [], closeTarget,
   alive = pidAlive, unregister = unregisterWindow, unregisterPending = unregisterPendingWindow,
-  register = registerWindow, registerIfAbsent = (id, entry) => register(id, { ...entry, exclusive: true }),
+  register = registerWindow, registerIfAbsent = (id, entry) => register(id, { ...entry, exclusive: true }), requestClose = requestWindowClose,
   refreshRegistry = () => registry, readWindows = async () => windows, now = Date.now(), onFailure = () => {}, assertLeader = () => {}, onClosed = () => {}, forgetMissing = true,
   logicalGraceMs = orphanGraceMs(), pidGraceMs = pidOrphanGraceMs() }) {
   // A logical owner's window is held for its next turn (entryAlive); a crashed
@@ -609,7 +646,7 @@ export async function sweepAgentWindows({ windows, registry, close, targets = as
     const remaining = await readWindows();
     if (!currentRecord(entry) || closingNow(entry, windowId)) return;
     if (windowId) {
-      if (!remaining.some(window => window.id === windowId)) { unregister(windowId); closed.push(windowId); onClosed(windowId); }
+      if (!remaining.some(window => window.id === windowId)) { closed.push(windowId); onClosed(windowId, entry); unregister(windowId); }
       unregisterPending(entry.seed);
     } else if (!pendingCandidates(remaining, entry).length) {
       unregisterPending(entry.seed);
@@ -699,12 +736,20 @@ export async function sweepAgentWindows({ windows, registry, close, targets = as
       } catch (error) { throwIfCancelled(); onFailure(error); continue; }
       sweepReason = 'recovered_blank';
     }
-    try { await observed("windows", "window.close", () => {
+    let result;
+    try { result = await observed("windows", "window.close", () => {
       assertLeader();
       const current = currentRecord(entry);
       if (!current || ((held(current) || current.keepOpen) && !current.closeRequested) || closingNow(entry)) throw new Error("Agent window ownership changed before sweep");
       return close(entry.windowId);
-    }, { ids: { windowId: entry.windowId }, props: { route: 'native', inventory: 'fresh', closedTargets: 0, ...(sweepReason ? { sweepReason } : {}) } }); closed.push(entry.windowId); onClosed(entry.windowId); } catch (error) { throwIfCancelled(); onFailure(error); continue; }
+    }, { ids: { windowId: entry.windowId }, props: { route: 'native', inventory: 'fresh', closedTargets: 0, ...(sweepReason ? { sweepReason } : {}) } }); } catch (error) { throwIfCancelled(); onFailure(error); continue; }
+    if (result?.confirmedAbsent === false) {
+      // Dia still lists it. Its record keeps it an agent window until a later read
+      // shows it gone, and the request lets the next sweep close it again.
+      try { if (currentRecord(entry)) requestClose(entry); } catch (error) { onFailure(error); }
+      continue;
+    }
+    closed.push(entry.windowId); onClosed(entry.windowId, entry);
     if (currentRecord(entry) && !closingNow(entry)) unregister(entry.windowId);
   }
   return closed;

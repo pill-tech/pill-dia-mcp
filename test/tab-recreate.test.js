@@ -135,7 +135,8 @@ test('log-report counts recreate events', async t => {
   assert.match(await logReport(['--day',day],dir,new Date(`${day}T02:00:00Z`)), /Tab recreates: 2; failed 1/);
 });
 
-for (const siblingAtRead of [0, 1, 2]) test(`bridge routing avoids old page calls and preserves sibling at read ${siblingAtRead}`, async () => {
+for (const siblingAtRead of [0, 1, 'stalled close']) test(`bridge routing avoids old page calls and preserves sibling at read ${siblingAtRead}`, async () => {
+  const stalled = siblingAtRead === 'stalled close';
   const { createBridge } = await import('../src/server.js');
   const { isolatedSweep, isolatedLifecycle } = await import('./sweep-fixture.js');
   const handlers = new Map(), pageCalls = [], created = [], closed = [];
@@ -143,10 +144,11 @@ for (const siblingAtRead of [0, 1, 2]) test(`bridge routing avoids old page call
     lifecycleTargets: windowId === '1234' ? [{ tabId: 'abcd', targetId: oldId }] : [] }));
   const inventory = registry.map(entry => ({ id: entry.windowId, profiles: [{ name: 'Alpha', tabs: entry.windowId === '1234' ? [{ id: 'abcd', url: 'https://example.test/' }] : [] }] }));
   const bindings = new Map([['abcd',{ tabId:'abcd', targetId: oldId, windowId:'1234', profileName:'Alpha' }]]);
-  let pages = [{ type:'page', targetId:oldId, url:'https://example.test/' }], oldClosed=false, postCloseReads=0;
+  let pages = [{ type:'page', targetId:oldId, url:'https://example.test/' }], oldClosed=false, postCloseReads=0, reads=0;
   const nativeClosed=[];
-  createBridge({ server: { tool: (name,_d,_s,fn) => handlers.set(name,fn) }, logger: () => {},
+  createBridge({ server: { tool: (name,_d,_s,fn) => handlers.set(name,fn) }, logger: () => {}, ...(stalled ? { toolTimeoutMs: 1000 } : {}),
     sweepOptions: isolatedSweep(), lifecycleOptions: isolatedLifecycle(), readInventory: async () => {
+      reads++;
       if(oldClosed && ++postCloseReads===siblingAtRead) inventory[0].profiles[0].tabs.push({id:'new-sibling',url:'https://sibling.test/form'});
       return { inventory: structuredClone(inventory) };
     },
@@ -159,7 +161,7 @@ for (const siblingAtRead of [0, 1, 2]) test(`bridge routing avoids old page call
     } },
     dia: { frontmostApp: async () => null, closeDiaWindow: async id => { nativeClosed.push(id); const i=inventory.findIndex(row=>row.id===id); if(i>=0) inventory.splice(i,1); } },
     cdp: { getBrowserTargets: async () => pages, getWindowForTarget: async () => ({windowId:1}),
-      closeTargetViaBrowser: async id => {closed.push(id);oldClosed=true;pages=pages.filter(page=>page.targetId!==id);return {success:true};},
+      closeTargetViaBrowser: async id => {if(stalled) return new Promise(()=>{}); closed.push(id);oldClosed=true;pages=pages.filter(page=>page.targetId!==id);return {success:true};},
       callTarget: async (target,method,params) => { assert.equal(target.targetId,newId); pageCalls.push(method);
         return {result:{value:params?.expression==='1'?1:true}}; }
     }
@@ -169,10 +171,17 @@ for (const siblingAtRead of [0, 1, 2]) test(`bridge routing avoids old page call
   const result=JSON.parse(response.content[0].text);
   assert.equal(result.newWindowId,'5678'); assert.equal(result.keepOpen,true);
   assert.equal(registry.find(row=>row.windowId==='5678').keepOpen,true);
+  if(stalled) {
+    // The tool's own deadline would have answered with an error and no ids.
+    assert.deepEqual([result.newTargetId,result.newTabId,result.cleanupFailed,result.closedOld],[newId,'def0',true,false]);
+    assert.ok(bindings.has('def0')&&bindings.has('abcd')); return;
+  }
   assert.equal(created[0].windowId,'5678');assert.deepEqual(closed,[oldId]);
   assert.deepEqual(pageCalls,['Runtime.evaluate','Runtime.evaluate']);
   assert.equal(result.closedOldWindow,siblingAtRead===0);
   assert.deepEqual(nativeClosed,siblingAtRead===0?['1234']:[]);
+  assert.equal(postCloseReads,1,'the read after the close decides alone');
+  assert.equal(reads,3,'resolve, ownership before the close, emptiness after it');
 });
 
 test('empty old window ignores shared native tabs but retains every unique sibling', async () => {
@@ -213,4 +222,55 @@ for (const when of ['target_list', 'window_lookup']) for (const change of ['owne
   f.deps.assertNotClosing=()=>{if(f.registry[0].closing)throw new Error('closing');};
   const result=await f.run();
   assert.equal(result.closedOld,false);assert.equal(result.cleanupFailed,true);assert.deepEqual(f.closed,[]);
+});
+
+const inCall = async (fixture, call, args) => {
+  const { inventoryCall } = await import('../src/inventory-context.js');
+  return inventoryCall.run(call, () => fixture.run(args));
+};
+test('the replacement is committed right after it answers and before the old tab is touched', async () => {
+  const f = fixture(), order = [];
+  f.deps.check = async () => { order.push('check'); }; f.deps.commit = () => { order.push('commit'); };
+  const close = f.deps.closeTarget; f.deps.closeTarget = async id => { order.push('close'); return close(id); };
+  await f.run(); assert.deepEqual(order, ['check', 'commit', 'close']);
+  const failed = fixture({ failNew: true }); failed.deps.commit = () => assert.fail('an unverified replacement is not kept');
+  await assert.rejects(failed.run(), /old tab kept/);
+});
+
+for (const stall of ['inventory', 'closeTarget', 'closeEmptyWindow']) test(`cleanup that stalls in ${stall} returns the verified replacement before the tool deadline`, async () => {
+  const { trackCreation } = await import('../src/creation.js');
+  const f = fixture(), controller = new AbortController(), destroyed = [];
+  const call = { signal: controller.signal, creations: [], creationLog() {}, toolTimeoutMs: 400, deadlineAt: Date.now() + 400 };
+  const create = f.deps.create;
+  f.deps.create = async args => { const tracked = trackCreation(() => create(args), { kind: 'tab', identify: tab => ({ tabId: tab.tabId }), cleanup: async identity => { destroyed.push(identity.tabId); } }); return tracked.result; };
+  const original = f.deps[stall]; let calls = 0;
+  f.deps[stall] = (...args) => stall === 'inventory' && ++calls === 1 ? original(...args) : new Promise(() => {});
+  const result = await inCall(f, call);
+  assert.ok(Date.now() < call.deadlineAt, 'the tool deadline has not passed');
+  assert.equal(result.cleanupFailed, true); assert.equal(result.newTargetId, newId); assert.equal(result.newTabId, 'def0'); assert.equal(result.newWindowId, '5678');
+  assert.match(result.cleanupError, /ran out of time/); assert.equal(result.closedOld, stall === 'closeEmptyWindow');
+  controller.abort(new Error('tool deadline')); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(destroyed, [], 'a later deadline never destroys it');
+});
+
+test('no time left for the cleanup keeps the old tab and still returns the replacement', async () => {
+  for (const options of [{ deadlineAt: Date.now() - 1, toolTimeoutMs: 90_000 }, { deadlineAt: Date.now() + 4000, toolTimeoutMs: 90_000 }]) {
+    const f = fixture(), result = await inCall(f, options);
+    assert.deepEqual([result.cleanupFailed, result.closedOld, result.newTargetId], [true, false, newId]); assert.deepEqual(f.closed, []);
+  }
+  const f = fixture(); f.deps.closeTimeoutMs = 10; f.deps.closeTarget = () => new Promise(() => {});
+  assert.equal((await f.run()).cleanupFailed, true);
+});
+
+for (const [name, url, windowId, expected] of [['a live sibling', 'https://sibling.test/', 1, false], ['a blank sibling page', 'about:blank', 1, false],
+  ['a sibling in another window', 'https://sibling.test/', 2, true], ['a page without a URL', '', 1, true]]) test(`${name} ${expected ? 'leaves the emptiness check to the native read' : 'keeps the old window without a native read'}`, async () => {
+  const f = fixture(); let asked = 0, reads = 0;
+  const targets = f.deps.targets, inventory = f.deps.inventory, sibling = { type: 'page', targetId: 'C'.repeat(32), url };
+  f.deps.targets = async () => [...await targets(), sibling]; f.deps.inventory = async () => { reads++; return inventory(); };
+  f.deps.getWindowForTarget = async id => ({ windowId: id === oldId ? 1 : windowId });
+  f.deps.bindings.set('sibling-tab', { targetId: sibling.targetId, windowId: '1234' });
+  f.deps.closeEmptyWindow = async () => { asked++; return true; };
+  const result = await f.run();
+  assert.equal(result.closedOld, true); assert.equal(result.closedOldWindow, expected); assert.equal(asked, expected ? 1 : 0); assert.equal(reads, 2);
+  assert.equal(f.logs.find(line => line.name === 'tab.recreate').props.outcome, 'replaced');
 });
