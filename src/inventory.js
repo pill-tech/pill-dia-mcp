@@ -37,9 +37,8 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
   // another process's shared snapshot replaces lastGood.
   let lastGood, lastGoodEpoch;
   let source = 'memory';
-  // inFlightStarted: when the published read began, so a joiner dates a failure
-  // by the read it joined rather than by its own later start.
-  let lastFresh, lastFreshEpoch, inFlight, inFlightEpoch, inFlightStarted;
+  // inFlight: the native read that read-only callers share (see startShared).
+  let lastFresh, lastFreshEpoch, inFlight;
   // When the newest native read that failed with a script error or timeout
   // started. A cursor page reusing an older read is marked stale, so a walk that
   // began on a stale fallback keeps saying so on every page until a native read
@@ -141,6 +140,39 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
       if (durationMs > 5000) log({ tool, durationMs, event: "slow_read", recovered: true });
       return freshResult;
     };
+    // A shared read belongs to all its callers, so none of their signals ends it for
+    // the others: it stops once the last one has left. Each caller keeps its own
+    // deadline, and osascript's bounds the read. started: when the read began, so a
+    // joiner dates a failure by it rather than by its own later start.
+    const startShared = started => {
+      const controller = new AbortController();
+      const shared = { epoch: inventoryEpoch(), started, controller, callers: new Set() };
+      inFlight = shared;
+      shared.result = inventoryCall.run({ ...call, signal: controller.signal }, async () => {
+        try { return await fresh(); }
+        finally { if (inFlight === shared) inFlight = undefined; }
+      });
+      shared.result.catch(() => {}); // Callers that left no longer handle it.
+      return shared;
+    };
+    // owner: whether this caller answers for the read as its starter does. When the
+    // starter leaves, the oldest caller still waiting takes over, so the others can
+    // wait for its mapping instead of each reading again.
+    const awaitShared = async shared => {
+      const caller = {}, signal = call?.signal;
+      const leave = () => {
+        shared.callers.delete(caller);
+        if (shared.callers.size) return;
+        if (inFlight === shared) inFlight = undefined;
+        shared.controller.abort(signal.reason);
+      };
+      shared.callers.add(caller);
+      signal?.addEventListener('abort', leave, { once: true });
+      try {
+        const result = await withinCall(shared.result);
+        return { result, owner: shared.callers.values().next().value === caller };
+      } finally { signal?.removeEventListener('abort', leave); }
+    };
     const attempt = async () => {
       const started = now();
       // When the native read this attempt waits on began: its own, or the joined one's.
@@ -150,24 +182,21 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
         const result = await observed("inventory", "inventory.read", async () => { try {
           throwIfCancelled();
           let result;
-          if (shareable && reuse && inFlight && inFlightEpoch === inventoryEpoch()) {
+          const joined = shareable && reuse && inFlight?.epoch === inventoryEpoch() ? inFlight : null;
+          if (joined) {
             fields.props.shared = 'inflight';
-            readStarted = inFlightStarted;
-            result = await withinCall(inFlight);
+            readStarted = joined.started;
+            const answer = await awaitShared(joined);
+            result = answer.result;
+            if (answer.owner) fields.props.shared = null;
           } else {
             const kept = ownReuse();
             if (kept) {
               fields.props.shared = kept;
               result = lastFresh;
             } else if (shareable) {
-              // Only read-only work is published. Native work retains its starter's
-              // signal/deadline; joiners race it against their own signal below.
-              inFlightEpoch = inventoryEpoch();
-              inFlightStarted = started;
-              const pending = fresh();
-              inFlight = pending;
-              try { result = await pending; }
-              finally { if (inFlight === pending) inFlight = undefined; }
+              // Only read-only work is published.
+              ({ result } = await awaitShared(startShared(started)));
             } else result = await fresh();
           }
           throwIfCancelled();
@@ -296,22 +325,33 @@ function snapshotAgeForTab(snapshot, binding) {
 export function createMappedStateReader({ inventory = readInventory, targets = getBrowserTargets, bindings = tabBindings, prune = pruneTabBindings, observe = () => {}, memoryStore, history = createTabHistory(),
   freshSnapshot = () => inventory.freshSnapshot?.(),
   reuseMs = Number(process.env.DIA_EVALUATE_INVENTORY_REUSE_MS ?? 60_000) } = {}) {
-  let lastMapped, mappingInFlight;
+  // lastMappedInventory: the native inventory lastMapped was proved from.
+  let lastMapped, lastMappedInventory;
+  // Mappings still running that may yet prove an inventory, oldest first.
+  const mappings = new Set();
   // Whether a fresh mapping proved every window/profile row and tab of this
   // inventory: the same proof the cached branch below asks of shared reads.
   const mappingCovers = inventory => Array.isArray(inventory) && inventory.every(window => window.profiles.every(profile =>
     lastMapped?.some(previous => previous.profile === profile.name && previous.windowId === window.id &&
       profile.tabs.every(tab => previous.tabs.some(prior => prior.id === tab.id)))));
   async function readMappedState(options = {}) {
-    const previous = mappingInFlight;
-    const pending = mapState(options, previous);
-    // A call that asks Dia despite a sibling's cooldown may start the read others join,
-    // so they must wait for its mapping, not for an earlier one made from the cooldown.
-    if (!previous || options.askDespiteSibling) mappingInFlight = pending;
-    try { return await pending; }
-    finally { if (mappingInFlight === pending) mappingInFlight = undefined; }
+    const earlier = [...mappings];
+    let release;
+    const done = new Promise(resolve => { release = resolve; });
+    const finish = () => { mappings.delete(done); release(); };
+    mappings.add(done);
+    try { return await mapState(options, earlier, finish); }
+    finally { finish(); }
   }
-  async function mapState({ mutation = false, reusedInventory, preparedInventory, requireMappingProof = true, pageReuseMs = 0, reuse = true, askDespiteSibling = false }, previousMapping) {
+  // Waits until the read's own mapping has proved it, or no earlier one can any more.
+  // Each call waits only for mappings that started before it, so waits never form a circle.
+  async function awaitProof(inventory, earlier) {
+    const waiting = new Set(earlier);
+    while (waiting.size && lastMappedInventory !== inventory) {
+      await withinCall(Promise.race([...waiting].map(done => done.then(() => waiting.delete(done)))));
+    }
+  }
+  async function mapState({ mutation = false, reusedInventory, preparedInventory, requireMappingProof = true, pageReuseMs = 0, reuse = true, askDespiteSibling = false }, earlier, finish) {
     // A tool that already read native inventory itself in this call hands it over,
     // so the lookup does not spawn a second AppleScript read. Only a genuine fresh
     // read qualifies: cached, shared or reused inventory always reads again.
@@ -326,7 +366,10 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
     const cached = isCachedInventory(state);
     // Inventory can finish before its starter proves the native/CDP identity.
     // Joiners wait for that proof, retaining their own cancellation and result.
-    if (state.inventoryShared && previousMapping) await withinCall(previousMapping.catch(() => {}));
+    if (state.inventoryShared) await awaitProof(state.inventory, earlier);
+    // Cached rows prove nothing new, so later joiners need not wait for this mapping,
+    // unless the proof check below is about to read natively.
+    if (cached && !(state.inventoryShared && requireMappingProof && !mappingCovers(state.inventory))) finish();
     for (const tabId of bindings.keys()) history.record(tabId);
     if (!cached) history.inventory(state.inventory);
     const targetInfos = await withinCall(targets());
@@ -375,6 +418,7 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
       profiles = resolveProfileContexts(state.inventory, targetInfos, bindings, memory);
       try { await memoryStore?.remember(profiles); } catch { /* A store failure must not fail the tool. */ }
       lastMapped = profiles;
+      lastMappedInventory = state.inventory;
     }
     let mapped = 0, remembered = 0;
     const mappedProfiles = new Set(), unmappedProfiles = new Set(), rememberedProfiles = new Set();
@@ -395,7 +439,8 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
   }
   async function tabTarget({ profileName, tabId, targetId }, options) {
     return observed("profiles", "profile.lookup", async () => {
-      const boundTabId = tabId || [...bindings].find(([, candidate]) => candidate.profileName === profileName && candidate.targetId === targetId)?.[0];
+      const boundTabId = tabId || [...bindings].find(([, candidate]) => candidate.profileName === profileName && candidate.targetId === targetId)?.[0] ||
+        history.closedTab(profileName, targetId);
       let reusedInventory, reusedBinding;
       if (options?.reuseInventoryForBoundTab && !options.mutation && !isPreparedInventory(options.preparedInventory)) {
         const binding = bindings.get(boundTabId);
@@ -439,7 +484,8 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
         targetId ||= reusedBinding.targetId;
       }
       const proveShared = async () => {
-        if (!state.inventoryShared) return;
+        // Nothing Dia answers brings a closed target back: resolve() reports it.
+        if (!state.inventoryShared || closedTarget(state, profileName, tabId)) return;
         const binding = bindings.get(boundTabId);
         const rows = state.profiles.filter(profile => profile.profile === profileName);
         const proved = rows.length && rows.every(profile => profile.mappingStatus === 'mapped');
@@ -465,6 +511,13 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
       }
     }, { ids: { tabId, targetId }, props: { profile: profileName } });
   }
+  // Whether this tab's binding was pruned because its CDP target closed. Without the
+  // binding the tab would resolve by URL, to another page that this process never
+  // bound or checked for outside navigation. A target that is listed again never closed.
+  function closedTarget(state, profileName, tabId) {
+    const closed = tabId && !bindings.has(tabId) ? history.closedBinding(tabId) : null;
+    return closed?.profileName === profileName && !state.targetInfos.some(target => target.type === 'page' && target.targetId === closed.targetId);
+  }
   function resolveFromState(state, { profileName, tabId, targetId, boundTabId }) {
     const cached = isCachedInventory(state);
     const profiles = state.profiles;
@@ -472,6 +525,7 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
     if (!cached && tabId && profiles.some(profile => profile.profile === profileName) && !profiles.some(profile => profile.profile === profileName && profile.tabs.some(tab => tab.id === tabId))) {
       throw tabLookupError(`Unknown tab ${tabId} in Dia profile ${profileName}`, 'unknown_tab_id');
     }
+    if (closedTarget(state, profileName, tabId)) throw tabLookupError(`Bound CDP target for tab ${tabId} is gone`, 'target_closed');
     if (!tabId && targetId && !state.targetInfos.some(target => target.type === "page" && target.targetId === targetId)) {
       throw tabLookupError(`Bound CDP target ${targetId} (tab ${boundTabId || "unknown"}) is gone`, boundTabId ? 'target_closed' : 'target_not_found', boundTabId);
     }

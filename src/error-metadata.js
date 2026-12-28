@@ -36,6 +36,9 @@ export function tabLookupError(message, errorClass = 'target_not_found', tabId) 
 // are pruned. A closed tab must remain distinguishable from an invented id.
 export function createTabHistory({ now = Date.now } = {}) {
   const seen = new Map();
+  // tabId -> the binding it had when its CDP target closed. Its page is gone, so a
+  // later lookup must not match the tab to another page by URL.
+  const closed = new Map();
   function record(tabId) {
     if (typeof tabId === 'string' && tabId && !seen.has(tabId)) seen.set(tabId, { at: now() });
   }
@@ -48,6 +51,11 @@ export function createTabHistory({ now = Date.now } = {}) {
       record(tabId);
       const entry = seen.get(tabId);
       if (entry && TAB_CLASSES.has(errorClass)) entry.errorClass = errorClass;
+    },
+    close(tabId, { profileName, targetId }) { closed.set(tabId, { profileName, targetId }); },
+    closedBinding(tabId) { return closed.get(tabId); },
+    closedTab(profileName, targetId) {
+      return targetId ? [...closed].find(([, binding]) => binding.profileName === profileName && binding.targetId === targetId)?.[0] : undefined;
     },
     failureClass(tabId) { return seen.get(tabId)?.errorClass; },
     details(tabId) {

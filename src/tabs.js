@@ -29,6 +29,7 @@ export function pruneTabBindings(inventory, targets, bindings = tabBindings, his
     const target = targets.find(target => target.type === 'page' && target.targetId === binding.targetId);
     if (nativeProfiles.get(tabId) !== binding.profileName || !target || (target.browserContextId || 'default') !== binding.browserContextId) {
       history?.invalidate(tabId, !nativeProfiles.has(tabId) ? 'stale_tab_id' : nativeProfiles.get(tabId) !== binding.profileName || target ? 'tab_replaced' : 'target_closed');
+      if (!target) history?.close(tabId, binding);
       bindings.delete(tabId);
     }
   }

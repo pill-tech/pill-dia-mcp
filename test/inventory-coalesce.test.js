@@ -124,12 +124,42 @@ test('aborting one joiner detaches without cancelling native work or other calle
   assert.equal(f.lines.filter(line => line.name === 'inventory.read' && line.ok === false).length, 1);
 });
 
-test('starter cancellation remains the shared read deadline and never publishes a late success', async () => {
-  const f = fixture(); const controller = new AbortController(), reason = Error('starter deadline');
-  const leader = f.run(readonly, { signal: controller.signal }), joiner = f.run();
-  const failures = [leader, joiner].map(promise => assert.rejects(promise, error => error === reason));
-  controller.abort(reason); await Promise.all(failures); f.reads[0].resolve(inventory);
-  const next = f.run(); assert.equal(f.reads.length, 2); f.reads[1].resolve([]); await next;
+for (const joiners of [1, 4]) test(`cancelling the starter leaves the shared read to its ${joiners} joiner(s)`, async () => {
+  const f = fixture(); const controller = new AbortController(), reason = Error('cancelled by client');
+  const leader = f.run(readonly, { signal: controller.signal }), joining = Array.from({ length: joiners }, () => f.run());
+  const rejected = assert.rejects(leader, error => error === reason);
+  controller.abort(reason); await rejected;
+  const late = f.run(); assert.equal(f.reads.length, 1, 'the read goes on, and still takes joiners');
+  f.reads[0].resolve(inventory);
+  const results = await Promise.all([...joining, late]);
+  assert.ok(results.every(result => result.inventory === inventory && !result.inventoryStale));
+  assert.deepEqual(results.map(result => result.inventoryShared), [false, ...Array(joiners).fill(true)], 'the oldest joiner answers for the read now');
+  assert.equal((await f.run()).inventoryShared, true); assert.equal(f.reads.length, 1, 'its result is published');
+});
+
+test('a shared read stops with its last caller and never publishes a late success', async () => {
+  let signal;
+  const reads = [], f = fixture({ read: () => { signal = inventoryCall.getStore().signal; const pending = deferred(); reads.push(pending); return pending.promise; } });
+  const callers = ['starter', 'joiner'].map(name => ({ controller: new AbortController(), reason: Error(`${name} deadline`) }));
+  const failures = callers.map(({ controller, reason }) => assert.rejects(f.run(readonly, { signal: controller.signal }), error => error === reason));
+  const native = signal;
+  callers[0].controller.abort(callers[0].reason); await failures[0];
+  assert.equal(native.aborted, false);
+  callers[1].controller.abort(callers[1].reason);
+  assert.equal(native.aborted, true); assert.equal(native.reason, callers[1].reason);
+  const next = f.run(); assert.equal(reads.length, 2, 'nobody joins a read that was given up');
+  await failures[1]; reads[0].resolve(inventory); reads[1].resolve([]);
+  assert.deepEqual((await next).inventory, []); assert.deepEqual((await f.run()).inventory, []);
+});
+
+test('a read that fails after its starter left gives each joiner its own stale fallback', async () => {
+  const f = fixture(); const seed = f.run(); f.reads[0].resolve(inventory); await seed; f.at(13000);
+  const controller = new AbortController(), reason = Error('cancelled by client');
+  const rejected = assert.rejects(f.run(readonly, { signal: controller.signal }), error => error === reason);
+  const joining = [f.run(), f.run()];
+  controller.abort(reason); await rejected; f.reads[1].reject(Error('osascript timed out after 25000ms'));
+  for (const result of await Promise.all(joining)) { assert.equal(result.inventoryStale, true); assert.equal(result.inventoryTimeout, true); }
+  assert.equal(f.reads.length, 2);
 });
 
 test('an already cancelled caller cannot consume hot data or start work', async () => {
@@ -306,6 +336,53 @@ test('a cancelled mapping joiner detaches while other callers keep the shared pr
   pages.resolve(profileTargets());
   for (const state of await Promise.all([leader, survivor])) assertProfileMappings(state);
   assert.equal(reads, 1);
+});
+
+const cancellable = (controller, run) => inventoryCall.run({ signal: controller.signal }, run);
+test('cancelling the starter of parallel mappings leaves one read and one proof for the rest', async () => {
+  const native = deferred(); let reads = 0;
+  const read = createInventoryReader({ file: null, read: () => { reads++; return native.promise; } });
+  const mapped = createMappedStateReader({ inventory: read, bindings: new Map(), targets: async () => profileTargets() });
+  const controller = new AbortController(), reason = Error('cancelled by client');
+  const leader = assert.rejects(cancellable(controller, () => mapped.readMappedState()), error => error === reason);
+  const joining = [...Array.from({ length: 3 }, () => mapped.readMappedState()),
+    ...['p', 'e'].map((tabId, n) => mapped.tabTarget({ profileName: ['Alpha', 'Charlie'][n], tabId }))];
+  controller.abort(reason); await leader; native.resolve(profileInventory());
+  const states = await Promise.all(joining);
+  for (const state of states.slice(0, 3)) assertProfileMappings(state);
+  assert.deepEqual(states.slice(3).map(state => state.target.targetId), ['alpha-target', 'charlie-target']);
+  assert.equal(reads, 1);
+});
+
+for (const cancelled of [0, 1, 2]) test(`a later joiner still waits for the running mapping after parallel retry ${cancelled + 1} of 3 is cancelled`, async () => {
+  const native = deferred(), pages = deferred(), entered = deferred(); let reads = 0, targetReads = 0;
+  const read = createInventoryReader({ file: null, hotMs: 60_000, read: () => { reads++; return native.promise; } });
+  const mapped = createMappedStateReader({ inventory: read, bindings: new Map(), targets: async () => {
+    // Only the mapping of the native read is slow.
+    if (++targetReads === 1) { entered.resolve(); await pages.promise; }
+    return profileTargets();
+  } });
+  const controllers = [0, 1, 2].map(() => new AbortController()), reason = Error('cancelled by client');
+  const calls = controllers.map(controller => cancellable(controller, () => mapped.readMappedState({ askDespiteSibling: true })));
+  const settled = Promise.allSettled(calls);
+  if (cancelled === 0) controllers[0].abort(reason);
+  native.resolve(profileInventory()); await entered.promise;
+  if (cancelled) controllers[cancelled].abort(reason);
+  await assert.rejects(calls[cancelled], error => error === reason);
+  const later = mapped.readMappedState();
+  await new Promise(resolve => setImmediate(resolve)); assert.equal(reads, 1, 'it waits for the proof');
+  pages.resolve(); assertProfileMappings(await later);
+  assert.equal((await settled).filter(call => call.status === 'fulfilled').length, 2); assert.equal(reads, 1);
+});
+
+test('a joiner takes the proof of its own read without waiting for an unrelated slow mutation', async () => {
+  const slow = deferred(), native = deferred(); let reads = 0;
+  const read = createInventoryReader({ file: null, read: () => ++reads === 1 ? native.promise : slow.promise });
+  const mapped = createMappedStateReader({ inventory: read, bindings: new Map(), targets: async () => profileTargets() });
+  const leader = mapped.readMappedState(), mutation = mapped.readMappedState({ mutation: true }), joining = mapped.readMappedState();
+  native.resolve(profileInventory());
+  for (const state of await Promise.all([leader, joining])) assertProfileMappings(state);
+  assert.equal(reads, 2); slow.resolve(profileInventory()); await mutation;
 });
 
 test('a failed mapping starter does not fail a joiner that can obtain fresh proof', async () => {

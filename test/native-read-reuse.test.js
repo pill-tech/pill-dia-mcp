@@ -230,6 +230,8 @@ function createFixture(t, { agents = [], sweep = async () => [], snapshots = fal
     closeNativeTab: tabId => { for (const window of inventory) for (const profile of window.profiles) profile.tabs = profile.tabs.filter(tab => tab.id !== tabId); },
     moveNativeTab: (tabId, id) => { const tabs = inventory.flatMap(window => window.profiles.flatMap(profile => profile.tabs)); const tab = tabs.find(tab => tab.id === tabId);
       for (const window of inventory) window.profiles[0].tabs = [...window.profiles[0].tabs.filter(tab => tab.id !== tabId), ...(window.id === id ? [tab] : [])]; },
+    setNativeUrl: (tabId, url) => { for (const window of inventory) for (const profile of window.profiles) for (const tab of profile.tabs) if (tab.id === tabId) tab.url = url; },
+    addTarget: (targetId, url) => { targets.push({ type: 'page', targetId, url, browserContextId: 'context', window: 'user' }); },
     closeTarget: targetId => { targets = targets.filter(target => target.targetId !== targetId); },
     forget: (id, tabId) => { const entry = registry.readRegistry().find(entry => entry.windowId === id); windows.updateWindowLifecycle(entry, { lifecycleTargets: entry.lifecycleTargets.filter(ref => ref.tabId !== tabId) }, dir); },
     entry: id => registry.readRegistry().find(entry => !entry.pending && entry.windowId === id),
@@ -591,4 +593,45 @@ test("this bridge's own timeout, another's answer, then another's timeout: an un
   assert.equal((await f.call('dia_evaluate', { ...EVALUATE, tabId: 'user-tab' })).result.isError, true); assert.equal(f.reads(), 1);
   f.age(2000); f.sibling({ read: 0 }); f.age(2000); f.sibling({ timedOut: 0 }); f.age(1000); f.failRead(undefined);
   assert.equal((await f.run('dia_evaluate', { ...EVALUATE, tabId: 'user-tab' })).inventory, undefined); assert.equal(f.reads(), 2);
+});
+
+// Outside a cooldown, with the snapshot past the reuse window: the native read prunes
+// the binding, and the tab's URL still names the other page.
+async function agedWindow(t) {
+  const f = createFixture(t, { snapshots: true });
+  await createWindow(f); f.setNativeUrl('new-tab', URL_A); f.age(61_000);
+  return f;
+}
+for (const [label, ids] of NEW_IDS) for (const nativeTab of ['still listed', 'gone too']) {
+  test(`a bound target closed past the reuse window never resolves by ${label} to another page with its URL, native tab ${nativeTab}`, async t => {
+    const f = await agedWindow(t);
+    f.closeTarget('new-target'); if (nativeTab !== 'still listed') f.closeNativeTab('new-tab');
+    f.addTarget('other-target', URL_A);
+    for (let call = 0; call < 3; call++) {
+      const { result, props } = await f.call('dia_evaluate', { ...EVALUATE, ...ids });
+      assert.equal(result.isError, true, result.content[0].text);
+      const unlisted = ids.tabId && nativeTab !== 'still listed';
+      assert.match(result.content[0].text, unlisted ? /Unknown tab new-tab/ : /Bound CDP target .*is gone/);
+      assert.equal(props.errorClass, unlisted ? 'stale_tab_id' : 'target_closed');
+    }
+    assert.equal(f.bindings.has('new-tab'), false, 'pruned by the first call');
+    assert.equal(f.events.some(event => event.startsWith('evaluate')), false);
+    if (nativeTab !== 'still listed') return;
+    f.failRead(scriptTimeout());
+    assert.equal((await f.call('dia_evaluate', { ...EVALUATE, ...ids })).props.errorClass, 'target_closed', 'nor from the stale fallback');
+    assert.equal(f.events.some(event => event.startsWith('evaluate')), false);
+  });
+}
+
+test('naming the other page beside the closed tab fails too, but its own targetId works', async t => {
+  const f = await agedWindow(t); f.closeTarget('new-target'); f.addTarget('other-target', URL_A);
+  assert.equal((await f.call('dia_evaluate', { ...EVALUATE, tabId: 'new-tab', targetId: 'other-target' })).props.errorClass, 'target_closed');
+  await f.run('dia_evaluate', { ...EVALUATE, targetId: 'other-target' }); assert.equal(f.events.at(-1), 'evaluate other-target');
+});
+
+test('a bound target missing from one listing only is not held closed', async t => {
+  const f = await agedWindow(t); f.closeTarget('new-target');
+  assert.equal((await f.call('dia_evaluate', { ...EVALUATE, tabId: 'new-tab' })).props.errorClass, 'target_closed');
+  f.addTarget('new-target', URL_A);
+  await f.run('dia_evaluate', { ...EVALUATE, tabId: 'new-tab' }); assert.equal(f.events.at(-1), 'evaluate new-target');
 });
