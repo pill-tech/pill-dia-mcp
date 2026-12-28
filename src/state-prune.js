@@ -8,6 +8,9 @@ const GUARD_MIN_AGE_MS = 600_000;
 const SESSION_MAX_AGE_MS = 86_400_000;
 // Well past entryAlive's 30 s crash grace for a dead daemon's windows.
 const SESSION_GRACE_MS = 120_000;
+// Settled window creations are only listed (windowCreationRecords, at most 100).
+const CREATION_MAX_AGE_MS = 86_400_000;
+const CREATION_KEEP = 100;
 const read = file => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } };
 // identity is the record's owner proof, so a recycled PID cannot keep it.
 const deadPid = (pid, identity) => !pidAlive(pid, identity);
@@ -38,7 +41,7 @@ export function unlinkUnheldGuards(files, { signal } = {}) {
 // capped per tick so a backlog drains over a few ticks without slowing one.
 export async function pruneBridgeState({ dir, inventory, registry, now = Date.now(), dead = deadPid,
   limit = PRUNE_LIMIT, assertLeader = () => {}, signal, unlinkGuards = unlinkUnheldGuards } = {}) {
-  const pruned = { guards: 0, bridges: 0, sessions: 0 };
+  const pruned = { guards: 0, bridges: 0, sessions: 0, creations: 0 };
   const known = new Set([...registry.filter(entry => !entry.pending && entry.windowId).map(entry => entry.windowId),
     ...inventory.map(window => window.id)].map(id => String(id).replace(/[^A-Za-z0-9-]/g, '_')));
   const guards = list(dir).flatMap(name => {
@@ -68,6 +71,16 @@ export async function pruneBridgeState({ dir, inventory, registry, now = Date.no
     assertLeader();
     if (read(file)?.heartbeatAt !== state.heartbeatAt) continue;
     try { unlinkSync(file); pruned.sessions++; } catch {}
+  }
+  // History of closed or adopted creations, dated by when it settled. A live
+  // creation is a pending-*.json record and is never touched here.
+  const settledAt = file => { try { return statSync(file).mtimeMs; } catch { return null; } };
+  const creations = list(dir).filter(name => /^creation-[A-Za-z0-9-]+\.state$/.test(name)).map(name => join(dir, name))
+    .map(file => ({ file, at: settledAt(file) })).filter(row => row.at !== null).sort((a, b) => b.at - a.at);
+  for (const { file, at } of creations.filter((row, index) => index >= CREATION_KEEP || now - row.at >= CREATION_MAX_AGE_MS).reverse().slice(0, limit)) {
+    assertLeader();
+    if (settledAt(file) !== at) continue;
+    try { unlinkSync(file); pruned.creations++; } catch {}
   }
   return pruned;
 }

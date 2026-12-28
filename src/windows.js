@@ -418,15 +418,23 @@ export function windowCreationRecords(dir = WINDOW_STATE_DIR) {
   let files;
   try { files = readdirSync(dir); } catch (error) { if (error.code === 'ENOENT') return []; throw error; }
   const history = files.filter(file => /^creation-[A-Za-z0-9-]+\.state$/.test(file)).map(file => optionalEntry(join(dir, file))).filter(Boolean);
-  return pendingAgentWindows([...readRegistry(dir), ...history]).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, 100);
+  const newestFirst = entries => pendingAgentWindows(entries).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  // The page header keeps a list's first entries: settled history, however new,
+  // must never push out a creation that still needs reconciling.
+  return [...newestFirst(readRegistry(dir)), ...newestFirst(history)].slice(0, 100);
 }
 
+// What a listing shows of a pending record. Anything else stays on disk: its
+// logical owner names another conversation, and its pre-create baseline only
+// serves seed matching, yet at ~30 windows weighs ~40 KB and would push the whole
+// record out of the page header.
+const PENDING_LISTING_FIELDS = ["pending", "state", "reason", "seed", "seedTargetId", "cdpWindowId", "pid", "sessionId", "daemonStartedAt", "ownerStartTime",
+  "label", "profileName", "keepOpen", "createdAt", "closing", "windowId"];
+const listedPending = entry => Object.fromEntries(PENDING_LISTING_FIELDS.filter(key => entry[key] !== undefined).map(key => [key, entry[key]]));
+
 export function pendingAgentWindows(registry, now = Date.now()) {
-  // A record's logical owner names another conversation: never list it. Its
-  // pre-create baseline only serves seed matching, and at ~30 windows weighs
-  // ~40 KB: listed, it would push the whole record out of the page header.
-  return registry.filter(entry => entry.pending).map(({ logicalOwner: _logicalOwner, beforeWindowIds: _beforeWindowIds, beforeTabsByWindow: _beforeTabsByWindow,
-    beforeTabIds: _beforeTabIds, beforeTargetIds: _beforeTargetIds, seedProfiles: _seedProfiles, ...entry }) => ({ ...entry, recordId: `pending-${pendingId(entry.seed)}`, state: entry.state || "pending", reason: entry.reason || "identity_unresolved", ageMs: Math.max(0, now - Date.parse(entry.createdAt)) }));
+  return registry.filter(entry => entry.pending).map(entry => ({ ...listedPending(entry), recordId: `pending-${pendingId(entry.seed)}`,
+    state: entry.state || "pending", reason: entry.reason || "identity_unresolved", ageMs: Math.max(0, now - Date.parse(entry.createdAt)) }));
 }
 
 export function unregisterWindow(windowId, dir = WINDOW_STATE_DIR) {

@@ -577,3 +577,23 @@ test("dia_windows detail full lists live pending creations at 35 windows x 15 ta
   }
   for (const entry of windowState.readRegistry(dir)) for (const [key, value] of Object.entries(baseline)) assert.deepEqual(entry[key], value, `${key} stays on disk`);
 });
+
+// The header keeps a list's first entries, so newer settled history used to push
+// out the older creation a caller still had to reconcile.
+test("dia_windows detail full lists live pending creations ahead of newer closed history", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "dia-heavy-history-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const register = (id, state, ageMs) => windowState.registerPendingWindow(`about:blank#dia-agent-window-${id}`, { dir, state, label: LONG_LABEL(0), profileName: PROFILES[0],
+    seedTargetId: `seed-target-${id}`, createdAt: new Date(Date.now() - ageMs).toISOString() });
+  register("live-older", "pending", 7_200_000); register("live-newer", "pending", 3_600_000);
+  for (let i = 0; i < 120; i++) register(`settled-${i}`, i % 2 ? "closed" : "adopted", 1000 + i * 1000);
+  const records = windowState.windowCreationRecords(dir), ids = records.map(row => row.recordId);
+  assert.equal(records.length, 100);
+  assert.deepEqual(ids.slice(0, 4), ["pending-live-newer", "pending-live-older", "pending-settled-0", "pending-settled-1"], "live first, each group newest first");
+  const call = bridge({ inventory: [], registry: windowState.readRegistry(dir), creations: () => windowState.windowCreationRecords(dir) });
+  const { bytes, value } = await call("dia_windows", { detail: "full" });
+  assert.ok(bytes <= DEFAULT_PAGE_BYTES, `${bytes} bytes`);
+  assert.ok(value.agentWindowCreationsOmitted > 0, "history overflows the header");
+  assert.deepEqual(value.agentWindowCreations.slice(0, 2).map(row => row.recordId), ["pending-live-newer", "pending-live-older"]);
+  assert.equal(value.pendingAgentWindows.length, 2);
+});

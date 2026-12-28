@@ -357,7 +357,7 @@ export function safeLine(input, now = new Date(), { stamp = true } = {}) {
         keepOpen: Boolean(row.keepOpen), ownerPid: row.ownerPid, windowAgeMs: age(row.windowAgeMs), ownerIdleMs: age(row.ownerIdleMs) }];
     });
     if (Number.isSafeInteger(input.props?.closedWindowsTruncated) && input.props.closedWindowsTruncated >= 0) props.closedWindowsTruncated = input.props.closedWindowsTruncated;
-    if (input.props?.statePruned && typeof input.props.statePruned === 'object') props.statePruned = Object.fromEntries(['guards', 'bridges', 'sessions']
+    if (input.props?.statePruned && typeof input.props.statePruned === 'object') props.statePruned = Object.fromEntries(['guards', 'bridges', 'sessions', 'creations']
       .map(key => [key, Number.isSafeInteger(input.props.statePruned[key]) && input.props.statePruned[key] >= 0 ? input.props.statePruned[key] : 0]));
     if (input.props?.statePruneFailed === true) props.statePruneFailed = true;
     for (const key of ['failStreak', 'cooldownMs', 'cooldownSkips', 'contentionSkips']) {

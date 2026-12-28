@@ -411,6 +411,25 @@ test('the pending listing leaves out the matching baseline that the stored recor
   for (const [key, value] of Object.entries(baseline)) assert.deepEqual(kept[key], value, `${key} stays on disk for matching`);
 });
 
+test('the pending listing shows only its listed fields, so a new stored field never bloats it', () => {
+  const [row] = windows.pendingAgentWindows([{ pending: true, seed: 'about:blank#dia-agent-window-1', pid: DEAD, profileName: 'Alpha', createdAt, futureBaseline: ['x'.repeat(40_000)] }], now);
+  assert.deepEqual(row, { pending: true, seed: 'about:blank#dia-agent-window-1', pid: DEAD, profileName: 'Alpha', createdAt, recordId: 'pending-1', state: 'pending', reason: 'identity_unresolved', ageMs: 60_000 });
+});
+
+test('the pending listing keeps the closing marker and window id of a record being cleaned up', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'dia-pending-closing-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  windows.registerPendingWindow('about:blank#dia-agent-window-cleanup', { dir, profileName: 'Alpha', createdAt, seedTargetId: 'seed-target', sessionId: 'session-1', daemonStartedAt: createdAt,
+    closing: true, windowId: 4242, reason: 'empty_seed_gone_cleanup', beforeWindowIds: ['w1'] });
+  for (const rows of [windows.pendingAgentWindows(windows.readRegistry(dir), now), windows.windowCreationRecords(dir)]) {
+    assert.equal(rows.length, 1);
+    const [row] = rows;
+    assert.equal(row.closing, true); assert.equal(row.windowId, '4242'); assert.equal(row.recordId, 'pending-cleanup');
+    assert.equal(row.state, 'pending'); assert.equal(row.reason, 'empty_seed_gone_cleanup');
+    assert.equal(row.sessionId, 'session-1'); assert.equal(row.daemonStartedAt, createdAt);
+    assert.equal(Object.hasOwn(row, 'beforeWindowIds'), false);
+  }
+});
+
 // A window kept for the user (keepOpen: they navigated in it, or it was handed
 // off) is never closed by a sweep, but past the grace it is theirs: a later turn
 // must not open its tabs there.

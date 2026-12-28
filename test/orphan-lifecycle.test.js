@@ -224,17 +224,58 @@ test('prune removes dead daemon heartbeats only after recovery or a day of silen
   assert.deepEqual(readdirSync(join(dir, 'sessions')).sort(), [`${process.pid}.json`, '203.json', '204.json'].sort());
 });
 
+// A closed or adopted creation is history; a pending one still owns a window.
+function creationDir(t) {
+  const dir = pruneDir(t);
+  const register = (id, state, ageMs) => {
+    windows.registerPendingWindow(`about:blank#dia-agent-window-${id}`, { dir, profileName: 'Alpha', state, createdAt: new Date(Date.now() - ageMs).toISOString() });
+    old(join(dir, state === 'pending' ? `pending-${id}.json` : `creation-${id}.state`), ageMs);
+  };
+  return { dir, register, history: () => readdirSync(dir).filter(name => name.startsWith('creation-')).sort(),
+    run: (options = {}) => pruneBridgeState({ dir, inventory: [], registry: [], dead: () => false, ...options }) };
+}
+
+test('prune removes creation history a day after it settled, never a pending record', async t => {
+  const f = creationDir(t), day = 86_400_000;
+  f.register('closed-old', 'closed', day + 60_000); f.register('adopted-old', 'adopted', 3 * day);
+  f.register('closed-new', 'closed', day - 60_000); f.register('live-old', 'pending', 3 * day);
+  // Created long ago but settled just now: dated by when it settled.
+  f.register('late', 'closed', 3 * day); old(join(f.dir, 'creation-late.state'), 1000);
+  writeFileSync(join(f.dir, 'creation-note.txt'), 'x'); old(join(f.dir, 'creation-note.txt'), 3 * day);
+  assert.equal((await f.run()).creations, 2);
+  assert.deepEqual(f.history(), ['creation-closed-new.state', 'creation-late.state', 'creation-note.txt']);
+  assert.ok(existsSync(join(f.dir, 'pending-live-old.json')));
+  assert.equal((await f.run()).creations, 0);
+});
+
+test('prune keeps the newest 100 creation records and drains a backlog oldest first', async t => {
+  const f = creationDir(t);
+  for (let i = 0; i < 107; i++) f.register(`burst-${i}`, 'closed', 60_000 + i * 1000);
+  assert.equal((await f.run({ limit: 5 })).creations, 5);
+  assert.equal(f.history().includes('creation-burst-101.state'), true); assert.equal(f.history().includes('creation-burst-102.state'), false);
+  assert.equal((await f.run({ limit: 5 })).creations, 2); assert.equal((await f.run({ limit: 5 })).creations, 0);
+  assert.equal(f.history().length, 100); assert.equal(f.history().includes('creation-burst-99.state'), true);
+});
+
+test('prune stops before removing creation history once leadership is lost', async t => {
+  const f = creationDir(t);
+  f.register('closed-old', 'closed', 90_000_000);
+  let checks = 0;
+  await assert.rejects(f.run({ assertLeader: () => { if (++checks > 1) throw new Error('lost'); } }), /lost/);
+  assert.deepEqual(f.history(), ['creation-closed-old.state']);
+});
+
 for (const [trigger, expectPrune] of [['timer', true], ['startup', false]]) test(`sweep runs state pruning on ${trigger}: ${expectPrune}`, async t => {
   const dir = pruneDir(t), logs = [], calls = [];
   const sweeper = createWindowSweeper({ dir, snapshotFile: join(dir, 'snapshot.json'), now: () => Date.parse('2026-12-03T00:00:00Z'), alive: () => true,
     readInventory: async () => ({ inventory: [userWindow] }), readRegistry: () => [], targets: async () => [],
     close: async () => assert.fail('nothing to close'), sweepAgentWindows: async () => [],
-    pruneState: async options => { calls.push(options); return { guards: 4, bridges: 2, sessions: 1 }; },
+    pruneState: async options => { calls.push(options); return { guards: 4, bridges: 2, sessions: 1, creations: 3 }; },
     logger: line => logs.push(safeLine(line)) });
   await sweeper.run(trigger);
   const line = logs.find(row => row.name === 'windows.sweep');
   assert.equal(calls.length, expectPrune ? 1 : 0); assert.equal(line.ok, true);
-  assert.deepEqual(line.props.statePruned, expectPrune ? { guards: 4, bridges: 2, sessions: 1 } : undefined);
+  assert.deepEqual(line.props.statePruned, expectPrune ? { guards: 4, bridges: 2, sessions: 1, creations: 3 } : undefined);
   if (expectPrune) assert.deepEqual(calls[0].inventory, [userWindow]);
 });
 
