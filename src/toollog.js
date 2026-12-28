@@ -37,10 +37,13 @@ export const DAY_MS = 86400000;
 export const CAP_BYTES = 50 * 1024 * 1024;
 export const EVENT_NAMES = new Set(['tool.call', 'cdp.command', 'page.screenshot', 'cdp.connect', 'cdp.version_fetch', 'cdp.target_list', 'cdp.reconnect', 'cdp.port_down', 'cdp.heal',
   'session.open', 'session.close',
-  'resource.sample', 'resource.alert', 'resource.gpu_capture', 'resource.gpu_burst', 'bridge.start', 'bridge.exit', 'daemon.start', 'daemon.exit', 'window.freeze_tick', 'window.freeze_verify',
+  'resource.sample', 'resource.alert', 'resource.gpu_capture', 'resource.gpu_burst', 'bridge.start', 'bridge.exit', 'daemon.start', 'daemon.exit', 'window.freeze_tick', 'window.freeze_verify', 'window.focus_restore',
   'window.gone', 'windows.sweep', 'windows.long_lived', 'windows.pending.expired', 'window.freeze', 'window.unfreeze', 'window.create', 'window.close', 'tab.create', 'tab.recreate', 'tab.navigate', 'tab.close', 'tab.activate', 'tab.focus', 'tab.takeover', 'tab.navigated_outside_session', 'tab.navigation_acknowledged', 'tab.navigation_baseline', 'window.kept_after_outside_navigation',
   'profile.lookup', 'transfer.download', 'transfer.upload', 'osascript.call', 'inventory.read', 'inventory.recovery', 'inventory.snapshot',
   'creation.cleanup', 'creation.late_identity', 'log.cap', 'launcher.run', 'launcher.relaunch']);
+// Why a create did not put the user's Dia window back in front: the script's own
+// reasons (restoreDiaFrontWindow), then the bridge's.
+const FOCUS_RESTORE_REASONS = new Set(['app_not_frontmost', 'agent_not_frontmost', 'previous_missing', 'previous_minimized', 'focus_failed', 'not_raised', 'focus_intent', 'error']);
 const components = new Set(['mcp', 'cdp', 'windows', 'tabs', 'profiles', 'transfer', 'osascript', 'inventory', 'creation', 'logger', 'launcher', 'resources']);
 export { logProfileName };
 // 'dev' for a source checkout (a .git beside the package), 'live' for an installed release.
@@ -156,6 +159,13 @@ export function safeLine(input, now = new Date(), { stamp = true } = {}) {
     for (const key of ['lastSeenAt', 'goneAt', 'bootTime', 'diaStartTime']) props[key] =
       typeof p[key] === 'string' && Number.isFinite(Date.parse(p[key])) ? new Date(p[key]).toISOString() : null;
     line.props = props;
+    return line;
+  }
+  if (input.name === 'window.focus_restore') {
+    const p = input.props || {};
+    if (typeof p.restored === 'boolean') props.restored = p.restored;
+    if (p.reason === null || FOCUS_RESTORE_REASONS.has(p.reason)) props.reason = p.reason;
+    if (Object.keys(props).length) line.props = props;
     return line;
   }
   if (input.name === 'windows.long_lived') {

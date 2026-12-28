@@ -14,7 +14,7 @@ import { sweepFailureMetadata } from "./sweep-metadata.js";
 import { recoverPendingCreation, pendingRecoveryHint } from './pending-creation.js';
 
 export function createAgentWindowFactory({ readInventory, readRegistry, sweepAgentWindows,
-  closeDiaWindow, createWindowTarget, closeTarget, getBrowserTargets, registerWindow, registerPendingWindow, unregisterPendingWindow, unregisterWindow = () => {}, requestWindowClose = () => null, resolvePendingWindows, getWindowForTarget, observeTargets = async () => ({ events: [], stop() {} }), findSeedWindows, wait = delay, attempts = Infinity, pollTimeoutMs = 15_000, seedLookupMs = 2000, now = () => performance.now() }) {
+  closeDiaWindow, createWindowTarget, closeTarget, getBrowserTargets, registerWindow, registerPendingWindow, unregisterPendingWindow, unregisterWindow = () => {}, requestWindowClose = () => null, resolvePendingWindows, getWindowForTarget, markUnrestored = () => () => {}, observeTargets = async () => ({ events: [], stop() {} }), findSeedWindows, wait = delay, attempts = Infinity, pollTimeoutMs = 15_000, seedLookupMs = 2000, now = () => performance.now() }) {
   const timedWrite = fn => (...args) => windowPhase('registryWrite', () => fn(...args));
   registerWindow = timedWrite(registerWindow);
   registerPendingWindow = timedWrite(registerPendingWindow);
@@ -81,7 +81,7 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
         // Recovery borrows an existing window; only the new tab's creation
         // tracker may clean up on failure, never the recovered page or its peers.
         const creation = { resource: { identity: { windowId: adopted.windowId, seed: adopted.seed, seedTargetId: adopted.seedTargetId } }, close: async () => { throw new Error("Recovered agent window preserved"); } };
-        return { windowId: adopted.windowId, seedTargetId: adopted.seedTargetId, swept: [], creation, adopted: true,
+        return { windowId: adopted.windowId, seedTargetId: adopted.seedTargetId, swept: [], creation, adopted: true, opened: false,
           closeSeed: () => closeRecoveredSeed(adopted, { targets: getBrowserTargets, closeTarget }) };
       }
       // A pending creation is its creating process's to recover; one left by an
@@ -120,9 +120,6 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
       }
       const baseline = counts(inventory);
       Object.assign(diagnostics, { beforeWindows: baseline.windows, beforeTabs: baseline.tabs, afterWindows: baseline.windows, afterTabs: baseline.tabs });
-      // Dia's front window before the create, for keepFocus to put back: when Dia is
-      // the frontmost app, the new window opens on top of it.
-      const previousFrontWindowId = inventory.find(window => window.frontmost === true)?.id ?? inventory[0]?.id ?? null;
       const seed = `about:blank#dia-agent-window-${randomUUID()}`;
       let beforeTargets;
       const endTargets = startWindowPhase('windowPrepare');
@@ -237,6 +234,10 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
       let created;
       let window;
       let matchedCdpWindowId;
+      // This window may cover the user's until keepFocus puts theirs back. The pending
+      // record says so to other creates until it goes; this mark takes over before that,
+      // and the caller releases it. A create that fails releases it below.
+      let releaseUnrestored, handedOver = false;
       // Every later claim and cleanup record is built from pending, so the
       // anchor recorded here also survives a failed cleanup.
       const recordAnchor = cdpWindowId => { if (cdpWindowId !== undefined) pending.cdpWindowId = cdpWindowId; };
@@ -349,6 +350,7 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
           }
           throwIfCancelled();
         } finally { endPoll(); }
+        releaseUnrestored = markUnrestored(window.id);
         // Before the ownership check: nothing may await between it and the claim.
         recordAnchor(matchedCdpWindowId ?? await readSeedWindowId(created.targetId));
         const current = readRegistry().find(entry => !entry.pending && entry.windowId === window.id);
@@ -366,7 +368,9 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
           if (!adopted) throw new Error("Recovered agent window could not be claimed; do not repeat window creation blindly");
           diagnostics.matchMethod = "adopted";
           unregisterPendingWindow(seed);
-          return { windowId: window.id, seedTargetId: created.targetId, swept, creation, adopted: true,
+          handedOver = true;
+          // Adopted from a peer's recovery, but opened by this very call.
+          return { windowId: window.id, seedTargetId: created.targetId, swept, creation, adopted: true, opened: true, releaseUnrestored,
             closeSeed: () => closeRecoveredSeed(adopted, { targets: getBrowserTargets, closeTarget }) };
         }
         ids.windowId = window.id;
@@ -374,7 +378,8 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
         registerWindow(window.id, { ...pending, seed, seedTargetId: created.targetId });
         unregisterPendingWindow(seed);
         creation.resource.identity.ownership = "recorded as an agent window";
-        return { windowId: window.id, previousFrontWindowId, seedTargetId: created.targetId, swept, creation, closeSeed };
+        handedOver = true;
+        return { windowId: window.id, seedTargetId: created.targetId, swept, creation, opened: true, releaseUnrestored, closeSeed };
       } catch (error) {
         diagnostics.targetEvents ||= trace?.events;
         if (creation.resource.disposed) throw error;
@@ -393,7 +398,7 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
         try { await creation.close(); diagnostics.cleanup = "closed"; }
         catch (_) { throw new Error(`${error.message}; agent window cleanup failed (seedTargetId=${created.targetId}, seed=${seed}); recorded as an agent window (pending); do not repeat window creation blindly`, { cause: error }); }
         throw new Error(`${error.message}; agent window closed`, { cause: error });
-      } finally { tracingFinished = true; trace?.stop(); }
+      } finally { if (!handedOver) releaseUnrestored?.(); tracingFinished = true; trace?.stop(); }
     }, { ids, props: diagnostics });
   };
 }

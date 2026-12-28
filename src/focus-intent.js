@@ -29,6 +29,19 @@ const MARKER = /^focus-intent-([1-9]\d*)\.state$/;
 const readText = file => { try { return readFileSync(file, 'utf8'); } catch { return null; } };
 const parse = text => { try { return JSON.parse(text); } catch { return null; } };
 const time = value => Number.isFinite(value) ? value : null;
+// Replaces a row whole, readable by this user alone; null removes it. Callers treat
+// disk as best effort.
+function writeRow(dir, file, row) {
+  if (row === null) { rmSync(file, { force: true }); return; }
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const temp = `${file}.${randomUUID()}.tmp`;
+  try { writeFileSync(temp, JSON.stringify(row), { mode: 0o600 }); renameSync(temp, file); }
+  finally { rmSync(temp, { force: true }); }
+}
+// Removes another process's row only if it is still the one that was read.
+function pruneRow(path, text) {
+  try { if (readText(path) === text) rmSync(path, { force: true }); } catch { /* Best effort. */ }
+}
 
 export function createFocusIntent({ now = Date.now, ttlMs = FOCUS_INTENT_TTL_MS, maxInFlightMs = FOCUS_INTENT_MAX_IN_FLIGHT_MS,
   pruneMs = FOCUS_INTENT_PRUNE_MS, dir = null, pid = process.pid, alive = () => true } = {}) {
@@ -41,13 +54,8 @@ export function createFocusIntent({ now = Date.now, ttlMs = FOCUS_INTENT_TTL_MS,
   // Disk is best effort: a failed write or read never changes a focus result.
   const publish = () => {
     if (!file) return;
-    try {
-      if (inFlight === 0 && lastAt === null) { rmSync(file, { force: true }); return; }
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-      const temp = `${file}.${randomUUID()}.tmp`;
-      try { writeFileSync(temp, JSON.stringify({ pid, inFlight, inFlightSince, lastAt }), { mode: 0o600 }); renameSync(temp, file); }
-      finally { rmSync(temp, { force: true }); }
-    } catch { /* Best effort. */ }
+    try { writeRow(dir, file, inFlight === 0 && lastAt === null ? null : { pid, inFlight, inFlightSince, lastAt }); }
+    catch { /* Best effort. */ }
   };
   const othersCover = guardStartedAt => {
     let names;
@@ -66,9 +74,7 @@ export function createFocusIntent({ now = Date.now, ttlMs = FOCUS_INTENT_TTL_MS,
       // Prune what can never count again: a dead process's row once its post-return
       // marker expired, or a live (or reused) pid's idle or stuck row long past use.
       const newest = Math.max(since ?? -Infinity, last ?? -Infinity);
-      if (live ? at0 - newest > pruneMs : !fresh(last, at0)) {
-        try { if (readText(path) === text) rmSync(path, { force: true }); } catch { /* Best effort. */ }
-      }
+      if (live ? at0 - newest > pruneMs : !fresh(last, at0)) pruneRow(path, text);
     }
     return covered;
   };
@@ -102,4 +108,63 @@ const shared = new Map();
 export function sharedFocusIntent({ dir, ...options }) {
   if (!shared.has(dir)) shared.set(dir, createFocusIntent({ dir, ...options }));
   return shared.get(dir);
+}
+
+// Agent windows a create opened over the user's Dia window and has not put behind it
+// yet. Creates overlap, in one process or in several, so a create restoring the user's
+// window must not take another create's window for it. Mirrored like the focus intent,
+// to focus-restore-<pid>.state.
+//
+// A mark is held for one restore, seconds at most. One older than this belongs to a
+// create that hung or died, and its window counts as any other again.
+export const FOCUS_RESTORE_MAX_AGE_MS = 30_000;
+const RESTORE_MARKER = /^focus-restore-([1-9]\d*)\.state$/;
+
+export function createFocusRestore({ now = Date.now, maxAgeMs = FOCUS_RESTORE_MAX_AGE_MS, dir = null, pid = process.pid, alive = () => true } = {}) {
+  const marks = new Set();
+  const file = dir ? join(dir, `focus-restore-${pid}.state`) : null;
+  // A clock that went backwards must not keep a mark for good.
+  const fresh = (at, at0) => Number.isFinite(at) && Math.abs(at0 - at) <= maxAgeMs;
+  const own = at0 => {
+    for (const mark of marks) if (!fresh(mark.at, at0)) marks.delete(mark);
+    return [...marks];
+  };
+  const publish = () => {
+    if (!file) return;
+    const windows = own(now());
+    try { writeRow(dir, file, windows.length ? { pid, windows } : null); } catch { /* Best effort. */ }
+  };
+  const others = at0 => {
+    let names;
+    try { names = readdirSync(dir); } catch { return []; }
+    return names.flatMap(name => {
+      const owner = Number(RESTORE_MARKER.exec(name)?.[1]);
+      if (!owner || owner === pid) return [];
+      const path = join(dir, name), text = readText(path), row = parse(text);
+      if (!row || row.pid !== owner || !Array.isArray(row.windows)) return [];
+      const live = alive(owner) ? row.windows.filter(mark => typeof mark?.id === 'string' && fresh(mark.at, at0)) : [];
+      if (!live.length) pruneRow(path, text);
+      return live;
+    });
+  };
+  return {
+    // Returns the release, safe to call more than once.
+    mark(windowId) {
+      const mark = { id: String(windowId), at: now() };
+      marks.add(mark);
+      publish();
+      return () => { if (marks.delete(mark)) publish(); };
+    },
+    // Every window id marked now, by this process or a live one.
+    snapshot() {
+      const at0 = now();
+      return [...new Set([...own(at0), ...(dir ? others(at0) : [])].map(mark => mark.id))];
+    }
+  };
+}
+
+const sharedRestores = new Map();
+export function sharedFocusRestore({ dir, ...options }) {
+  if (!sharedRestores.has(dir)) sharedRestores.set(dir, createFocusRestore({ dir, ...options }));
+  return sharedRestores.get(dir);
 }

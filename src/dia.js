@@ -1009,50 +1009,70 @@ JSON.stringify({ profile: profileName, windowId, windowIndex, diaPid, diaWasFron
   return { profile: native.profile, ...verified };
 }
 
-// Puts Dia's previous front window back over an agent window that a create opened
-// on top of it. Dia opens a background CDP window behind other apps, but in front
-// of its own windows when Dia is already the frontmost app.
+// Whether a window is an agent window that a create opened over the user's and has not
+// put behind it yet: one marked so (skipWindowIds), or one that a create still being
+// identified did not list before it opened its own (pendingBeforeSets). Also runs
+// inside the restore script, so it may use nothing from this module.
+export function isUnrestoredWindow(id, skipWindowIds, pendingBeforeSets) {
+  return skipWindowIds.includes(id) || pendingBeforeSets.some(before => !before.includes(id));
+}
+
+// Puts the user's Dia window back over an agent window that a create opened on top of
+// it. Dia opens a background CDP window behind other apps, but in front of its own
+// windows when Dia is already the frontmost app.
 //
-// Every check runs in the same script as the focus(), so a user who has moved on
-// is left alone: nothing is focused unless Dia is still the frontmost app and the
-// agent window is still its front window. A minimized window stays minimized.
+// The target is read from Dia's live order, never remembered from before the create:
+// the first window behind every unrestored agent window. An agent window the user is
+// looking at is a valid target; a minimized window stays minimized. A user who has
+// moved on is left alone: nothing is focused once another window is in front, or
+// another app, which is read last because the reads before it take time.
 // focus() goes to the tab (else the profile) the window already shows, so neither
 // changes. Dia's own scripting and NSWorkspace only: no System Events.
-export async function restoreDiaFrontWindow(previousWindowId, agentWindowId, { run = runJxa } = {}) {
-  const previous = typeof previousWindowId === "string" ? previousWindowId : "";
+export const RESTORE_FRONT_WINDOW_TIMEOUT_MS = 5_000;
+export async function restoreDiaFrontWindow(agentWindowId, { skipWindowIds = [], pendingBeforeSets = [], timeoutMs = RESTORE_FRONT_WINDOW_TIMEOUT_MS, run = runJxa } = {}) {
+  const skip = [...new Set([agentWindowId, ...skipWindowIds].map(String))];
   const source = `
 const Dia = Application(${quoteAppleScriptString(DIA_BUNDLE_ID)});
 ${JXA_WINDOW_BY_ID}
-${jxaReadDiaWasFrontmost()}
-const previousId = ${quoteAppleScriptString(previous)}, agentId = ${quoteAppleScriptString(String(agentWindowId))};
+const isUnrestoredWindow = ${isUnrestoredWindow.toString()};
+const isUnrestored = id => isUnrestoredWindow(id, ${JSON.stringify(skip)}, ${JSON.stringify(pendingBeforeSets.map(before => before.map(String)))});
 const frontId = ids => ids.length ? ids[0] : null;
 function restoreFront() {
-  if (diaWasFrontmost !== true) return { restored: false, reason: "app_not_frontmost", frontWindowId: null };
   const ids = Dia.windows.id().map(String);
   const currentFront = frontId(ids);
-  const skip = reason => ({ restored: false, reason, frontWindowId: currentFront });
-  if (currentFront !== agentId) return skip("agent_not_frontmost");
-  const prev = previousId && previousId !== agentId && ids.includes(previousId) ? diaWindowById(previousId, null) : null;
-  if (!prev) return skip("previous_missing");
-  let minimized;
-  try { minimized = Boolean(prev.minimized()); } catch (_) { return skip("previous_missing"); }
-  if (minimized) return skip("previous_minimized");
+  const stop = (reason, frontWindowId = currentFront) => ({ restored: false, reason, frontWindowId, restoredWindowId: null });
+  if (!currentFront || !isUnrestored(currentFront)) return stop("agent_not_frontmost");
+  let target = null, targetId = null, sawMinimized = false;
+  for (const id of ids) {
+    if (isUnrestored(id)) continue;
+    const win = diaWindowById(id, null);
+    if (!win) continue;
+    let minimized;
+    // A window that cannot say has closed since the list was read.
+    try { minimized = Boolean(win.minimized()); } catch (_) { continue; }
+    if (minimized) { sawMinimized = true; continue; }
+    target = win; targetId = id;
+    break;
+  }
+  if (!target) return stop(sawMinimized ? "previous_minimized" : "previous_missing");
+  ${jxaReadDiaWasFrontmost()}
+  if (diaWasFrontmost !== true) return stop("app_not_frontmost", null);
   let focused = false;
-  try { prev.activeTab().focus(); focused = true; } catch (_) {}
-  if (!focused) { try { prev.activeProfile().focus(); focused = true; } catch (_) {} }
-  if (!focused) return skip("focus_failed");
+  try { target.activeTab().focus(); focused = true; } catch (_) {}
+  if (!focused) { try { target.activeProfile().focus(); focused = true; } catch (_) {} }
+  if (!focused) return stop("focus_failed");
   // AppKit can commit the new order a moment after focus() returns.
   let afterFront = frontId(Dia.windows.id().map(String));
-  for (let attempt = 0; attempt < ${FOCUS_RAISE_ATTEMPTS} && afterFront !== previousId; attempt++) {
+  for (let attempt = 0; attempt < ${FOCUS_RAISE_ATTEMPTS} && afterFront !== targetId; attempt++) {
     if (typeof delay === "function") delay(${FOCUS_RAISE_SETTLE_S});
     afterFront = frontId(Dia.windows.id().map(String));
   }
-  const restored = afterFront === previousId;
-  return { restored, reason: restored ? null : "not_raised", frontWindowId: afterFront };
+  if (afterFront !== targetId) return stop("not_raised", afterFront);
+  return { restored: true, reason: null, frontWindowId: afterFront, restoredWindowId: targetId };
 }
 JSON.stringify(restoreFront());
 `;
-  return changesInventory(() => run(source, "restore Dia front window", "refocus"));
+  return changesInventory(() => run(source, "restore Dia front window", "refocus", timeoutMs));
 }
 
 function diaTabLookupJxa(wantedExpr) {

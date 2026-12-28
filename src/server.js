@@ -38,7 +38,7 @@ import * as tabsDefaults from "./tabs.js";
 import { redactLeftAddress, redactNavigationHistory, redactTargetAddress, redactValue, safeErrorMessage } from "./redact.js";
 import { loadContextMemory, rememberProfileContexts } from "./context-memory.js";
 import { DETAILS, OWNER_FILTERS, pageBytes, pageReuseMs, shapeProfiles, shapeWindows, wantsFull } from "./listing.js";
-import { createFocusIntent, sharedFocusIntent } from "./focus-intent.js";
+import { createFocusIntent, createFocusRestore, sharedFocusIntent, sharedFocusRestore } from "./focus-intent.js";
 
 export function createBridge({ owner = currentOwner(), runTool = fn => fn(), sharedResources = false, lazySweeps = false, logger = defaultLog, onToolCall = () => {}, gpuBurst, cdp = {}, dia = {}, windows = {}, tabs = {}, memoryStore, readInventory: readInventorySource = defaultReadInventory, creationLog = defaultCreationLog, sweepOptions = {}, resourceOptions = {}, lifecycleOptions = {}, listPageBytes, listPageReuseMs, toolTimeoutMs = Number(process.env.DIA_TOOL_TIMEOUT_MS) || 90_000,
   focusIntent: injectedFocusIntent, server = new McpServer({ name: "pill-dia-mcp", version: VERSION }) } = {}) {
@@ -60,6 +60,9 @@ export function createBridge({ owner = currentOwner(), runTool = fn => fn(), sha
   const focusIntent = injectedFocusIntent || (sweepOptions.dir || !process.env.NODE_TEST_CONTEXT
     ? sharedFocusIntent({ dir: sweepOptions.dir || windowsDefaults.WINDOW_STATE_DIR, alive: sweepOptions.alive || pidAlive })
     : createFocusIntent());
+  const focusRestore = sweepOptions.dir || !process.env.NODE_TEST_CONTEXT
+    ? sharedFocusRestore({ dir: sweepOptions.dir || windowsDefaults.WINDOW_STATE_DIR, alive: sweepOptions.alive || pidAlive })
+    : createFocusRestore();
   // Windows this Mac's bridges closed, so a snapshot from before never lists one as the user's.
   const closedWindows = windowsDefaults.createClosedWindows({ now: sweepOptions.now,
     dir: sweepOptions.dir || (process.env.NODE_TEST_CONTEXT ? null : windowsDefaults.WINDOW_STATE_DIR) });
@@ -493,6 +496,30 @@ async function readFrontmost(read) {
   return app;
 }
 
+// Creates of any bridge that opened, or may have opened, a window over the user's and
+// have not put theirs back. A pending record names no window yet, only the ones before
+// it. A peer's read can turn one into a recovered record before its create marks the
+// window. A create marks before its record goes, so the marks are read after the records.
+const UNRESTORED_RECORD_MAX_AGE_MS = 30_000;
+function unrestoredWindows(windowId) {
+  const now = Date.now(), dir = sweepOptions.dir || windowsDefaults.WINDOW_STATE_DIR;
+  const recent = readRegistry().filter(entry => (entry.pending ? entry.state !== 'abandoned' : entry.recoveredFromPending && !entry.adopted)
+    && now - Date.parse(entry.createdAt) <= UNRESTORED_RECORD_MAX_AGE_MS && entryAlive(entry, { alive: sweepOptions.alive || pidAlive, dir }));
+  return { pendingBeforeSets: recent.filter(entry => entry.pending && Array.isArray(entry.beforeWindowIds) && entry.beforeWindowIds.length).map(entry => entry.beforeWindowIds),
+    skipWindowIds: [...new Set([windowId, ...recent.filter(entry => !entry.pending).map(entry => entry.windowId), ...focusRestore.snapshot()].map(String))] };
+}
+
+async function restoreUserDiaWindow(windowId) {
+  const unrestored = unrestoredWindows(windowId);
+  const outcome = await withinCall(restoreDiaFrontWindow(windowId, unrestored));
+  if (outcome?.reason !== 'agent_not_frontmost' || !outcome.frontWindowId) return outcome;
+  // Another create can open its window after the read above and before the script's.
+  // Giving up then would leave this window for that create to take for the user's.
+  const latest = unrestoredWindows(windowId);
+  if (!diaDefaults.isUnrestoredWindow(String(outcome.frontWindowId), latest.skipWindowIds, latest.pendingBeforeSets)) return outcome;
+  return withinCall(restoreDiaFrontWindow(windowId, latest));
+}
+
 async function keepFocus(fn) {
   let before = null;
   const startedAt = focusIntent.now();
@@ -500,24 +527,34 @@ async function keepFocus(fn) {
   try { before = await readFrontmost('before'); }
   finally { endBefore(); }
   throwIfCancelled();
-  // fn reports a window it opened (never an adopted one) as soon as it exists, so a
-  // failed navigation that keeps the window open is covered too.
-  let windowMeta = null;
-  const onWindowCreated = meta => { windowMeta = meta; };
-  const canRestoreDiaWindow = () => Boolean(isDiaApp(before) && windowMeta?.windowId && windowMeta.previousFrontWindowId
-    && windowMeta.previousFrontWindowId !== windowMeta.windowId && typeof restoreDiaFrontWindow === 'function');
-  // Best effort: only cancellation escapes. The cheap front app read comes first, so a
-  // user who left Dia costs no osascript; the script then checks both windows itself.
-  const restoreDiaWindow = async () => {
+  // fn reports a window it opened as soon as it exists, and waits: the user's Dia window
+  // goes back in front before the slow tab creation and navigation, and whatever becomes
+  // of them. Best effort, so only cancellation escapes.
+  let diaRestoreAttempted = false, diaRestored = false;
+  const onWindowCreated = async ({ windowId }) => {
+    if (diaRestoreAttempted || !isDiaApp(before) || typeof restoreDiaFrontWindow !== 'function') return;
+    diaRestoreAttempted = true;
+    const endAfter = startWindowPhase('focusGuardAfter');
+    let restored = false, reason = 'error';
     markFocusGuardSkipped(null);
-    const after = await readFrontmost('after');
     try {
+      // The cheap front app read comes first: a user who left Dia costs no osascript.
+      const after = await readFrontmost('after');
+      if (!isDiaApp(after)) reason = 'app_not_frontmost';
       // As below: an overlapping dia_tab_focus or dia_profile_focus chose the front window.
-      if (!isDiaApp(after) || focusIntent.covers(startedAt)) return false;
-      throwIfCancelled();
-      const outcome = await withinCall(restoreDiaFrontWindow(windowMeta.previousFrontWindowId, windowMeta.windowId));
-      return Boolean(outcome?.restored);
-    } catch (_) { throwIfCancelled(); return false; }
+      else if (focusIntent.covers(startedAt)) reason = 'focus_intent';
+      else {
+        const outcome = await restoreUserDiaWindow(windowId);
+        restored = outcome?.restored === true;
+        reason = restored ? null : outcome?.reason ?? 'error';
+      }
+    } catch (_) { throwIfCancelled(); }
+    finally {
+      diaRestored = restored;
+      endAfter();
+      // Most skips are the guard working, not failures.
+      emit('windows', 'window.focus_restore', { kind: 'event', ok: restored, ids: { windowId }, props: { restored, reason } });
+    }
   };
   // Only a non-Dia front app can lose focus to Dia. The settle gives a steal by the
   // native tab creation time to show before the after-read, so it starts when fn
@@ -543,12 +580,11 @@ async function keepFocus(fn) {
   try {
     result = await fn(startAfterCheck, onWindowCreated);
     throwIfCancelled();
-    let restored = false;
+    let restored = diaRestored;
     const endAfter = startWindowPhase('focusGuardAfter');
     try {
       if (!before) markFocusGuardSkipped('before_unavailable');
-      else if (canRestoreDiaWindow()) restored = await restoreDiaWindow();
-      else if (isDiaApp(before)) markFocusGuardSkipped('dia_frontmost');
+      else if (isDiaApp(before)) { if (!diaRestoreAttempted) markFocusGuardSkipped('dia_frontmost'); }
       else {
         startAfterCheck();
         restored = await afterCheck;
@@ -560,12 +596,6 @@ async function keepFocus(fn) {
     // A check that already started finishes (and restores at most once) before
     // cleanup, so a failed create never leaves Dia in front.
     if (afterCheck) await afterCheck.catch(() => {});
-    // A failed navigation keeps its agent window open, so the user's still goes back on top.
-    if (error instanceof tabsDefaults.TabNavigationError && canRestoreDiaWindow()) {
-      const endAfter = startWindowPhase('focusGuardAfter');
-      try { await restoreDiaWindow(); }
-      finally { endAfter(); }
-    }
     markFocusGuardSkipped('create_failed');
     if (error instanceof tabsDefaults.TabNavigationError || !result?.window) throw error;
     try { await result.window.creation.close(); }
@@ -576,7 +606,7 @@ async function keepFocus(fn) {
 
 const createAgentWindow = createAgentWindowFactory({ readInventory, readRegistry, sweepAgentWindows: options => inventoryCall.getStore()?.tool === "dia_tab_recreate" ? Promise.resolve({ closed: [], changed: false, complete: true }) : sweeper.prepareCreate({ inventory: options.windows }),
   closeDiaWindow, createWindowTarget, closeTarget, getBrowserTargets, getWindowForTarget, resolvePendingWindows, registerWindow, registerPendingWindow, unregisterPendingWindow, unregisterWindow, requestWindowClose,
-  findSeedWindows, observeTargets: cdp.observeWindowTargets || (cdp.createWindowTarget ? undefined : cdpDefaults.observeWindowTargets) });
+  markUnrestored: focusRestore.mark, findSeedWindows, observeTargets: cdp.observeWindowTargets || (cdp.createWindowTarget ? undefined : cdpDefaults.observeWindowTargets) });
 
 // Records a tab this call just created in an agent window. The create itself proves
 // where the tab is, so this needs no native inventory read.
@@ -589,10 +619,14 @@ async function recordCreatedTab(windowId, profileName, { tabId, targetId }) {
 async function createAgentTab({ profileName, url, label, keepOpen, excludeWindowIds, initialInventory, onNativeCreated, onWindowCreated }) {
   // newWindow is a dia_tab_create phase only; dia_window_create times these steps itself.
   const window = await windowPhase('newWindow', () => createAgentWindow({ profileName, label, keepOpen, excludeWindowIds, initialInventory }));
-  if (!window.adopted) onWindowCreated?.({ windowId: window.windowId, previousFrontWindowId: window.previousFrontWindowId });
   let succeeded = false;
   try {
     throwIfCancelled();
+    // Not adopted: a peer can recover, and this call adopt, a window this call opened.
+    if (window.opened) {
+      try { await onWindowCreated?.({ windowId: window.windowId }); }
+      finally { window.releaseUnrestored?.(); }
+    }
     window.creation.resource.profileTabStarted = true;
     const tab = await createMappedTab(profileName, url, { windowId: window.windowId, newWindow: !window.adopted, onNativeCreated, create: (profile, seed) => { assertWindowNotClosing(window.windowId, readRegistry()); return createDiaTab(profile, seed, window.windowId); } });
     throwIfCancelled();
@@ -609,6 +643,7 @@ async function createAgentTab({ profileName, url, label, keepOpen, excludeWindow
     catch (_) { throw new Error(`${error.message}; agent window cleanup failed (windowId=${window.windowId}, seedTargetId=${window.seedTargetId}, seed=${window.creation.resource.identity.seed}); recorded as an agent window; do not repeat window creation blindly`, { cause: error }); }
     throw new Error(`${error.message}; agent window closed`, { cause: error });
   } finally {
+    window.releaseUnrestored?.();
     if (!window.adopted || succeeded) {
       const endSeed = startWindowPhase('seedClose');
       try { await window.closeSeed().catch(() => {}); }
