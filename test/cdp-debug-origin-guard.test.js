@@ -90,6 +90,16 @@ test('the inspect page is refused whatever the endpoint is', () => {
   for (const endpoint of ['http://debug.example:9555', 'http://127.0.0.1:1', 'not a url']) for (const url of INSPECT) assert.match(refusedNavigationUrlError(url, { endpoint }).message, INSPECT_PAGE, JSON.stringify(url));
 });
 
+test('trailing dots of a host do not count, and a host of many dots is checked in linear time', () => {
+  const dots = '.'.repeat(200_000);
+  for (const [url, pattern] of [[`http://${dots}x/`, null], [`chrome://${dots}x/`, null], [`http://x${dots}/`, null], [`http://${dots}/`, null],
+    [`http://localhost${dots}:${P}/`, ENDPOINT], [`http://${dots}localhost${dots}:${P}/`, ENDPOINT], [`chrome://inspect${dots}/`, INSPECT_PAGE]]) {
+    const started = performance.now(), error = refusedNavigationUrlError(url), label = `${url.slice(0, 20)}…${url.slice(-20)}`;
+    assert.ok(performance.now() - started < 500, `${label}: not quadratic`);
+    if (pattern) assert.match(error?.message ?? '', pattern, label); else assert.equal(error, null, label);
+  }
+});
+
 test('view-source: is followed to a fixed depth, then refused, at any length', () => {
   const nest = (depth, url) => 'view-source:'.repeat(depth) + url;
   for (const depth of [1, 8]) { assert.match(refusedNavigationUrlError(nest(depth, DEBUG[0])).message, ENDPOINT); assert.equal(refusedNavigationUrlError(nest(depth, 'https://example.com/')), null); }

@@ -25,13 +25,13 @@ for (const [domain, hint, names] of [
   ['Tracing', TRACING, ['start', 'end', 'clone', 'flush', 'getCategories', 'getTrackEventDescriptor', 'recordClockSyncMarker', 'requestMemoryDump', 'futureCommand']],
   ['SystemInfo', SYSTEM, ['getInfo', 'getProcessInfo', 'getFeatureState', 'futureCommand']],
   ['Memory', PRESSURE, ['simulatePressureNotification', 'setPressureNotificationsSuppressed']], ['Memory', /profiles the browser process.*Memory\.getAllTimeSamplingProfile/, ['getBrowserSamplingProfile']],
-  ['Memory', /leaves the tab unresponsive.*Memory\.getDOMCounters/, ['prepareForLeakDetection']],
+  ['Memory', /crashes the tab.*Memory\.getDOMCounters\./, ['prepareForLeakDetection', 'getDOMCountersForLeakDetection']],
   ['Tethering', /opens network ports on this Mac/, ['bind', 'unbind', 'futureCommand']],
   ['PWA', /web apps on this Mac.*Open the app's address with dia_tab_create/, ['getOsAppState', 'install', 'uninstall', 'launch', 'launchFilesInApp', 'openCurrentPageInApp', 'changeAppUserSettings', 'futureCommand']]
 ]) for (const name of names) REFUSED.set(`${domain}.${name}`, hint);
 // Chromium 159 and 161 keep these in the tab's own page or profile.
 const ISOLATED = ['Memory.getDOMCounters', 'Memory.startSampling', 'Memory.stopSampling', 'Memory.getSamplingProfile', 'Memory.getAllTimeSamplingProfile', 'Memory.forciblyPurgeJavaScriptMemory',
-  'ServiceWorker.enable', 'ServiceWorker.unregister', 'ServiceWorker.stopAllWorkers', 'Performance.getMetrics', 'HeapProfiler.collectGarbage', 'Tracings.start', 'PWAs.install', 'Tetherings.bind', 'Memory.getDOMCountersForLeakDetection'];
+  'ServiceWorker.enable', 'ServiceWorker.unregister', 'ServiceWorker.stopAllWorkers', 'Performance.getMetrics', 'HeapProfiler.collectGarbage', 'Tracings.start', 'PWAs.install', 'Tetherings.bind'];
 const MALFORMED = [undefined, null, String(OWN), OWN + 0.5, NaN, Infinity, -Infinity, 2 ** 53, true, false, [OWN], { windowId: OWN }, ''];
 const PROFILES = ['Alpha', 'Navigation', 'Modal Labs', 'WebSocket', 'tab not found', 'deadline', 'ECONNREFUSED', 'fetch failed', 'Unable to open'];
 const refusal = error => error?.tag === 'cdp_method_refused' && error.errorClass === 'cdp_method_refused';

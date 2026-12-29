@@ -351,8 +351,8 @@ const refusedCdpError = (method, message) => Object.assign(new Error(`dia_cdp re
 // So is Tracing.*: a tab's trace holds the addresses and titles of other profiles' tabs, and
 // Chromium runs one trace at a time, so it also blocks this server's own GPU capture.
 // SystemInfo.* and most of the listed Memory.* commands read or change what every profile
-// shares, Tethering.* and PWA.* what the whole Mac does. Memory.prepareForLeakDetection
-// leaves the tab itself unresponsive.
+// shares, Tethering.* and PWA.* what the whole Mac does. The two leak
+// detection commands of Memory.* crash the tab itself.
 const PROFILE_COOKIE_METHODS = new Set(['Storage.getCookies', 'Storage.setCookies', 'Storage.clearCookies']);
 const TARGET_HINTS = new Map([
   ['Target.createTarget', 'Chromium can open the new tab in the last used profile instead of the selected tab\'s, and newer versions reject browserContextId here. Use dia_tab_create or dia_window_create.'],
@@ -366,9 +366,10 @@ const SYSTEM_INFO_HINT = 'it describes the browser and this Mac, not the selecte
 const TETHERING_HINT = 'it opens network ports on this Mac, outside the selected tab. Run a local server or tunnel outside Dia instead.';
 const PWA_HINT = 'it installs, opens or removes web apps on this Mac, outside the selected tab. Open the app\'s address with dia_tab_create or dia_window_create instead.';
 const PRESSURE_HINT = 'it applies to processes every profile shares. Use HeapProfiler.collectGarbage to free the selected page\'s memory.';
+const LEAK_DETECTION_HINT = 'it crashes the tab. To look for leaks, use HeapProfiler.collectGarbage and then Memory.getDOMCounters.';
 const REFUSED_MEMORY_HINTS = new Map([
   ['Memory.simulatePressureNotification', PRESSURE_HINT], ['Memory.setPressureNotificationsSuppressed', PRESSURE_HINT],
-  ['Memory.prepareForLeakDetection', 'it leaves the tab unresponsive. To look for leaks, use HeapProfiler.collectGarbage and then Memory.getDOMCounters.'],
+  ['Memory.prepareForLeakDetection', LEAK_DETECTION_HINT], ['Memory.getDOMCountersForLeakDetection', LEAK_DETECTION_HINT],
   ['Memory.getBrowserSamplingProfile', 'it profiles the browser process every profile shares. Use Memory.getAllTimeSamplingProfile for the selected page.']
 ]);
 export function refusedCdpMethodError(method) {
@@ -465,7 +466,10 @@ export function mismatchedCdpWindowError(method, params, ownWindow, { profileNam
 const LOOPBACK_HOST = /^(?:127(?:\.\d+){3}|0\.0\.0\.0|(?:.+\.)?localhost|\[::1?\]|\[::ffff:(?:7f[0-9a-f]{2}:[0-9a-f]{1,4}|0:0)\])$/;
 const VIEW_SOURCE_DEPTH = 8; // Chromium shows a blank page from the second level on.
 function hostAndPort(url) {
-  return { host: url.hostname.toLowerCase().replace(/\.+$/, ''), port: Number(url.port) || (['https:', 'wss:'].includes(url.protocol) ? 443 : 80) };
+  const host = url.hostname.toLowerCase();
+  let end = host.length;
+  while (end > 0 && host.charCodeAt(end - 1) === 46) end--; // Trailing dots. /\.+$/ is quadratic on a host with many others.
+  return { host: host.slice(0, end), port: Number(url.port) || (['https:', 'wss:'].includes(url.protocol) ? 443 : 80) };
 }
 export function refusedNavigationUrlError(url, { endpoint = DEFAULT_CDP_ENDPOINT, tool = 'dia_navigate' } = {}) {
   if (typeof url !== 'string') return null;
