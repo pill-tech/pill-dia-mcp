@@ -120,7 +120,9 @@ test('older memory yields to newer shared data and remains usable after a corrup
 
 test('per-process write throttling keeps memory fresh and admits writes at 5s', async t => {
   const f = fixture(t); let error;
-  const read = f.reader({ read: async () => { if (error) throw error; return inventory; } });
+  // No read guard: it is let go a turn after its read, so back-to-back reads can queue
+  // behind their own last one, and a queued read lifts the throttle.
+  const read = f.reader({ readGuardFile: null, read: async () => { if (error) throw error; return inventory; } });
   await read(); const first = fs.statSync(f.file).ino;
   for (let at = 10001; at < 15000; at += 100) { f.at(at); await read(); }
   assert.equal(fs.statSync(f.file).ino, first); assert.equal(loadInventorySnapshot(f.file).readAt, 10000);
