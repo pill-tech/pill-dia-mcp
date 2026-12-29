@@ -33,6 +33,27 @@ export function inventoryNote(state) {
   return state.inventoryStale ? { inventory: `stale (${Math.round(state.inventoryAgeMs / 1000)}s), ${state.inventoryTimeout ? "AppleScript timed out" : "AppleScript failed"}` } : {};
 }
 
+// Waits for a read several callers share, without letting one caller's cancellation end
+// it for the others: abandon runs once the last one has left. owner: whether this caller
+// answers for the read as its starter does. When the starter leaves, the oldest caller
+// still waiting takes over, so the others can wait for its mapping instead of each
+// reading again.
+async function awaitSharedRead(shared, abandon) {
+  const caller = {}, signal = inventoryCall.getStore()?.signal;
+  const leave = () => {
+    shared.callers.delete(caller);
+    if (shared.callers.size) return;
+    abandon();
+    shared.controller.abort(signal.reason);
+  };
+  shared.callers.add(caller);
+  signal?.addEventListener('abort', leave, { once: true });
+  try {
+    const result = await withinCall(shared.result);
+    return { result, owner: shared.callers.values().next().value === caller };
+  } finally { signal?.removeEventListener('abort', leave); }
+}
+
 export function createInventoryReader({ read = getDiaInventory, now = Date.now, wait = delay, log = logInventory,
   staleMs = Number(process.env.DIA_INVENTORY_STALE_MS) || 1_800_000,
   hotMs = Number(process.env.DIA_INVENTORY_HOT_MS ?? 2000), file = inventorySnapshotFile(), timeoutFile = inventoryTimeoutFile(file),
@@ -229,24 +250,7 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
       shared.result.catch(() => {}); // Callers that left no longer handle it.
       return shared;
     };
-    // owner: whether this caller answers for the read as its starter does. When the
-    // starter leaves, the oldest caller still waiting takes over, so the others can
-    // wait for its mapping instead of each reading again.
-    const awaitShared = async shared => {
-      const caller = {}, signal = call?.signal;
-      const leave = () => {
-        shared.callers.delete(caller);
-        if (shared.callers.size) return;
-        if (inFlight === shared) inFlight = undefined;
-        shared.controller.abort(signal.reason);
-      };
-      shared.callers.add(caller);
-      signal?.addEventListener('abort', leave, { once: true });
-      try {
-        const result = await withinCall(shared.result);
-        return { result, owner: shared.callers.values().next().value === caller };
-      } finally { signal?.removeEventListener('abort', leave); }
-    };
+    const awaitShared = shared => awaitSharedRead(shared, () => { if (inFlight === shared) inFlight = undefined; });
     const attempt = async () => {
       // When the native read this attempt waits on began: its own, or the joined one's.
       let timing = { started: now() };
@@ -368,6 +372,13 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
     const at = now();
     return { inventory: lastFresh.inventory, inventoryAgeMs: at - lastFresh.readAt, readAt: lastFresh.readAt, inventoryEpoch: lastFreshEpoch };
   };
+  // The last-good snapshot a timed-out read would fall back to, without asking Dia. It may
+  // be another process's, so it is stale evidence only and carries no epoch then.
+  readInventory.staleSnapshot = () => {
+    const { reason, source, ageMs } = usableSnapshot();
+    return reason ? undefined : { inventory: lastGood.inventory, readAt: lastGood.readAt, inventoryAgeMs: ageMs, source,
+      ...(source === 'memory' ? { inventoryEpoch: lastGoodEpoch } : {}) };
+  };
   // A window this process closed must not come back from anything it read before.
   readInventory.forgetWindow = async windowId => {
     const gone = id => id === windowId;
@@ -406,8 +417,122 @@ function snapshotAgeForTab(snapshot, binding) {
   return readAt + inventoryAgeMs - createdAt;
 }
 
+// Whether a began after b, or finished later when no window or tab changed in between.
+const isNewerSnapshot = (a, b) => (a.inventoryEpoch ?? -1) !== (b.inventoryEpoch ?? -1)
+  ? (a.inventoryEpoch ?? -1) > (b.inventoryEpoch ?? -1) : a.readAt > b.readAt;
+
+// This process's own native reads of single windows, by window id. They answer for the
+// tabs of that window only: they never reach the last-good snapshot or its file, and
+// nothing another process read ever gets in here. read(windowId) asks Dia for one window;
+// fresh() and stale() are the full reader's freshSnapshot and staleSnapshot.
+export function createWindowSnapshots({ read, fresh = () => undefined, stale = () => undefined, now = Date.now, log = logInventory,
+  staleMs = Number(process.env.DIA_INVENTORY_STALE_MS) || 1_800_000,
+  timeoutCooldownMs = Number(process.env.DIA_INVENTORY_TIMEOUT_COOLDOWN_MS ?? 15_000) }) {
+  const snapshots = new Map(), inFlight = new Map();
+  // timedOut: when a window read here last timed out with no native read succeeding since
+  // it began, and the epoch then. Until the cooldown ends, another would only block for
+  // the whole osascript deadline again.
+  let timedOut, lastAnswerAt;
+  const answered = () => { timedOut = undefined; lastAnswerAt = now(); };
+  const forget = windowId => { snapshots.delete(windowId); };
+  // A full read this process made since supersedes the window's own one, also when it
+  // went around prune (a sweep's, or another session's of this process).
+  const own = windowId => {
+    const snapshot = snapshots.get(windowId), full = snapshot && fresh();
+    if (full && !isNewerSnapshot(snapshot, full)) { forget(windowId); return undefined; }
+    return snapshot;
+  };
+  // inventoryEpoch: the epoch as the read began.
+  const record = ({ window, readAt, inventoryEpoch }) => {
+    const kept = snapshots.get(window.id), snapshot = { inventory: [window], readAt, inventoryEpoch };
+    if (!kept || !isNewerSnapshot(kept, snapshot)) snapshots.set(window.id, snapshot);
+  };
+  const cooling = () => {
+    if (!timedOut) return false;
+    const age = now() - timedOut.at;
+    if (Number.isFinite(timeoutCooldownMs) && age >= 0 && age < timeoutCooldownMs && timedOut.epoch === inventoryEpoch() &&
+      // A newer snapshot, this process's or another's, proves that Dia answers again.
+      ![fresh(), stale()].some(snapshot => snapshot?.readAt > timedOut.at)) return true;
+    timedOut = undefined;
+    return false;
+  };
+  const start = windowId => {
+    const controller = new AbortController(), started = now(), epoch = inventoryEpoch();
+    const shared = { epoch, started, controller, callers: new Set() };
+    inFlight.set(windowId, shared);
+    shared.result = inventoryCall.run({ ...inventoryCall.getStore(), signal: controller.signal }, async () => {
+      try {
+        const [window] = await read(windowId);
+        answered();
+        return { window, readAt: now(), inventoryEpoch: epoch };
+      } catch (error) {
+        if (isScriptTimeout(error) && !(lastAnswerAt > started)) timedOut = { at: now(), epoch: inventoryEpoch() };
+        throw error;
+      } finally { if (inFlight.get(windowId) === shared) inFlight.delete(windowId); }
+    });
+    shared.result.catch(() => {}); // Callers that left no longer handle it.
+    return shared;
+  };
+  return {
+    answered, forget, record,
+    // The newest of this process's own fresh snapshots that can hold this window.
+    newest(windowId) {
+      const snapshot = own(windowId);
+      return snapshot ? { ...snapshot, inventoryAgeMs: now() - snapshot.readAt } : fresh();
+    },
+    // After a full native read whose epoch was `epoch` or later when it began.
+    prune(inventory, epoch) {
+      answered();
+      const listed = new Set(inventory.map(window => window.id));
+      for (const [windowId, snapshot] of snapshots) if (snapshot.inventoryEpoch <= epoch || !listed.has(windowId)) forget(windowId);
+    },
+    // One native read of the window, shared by parallel callers unless a window or tab
+    // changed since it began. { timeout: true } when Dia did not answer, now or (cooldown)
+    // moments ago; null when the read failed in any other way.
+    async refresh(windowId) {
+      throwIfCancelled();
+      if (cooling()) return { timeout: true, cooldown: true, durationMs: 0 };
+      let shared = inFlight.get(windowId);
+      if (shared?.epoch !== inventoryEpoch()) shared = start(windowId);
+      try { return (await awaitSharedRead(shared, () => { if (inFlight.get(windowId) === shared) inFlight.delete(windowId); })).result; }
+      catch (error) {
+        throwIfCancelled();
+        return isScriptTimeout(error) ? { timeout: true, durationMs: now() - shared.started } : null;
+      }
+    },
+    // A refresh the caller has verified, as tabTarget's reused inventory.
+    accept(result) {
+      record(result);
+      const call = inventoryCall.getStore();
+      if (call?.stale) call.stale = null;
+      return { inventory: [result.window], readAt: result.readAt, inventoryEpoch: result.inventoryEpoch, inventoryAgeMs: 0, inventoryStale: false, inventoryReused: true };
+    },
+    // What a refresh that timed out answers for this bound tab, or null when nothing read
+    // earlier shows it in its window. Only that window's row: the rest proves nothing here.
+    fallback({ cooldown = false, durationMs }, { windowId, tabId, binding }) {
+      const kept = own(windowId);
+      for (const snapshot of [kept && { ...kept, source: 'memory' }, stale()]) {
+        const window = snapshot?.inventory.find(window => window.id === windowId);
+        if (!window) continue;
+        const { source, readAt, inventoryEpoch } = snapshot, ageMs = now() - readAt;
+        const row = { inventory: [window], readAt, ...(inventoryEpoch === undefined ? {} : { inventoryEpoch }) };
+        if (ageMs < 0 || ageMs >= staleMs || !snapshotCoversTab(row, tabId, binding)) continue;
+        log({ durationMs, event: 'timeout', recovered: true, recovery: cooldown ? 'stale_cooldown' : 'stale', source, ageMs });
+        const answer = { ...row, inventoryAgeMs: ageMs, inventoryStale: true, inventoryTimeout: true, inventoryReused: true };
+        const call = inventoryCall.getStore();
+        if (call) call.stale = answer;
+        return answer;
+      }
+      return null;
+    }
+  };
+}
+
+// freshSnapshot(binding): this process's newest fresh native snapshot for the bound tab.
+// readOwnWindowSnapshot({ windowId, profileName, tabId, binding }): reads only the bound
+// tab's window, or answers null when that cannot decide and the full inventory must.
 export function createMappedStateReader({ inventory = readInventory, targets = getBrowserTargets, bindings = tabBindings, prune = pruneTabBindings, observe = () => {}, memoryStore, history = createTabHistory(),
-  freshSnapshot = () => inventory.freshSnapshot?.(),
+  freshSnapshot = () => inventory.freshSnapshot?.(), readOwnWindowSnapshot,
   reuseMs = Number(process.env.DIA_EVALUATE_INVENTORY_REUSE_MS ?? 60_000) } = {}) {
   // lastMappedInventory: the native inventory lastMapped was proved from.
   let lastMapped, lastMappedInventory;
@@ -554,7 +679,7 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
         else if (!binding) reason = 'no_binding';
         else if (binding.profileName !== profileName || (targetId && targetId !== binding.targetId)) reason = 'mismatch';
         else {
-          const snapshot = freshSnapshot();
+          const snapshot = freshSnapshot(binding);
           if (snapshot) {
             const inventoryAgeMs = snapshotAgeForTab(snapshot, binding);
             if (!Number.isFinite(inventoryAgeMs) || inventoryAgeMs < 0 || inventoryAgeMs > reuseMs) reason = 'too_old';
@@ -567,6 +692,13 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
           }
         }
         recordEvaluateInventoryReuse(reason, reusedInventory?.inventoryAgeMs);
+        if (readOwnWindowSnapshot && ['fresh', 'too_old', 'not_in_snapshot'].includes(reason) && !options.askDespiteSibling &&
+          typeof binding.windowId === 'string' && binding.windowId) {
+          // Copied before the read, so a binding that changes meanwhile is re-checked below.
+          const selected = { ...binding };
+          reusedInventory = await readOwnWindowSnapshot({ windowId: selected.windowId, profileName, tabId: boundTabId, binding: selected }) || undefined;
+          if (reusedInventory) reusedBinding = selected;
+        }
       }
       // A bound page lookup proves its selected target below, without refreshing
       // unrelated cached rows that might predate this tab's creation.

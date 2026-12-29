@@ -24,8 +24,8 @@ import { recoverPendingCreation, pendingRecordId } from './pending-creation.js';
 import { matchAgentSeed } from './window-match.js';
 import { readScriptActivity } from './osascript-inflight.js';
 import { completeInventory, recentlyGone } from './gone-windows.js';
-import { inventoryCall, inventoryNote, isCachedInventory, isPreparedInventory, readInventory as defaultReadInventory, createMappedStateReader } from "./inventory.js";
-import { isScriptTimeout, throwIfCancelled, withinCall } from "./inventory-context.js";
+import { inventoryCall, inventoryNote, isCachedInventory, isPreparedInventory, readInventory as defaultReadInventory, createMappedStateReader, createWindowSnapshots } from "./inventory.js";
+import { inventoryEpoch, isScriptTimeout, throwIfCancelled, withinCall } from "./inventory-context.js";
 import { randomUUID } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -68,13 +68,16 @@ export function createBridge({ owner = currentOwner(), runTool = fn => fn(), sha
     dir: sweepOptions.dir || (process.env.NODE_TEST_CONTEXT ? null : windowsDefaults.WINDOW_STATE_DIR) });
   const classifyWindows = (inventory, registry, options) => classifyWith(inventory, registry, { closedWindows: closedWindows.active(), ...options });
   const mainWindowId = (inventory, registry, options) => mainWindowWith(inventory, registry, { closedWindows: closedWindows.active(), ...options });
-  const recordClosed = entry => { try { closedWindows.record(entry); } catch { /* Best effort: the close itself succeeded. */ } };
+  const recordClosed = entry => { ownWindowSnapshots.forget(entry.windowId); try { closedWindows.record(entry); } catch { /* Best effort: the close itself succeeded. */ } };
   const { createMappedTab: mapTab, pruneTabBindings, tabBindings } = { ...tabsDefaults, ...(owner.sessionId ? { tabBindings: new Map() } : {}), ...tabs };
   const tabHistory = createTabHistory();
   // The narrow create lookup talks to the same Dia as the default inventory reader;
   // a bridge with an injected reader keeps the full-read poll unless it injects this too.
   const findSeedWindows = dia.findDiaSeedWindows || (readInventorySource === defaultReadInventory ? diaDefaults.findDiaSeedWindows : undefined);
   const getWindowInventory = dia.getDiaWindowInventory || (readInventorySource === defaultReadInventory ? diaDefaults.getDiaWindowInventory : undefined);
+  const OWN_WINDOW_READ_MS = Math.min(10_000, diaDefaults.OSASCRIPT_TIMEOUT_MS);
+  const ownWindowSnapshots = createWindowSnapshots({ read: windowId => getWindowInventory(windowId, { timeoutMs: OWN_WINDOW_READ_MS }),
+    fresh: () => readInventorySource.freshSnapshot?.(), stale: () => readInventorySource.staleSnapshot?.() });
   // Real osascript only for a bridge on the real Dia: one with an injected reader or
   // front app restores no Dia window unless it injects this too.
   const restoreDiaFrontWindow = dia.restoreDiaFrontWindow !== undefined ? dia.restoreDiaFrontWindow
@@ -100,14 +103,20 @@ export function createBridge({ owner = currentOwner(), runTool = fn => fn(), sha
     }
     return null;
   }
+  const readFullInventory = async options => {
+    const epoch = inventoryEpoch();
+    const state = await evaluatePhase('inventoryWait', () => readInventorySource(options));
+    if (!isCachedInventory(state)) ownWindowSnapshots.prune(state.inventory, epoch);
+    return state;
+  };
   const readInventory = async options => {
-    let state = await evaluatePhase('inventoryWait', () => readInventorySource(options));
+    let state = await readFullInventory(options);
     if (inventoryCall.getStore()?.tool === 'dia_tab_recreate') return state;
     const creating = inventoryCall.getStore()?.tool === 'dia_window_create';
     // A startup sweep that changed nothing validated this very read: keep it.
     if (await sweeper.inventoryRead(state, { reuseUnchanged: true })) {
       if (creating) countWindowInventoryRead();
-      state = await evaluatePhase('inventoryWait', () => readInventorySource({ ...options, allowStale: false, retry: true }));
+      state = await readFullInventory({ ...options, allowStale: false, retry: true });
     }
     if (!isCachedInventory(state)) await lifecycle.inventory(state.inventory);
     logInventory = state.inventory;
@@ -305,7 +314,7 @@ async function readActiveProfile(windowId) {
   }
 }
 
-const { readMappedState, tabTarget: resolveTabTarget } = createMappedStateReader({ inventory: readInventory, freshSnapshot: () => readInventorySource.freshSnapshot?.(), targets: getBrowserTargets, bindings: tabBindings, history: tabHistory, prune: pruneTabBindings, memoryStore, observe: inventory => tabsDefaults.observeTabTakeovers(inventory, readRegistry(), tabBindings) });
+const { readMappedState, tabTarget: resolveTabTarget } = createMappedStateReader({ inventory: readInventory, freshSnapshot: ({ windowId }) => ownWindowSnapshots.newest(windowId), readOwnWindowSnapshot: getWindowInventory && readOwnWindowSnapshot, targets: getBrowserTargets, bindings: tabBindings, history: tabHistory, prune: pruneTabBindings, memoryStore, observe: inventory => tabsDefaults.observeTabTakeovers(inventory, readRegistry(), tabBindings) });
 
 // A window made for this tab after the snapshot was read, as the snapshot would list
 // it: only while the registry still holds it as this session's own live window.
@@ -848,6 +857,7 @@ async function forgetClosed(entry, registered = true) {
 async function readOwnWindow(windowId, { timeoutMs, rethrow = () => false } = {}) {
   try {
     const [window] = await windowPhase('inventoryWait', () => withinCall(getWindowInventory(windowId, { timeoutMs })));
+    ownWindowSnapshots.answered();
     return window?.id === windowId ? window : null;
   } catch (error) {
     throwIfCancelled();
@@ -856,27 +866,60 @@ async function readOwnWindow(windowId, { timeoutMs, rethrow = () => false } = {}
   }
 }
 
+// A record of this session's own window that nothing is creating, closing or freezing.
+const isSettledOwnWindow = (entry, profileName) => Boolean(entry && !entry.pending && !entry.closing && !entry.closeRequested && !entry.recoveredFromPending && !entry.frozen &&
+  entry.profileName === profileName && ownerMatches(entry, owner));
+
 // This session's agent window for a new tab, when the registry alone can name it and one
 // small read confirms it. Anything unsettled (a pending or recovered creation, a close, a
 // frozen window, whose wake needs the full inventory) is left to the full path.
-const OWN_WINDOW_READ_MS = Math.min(10_000, diaDefaults.OSASCRIPT_TIMEOUT_MS);
 async function ownWindowForTab(profileName, windowId) {
   if (!getWindowInventory) return null;
   const registry = readRegistry();
-  const usable = entry => entry && !entry.pending && !entry.closing && !entry.closeRequested && !entry.recoveredFromPending && !entry.frozen &&
-    entry.profileName === profileName && ownerMatches(entry, owner);
   if (registry.some(row => ownerMatches(row, owner) && row.profileName === profileName && (row.pending || (row.recoveredFromPending && !row.adopted)))) return null;
   const entry = windowId ? registry.find(row => !row.pending && row.windowId === windowId)
     : reusableWindow(profileName, registry.filter(row => !row.pending).map(row => ({ id: row.windowId })), registry);
-  if (!usable(entry)) return null;
+  if (!isSettledOwnWindow(entry, profileName)) return null;
+  const epoch = inventoryEpoch();
   const window = await readOwnWindow(entry.windowId, { timeoutMs: OWN_WINDOW_READ_MS });
+  const readAt = Date.now();
   if (!window || findDiaProfiles([window], profileName).length !== 1) return null;
   const fresh = readRegistry(), current = fresh.find(row => !row.pending && row.windowId === entry.windowId);
-  if (!usable(current) || replacesEntry(current, entry)) return null;
+  if (!isSettledOwnWindow(current, profileName) || replacesEntry(current, entry)) return null;
   const row = classifyWindows([window], fresh)[0];
   if (row.owner !== 'this_session' || row.closing) return null;
   // cached: a freeze that wins the guard here sends the call to the full path to wake it.
-  return await windowPhase('wake', () => touchWindow(entry.windowId, [window], undefined, { cached: true })) === true ? current : null;
+  if (await windowPhase('wake', () => touchWindow(entry.windowId, [window], undefined, { cached: true })) !== true) return null;
+  // Before the tab exists, so the first page calls on it need no read of their own.
+  ownWindowSnapshots.record({ window, readAt, inventoryEpoch: epoch });
+  return current;
+}
+
+// The same small read for a tab this process already bound, once its last snapshot is too
+// old. The registry must name the window as this session's own settled one before and after
+// it, and the read must list the tab there. Null leaves the call to the full inventory.
+async function readOwnWindowSnapshot({ windowId, profileName, tabId, binding }) {
+  // Any other record of the window (a pending or recovered creation) leaves it unsettled.
+  const settledEntry = registry => {
+    const rows = registry.filter(row => row.windowId === windowId);
+    return rows.length === 1 && isSettledOwnWindow(rows[0], profileName) ? rows[0] : null;
+  };
+  const entry = settledEntry(readRegistry());
+  if (!entry) return null;
+  const read = await evaluatePhase('inventoryWait', () => ownWindowSnapshots.refresh(windowId));
+  const registry = readRegistry(), current = settledEntry(registry);
+  if (current && !replacesEntry(current, entry)) {
+    // No full read after a timeout while an earlier one still shows the tab: Dia would
+    // only let that one time out as well.
+    if (read?.timeout) return ownWindowSnapshots.fallback(read, { windowId, tabId, binding });
+    const window = read?.window;
+    if (window?.id === windowId && window.profiles.some(profile => profile.name === profileName && profile.tabs.some(tab => tab.id === tabId))) {
+      const row = classifyWindows([window], registry)[0];
+      if (row.owner === 'this_session' && !row.closing) return ownWindowSnapshots.accept(read);
+    }
+  }
+  ownWindowSnapshots.forget(windowId);
+  return null;
 }
 
 function takeOverPending(entry) {
