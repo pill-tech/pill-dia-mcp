@@ -458,10 +458,11 @@ async function profileListing(read = {}) {
 loggedServer.tool("dia_profiles", "List Dia profiles: by default one compact row per profile (name, CDP context, window and tab counts) plus the active profile and CDP reachability. detail \"full\" adds every window's tabs and CDP target matches, paged with a next cursor. Read-only: it never launches or restarts Dia. When Dia is not in debug mode, profiles still come back, with cdp.reachable false and no context mappings.", { detail: detailParam, cursor: cursorParam, profile: profileFilterParam }, async (args = {}) => safely(async () => shapeProfiles(await profileListing(listingRead(args)), { detail: args.detail, cursor: args.cursor, profile: args.profile, maxBytes: LIST_PAGE_BYTES }), "dia_profiles"));
 
 // An agent window put in front on purpose is one to put back in front from then on, also
-// when its own create failed to put it behind the user's.
+// when its own create failed to put it behind the user's. The focus names the window it
+// raised; windowId is from a read before it, which a moved tab can outdate.
 const focusOnPurpose = (windowId, focus) => focusIntent.run(async () => {
   const result = await focus();
-  if (result?.focused === true) focusRestore.clear(windowId);
+  if (result?.focused === true) focusRestore.clear(result.windowId ?? windowId);
   return result;
 });
 
@@ -635,14 +636,15 @@ async function createAgentTab({ profileName, url, label, keepOpen, excludeWindow
   const window = await windowPhase('newWindow', () => createAgentWindow({ profileName, label, keepOpen, excludeWindowIds, initialInventory }));
   let succeeded = false, restoreFailed = false, closed = false;
   try {
-    throwIfCancelled();
     // Not adopted: a peer can recover, and this call adopt, a window this call opened.
     if (window.opened) {
       // A failed restore leaves this window over the user's: another create must still
-      // not take it for theirs, for a while.
-      try { restoreFailed = (await onWindowCreated?.({ windowId: window.windowId }))?.failed === true; }
+      // not take it for theirs, for a while. A cancelled one throws, and counts as failed.
+      restoreFailed = true;
+      try { throwIfCancelled(); restoreFailed = (await onWindowCreated?.({ windowId: window.windowId }))?.failed === true; }
       finally { window.releaseUnrestored?.(restoreFailed ? { retainMs: FAILED_RESTORE_MARK_TTL_MS } : undefined); }
     }
+    throwIfCancelled();
     window.creation.resource.profileTabStarted = true;
     const tab = await createMappedTab(profileName, url, { windowId: window.windowId, newWindow: !window.adopted, onNativeCreated, create: (profile, seed) => { assertWindowNotClosing(window.windowId, readRegistry()); return createDiaTab(profile, seed, window.windowId); } });
     throwIfCancelled();

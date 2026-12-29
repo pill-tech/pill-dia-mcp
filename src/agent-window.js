@@ -12,6 +12,7 @@ import { matchAgentSeed, seedMatches } from "./window-match.js";
 import { LOOKUP_CONCURRENCY, mapLimit } from "./map-limit.js";
 import { sweepFailureMetadata } from "./sweep-metadata.js";
 import { recoverPendingCreation, pendingRecoveryHint } from './pending-creation.js';
+import { FAILED_RESTORE_MARK_TTL_MS } from './focus-intent.js';
 
 export function createAgentWindowFactory({ readInventory, readRegistry, sweepAgentWindows,
   closeDiaWindow, createWindowTarget, closeTarget, getBrowserTargets, registerWindow, registerPendingWindow, unregisterPendingWindow, unregisterWindow = () => {}, requestWindowClose = () => null, resolvePendingWindows, getWindowForTarget, markUnrestored = () => () => {}, observeTargets = async () => ({ events: [], stop() {} }), findSeedWindows, wait = delay, attempts = Infinity, pollTimeoutMs = 15_000, seedLookupMs = 2000, now = () => performance.now() }) {
@@ -167,6 +168,10 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
           if (error instanceof CdpCommandNotSentError) {
             unregisterPendingWindow(seed);
             creation.resource.identity.ownership = "creation not sent; pending ownership cleared";
+          } else {
+            // Any other failure can have opened a window that nothing identifies now, also
+            // when the caller has long stopped waiting for it.
+            stopIdentifying('creation_result_unknown');
           }
           throw error;
         }
@@ -243,7 +248,8 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
       let matchedCdpWindowId;
       // This window may cover the user's until keepFocus puts theirs back. The pending
       // record says so to other creates until it goes; this mark takes over before that,
-      // and the caller releases it. A create that fails releases it below.
+      // and the caller releases it. A create that fails settles it below: a window it could
+      // not close may still cover the user's, and its record no longer says so.
       let releaseUnrestored, handedOver = false;
       // Every later claim and cleanup record is built from pending, so the
       // anchor recorded here also survives a failed cleanup.
@@ -401,17 +407,17 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
         }
         if (diagnostics.cleanup === "pending_preserved") throw error;
         // A send attempt can have created a window even if the response was lost.
-        // One still waiting for its response is not given up: a late identity cleans it up.
+        // One still waiting for its response is not given up: a late identity cleans it up,
+        // and a late failure gives its record a reason.
         if (!created) {
           diagnostics.cleanup = "pending_preserved";
-          if (creation.resource.status === 'creation failed') stopIdentifying('creation_result_unknown');
           throw new Error(`${error.message}; seed=${seed}; recorded as an agent window (pending); do not repeat window creation blindly`, { cause: error });
         }
         diagnostics.cleanup = "failed";
         try { await creation.close(); diagnostics.cleanup = "closed"; }
         catch (_) { throw new Error(`${error.message}; agent window cleanup failed (seedTargetId=${created.targetId}, seed=${seed}); recorded as an agent window (pending); do not repeat window creation blindly`, { cause: error }); }
         throw new Error(`${error.message}; agent window closed`, { cause: error });
-      } finally { if (!handedOver) releaseUnrestored?.(); tracingFinished = true; trace?.stop(); }
+      } finally { if (!handedOver) releaseUnrestored?.(diagnostics.cleanup === 'closed' ? undefined : { retainMs: FAILED_RESTORE_MARK_TTL_MS }); tracingFinished = true; trace?.stop(); }
     }, { ids, props: diagnostics });
   };
 }

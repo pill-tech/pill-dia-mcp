@@ -255,7 +255,7 @@ function world({ order = ['user'], front = DIA, ...options } = {}) {
 // named step: 'opening' (before the window exists), 'opened' (it does, unidentified),
 // 'frontRead' (before the after-read), 'focus' (a tab focus took effect and has not
 // returned), 'restore', 'tab', 'navigate'.
-function bridge(t, w, { id = 'agent', at = {}, restore, injectRestore = true, navigate = async () => ({}), failTab = false, failClose = false, toolTimeoutMs, hidden = () => false } = {}) {
+function bridge(t, w, { id = 'agent', at = {}, restore, injectRestore = true, navigate = async () => ({}), failTab = false, failClose = false, failSeedClose = false, toolTimeoutMs, hidden = () => false } = {}) {
   const handlers = new Map(), rows = [], events = [], restores = [];
   let reads = 0;
   const step = async name => { events.push(name); await at[name]?.(handlers); };
@@ -268,7 +268,7 @@ function bridge(t, w, { id = 'agent', at = {}, restore, injectRestore = true, na
     dia: {
       frontmostApp: async () => { if (reads++) await step('frontRead'); return w.app; },
       activateApp: async pid => { events.push(`activate ${pid}`); },
-      focusDiaTab: async tabId => { events.push(`focus ${tabId}`); w.dia.raise([...w.tabs].find(([, open]) => open.some(tab => tab.id === tabId))[0]); await at.focus?.(); return { tabId, focused: w.focused ?? true }; },
+      focusDiaTab: async tabId => { events.push(`focus ${tabId}`); const [windowId] = [...w.tabs].find(([, open]) => open.some(tab => tab.id === tabId)); w.dia.raise(windowId); await at.focus?.(); return { tabId, windowId, focused: w.focused ?? true }; },
       ...(injectRestore ? { restoreDiaFrontWindow: restore === null ? null : async (...args) => { await step('restore'); restores.push(args); return restore ? restore() : w.dia.restore(...args); } } : {}),
       closeDiaTab: async () => {},
       closeDiaWindow: async window => { if (failClose) throw new Error('native close failed'); w.close(window); return { confirmedAbsent: true }; },
@@ -284,15 +284,15 @@ function bridge(t, w, { id = 'agent', at = {}, restore, injectRestore = true, na
     cdp: { getVersion: async () => ({}), getBrowserContexts: async () => [], getBrowserTargets: async () => structuredClone(w.targets), getTargets: async () => w.targets,
       getWindowForTarget: async targetId => ({ windowId: chromiumId(w.targets.find(target => target.targetId === targetId).window), bounds: { windowState: 'normal' } }),
       createWindowTarget: async seed => { events.push('open'); await at.opening?.(handlers); w.open(id, seed); await at.opened?.(handlers); return { targetId: `${id}-target` }; },
-      closeTarget: async targetId => { events.push('closeSeed'); w.targets = w.targets.filter(target => target.targetId !== targetId); return { success: true }; },
+      closeTarget: async targetId => { events.push('closeSeed'); if (failSeedClose) throw new Error('seed close failed'); w.targets = w.targets.filter(target => target.targetId !== targetId); return { success: true }; },
       navigateTarget: async (target, url) => { await step('navigate'); w.targets.find(row => row.targetId === target.targetId).url = url; return navigate(); },
       callBrowser: async (_method, { targetId }) => ({ targetInfo: { type: 'page', attached: true, url: w.targets.find(target => target.targetId === targetId).url } }),
       callTarget: async (target, method, params) => method === 'Page.getNavigationHistory' ? { currentIndex: 0, entries: [{ id: 1, url: target.url, transitionType: 'typed' }] }
         : { result: { value: params?.expression === '1' ? 1 : params?.expression === 'document.visibilityState' ? 'visible' : true } } }
   });
   t.after(() => instance.stopSweeps());
-  const call = async (name, args = {}) => {
-    const result = await handlers.get(name)({ profileName: 'Alpha', url: 'https://example.test/', target: 'agent', ...args });
+  const call = async (name, args = {}, extra) => {
+    const result = await handlers.get(name)({ profileName: 'Alpha', url: 'https://example.test/', target: 'agent', ...args }, extra);
     const text = result.content[0].text;
     return { error: result.isError ? text : null, body: result.isError ? null : JSON.parse(text), props: rows.findLast(row => row.name === 'tool.call' && row.props.tool === name)?.props };
   };
@@ -392,6 +392,16 @@ for (const [name, patch] of [['abandoned', { state: 'abandoned' }], ['given up, 
   assert.deepEqual(f.restores[0][1].pendingBeforeSets, []); assert.equal(body.focusRestored, true);
 });
 
+// X failed with its window still open over the user's: marked for a while, so Y's restore
+// goes past it.
+const staysBehind = async (t, w) => {
+  assert.deepEqual(w.dia.order, ['x', 'user']); assert.deepEqual(w.marks(), ['x']);
+  const [{ expiresAt }] = JSON.parse(readFileSync(join(w.dir, `focus-restore-${process.pid}.state`), 'utf8')).windows;
+  assert.ok(expiresAt <= Date.now() + FAILED_RESTORE_MARK_TTL_MS);
+  assert.equal((await bridge(t, w, { id: 'y' }).call('dia_window_create', { profileName: 'Beta' })).body.focusRestored, true);
+  assert.deepEqual(w.dia.order, ['user', 'y', 'x']);
+};
+
 test('a create that gave up on its window leaves the user\'s next window alone', async t => {
   const w = world(), x = bridge(t, w, { id: 'x', at: { opened: () => { w.close('x'); throw new Error('CDP response lost'); } } });
   assert.match((await x.call('dia_window_create', { profileName: 'Beta' })).error, /CDP response lost.*recorded as an agent window \(pending\)/);
@@ -402,11 +412,25 @@ test('a create that gave up on its window leaves the user\'s next window alone',
   assert.deepEqual(w.dia.order, ['user2', 'y', 'user']);
 });
 
-test('a create that fails on another record of its window leaves a pending record with a reason', async t => {
+test('a create that timed out gives its record a reason once Chromium rejects it', async t => {
+  const w = world(), rejected = gate();
+  const x = bridge(t, w, { id: 'x', toolTimeoutMs: 100, at: { opened: async () => { await rejected.promise; w.close('x'); throw new Error('CDP response lost'); } } });
+  const reason = () => w.registry.readRegistry().find(entry => entry.pending).reason;
+  assert.match((await x.call('dia_window_create', { profileName: 'Beta' })).error, /timed out after 100ms/);
+  assert.equal(reason(), null, 'a late answer could still name the window');
+  rejected.open();
+  for (let i = 0; i < 100 && !reason(); i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(reason(), 'creation_result_unknown');
+  w.open('user2', 'https://user2.test/');
+  assert.equal((await bridge(t, w, { id: 'y' }).call('dia_window_create')).body.focusRestored, true);
+  assert.deepEqual(w.dia.order, ['user2', 'y', 'user']);
+});
+
+test('a create that fails on another record of its window leaves a pending record with a reason, and a mark', async t => {
   const w = world(), pending = () => w.registry.readRegistry().find(entry => entry.pending);
   const x = bridge(t, w, { id: 'x', at: { opened: () => { assert.equal(pending().reason, null); w.registry.registerWindow('x', { profileName: 'Alpha', createdAt: '2026-01-01T00:00:00.000Z' }); } } });
   assert.match((await x.call('dia_window_create')).error, /conflicting agent ownership/);
-  assert.equal(pending().reason, 'ownership_conflict'); assert.deepEqual(w.marks(), []);
+  assert.equal(pending().reason, 'ownership_conflict'); await staysBehind(t, w);
 });
 
 test('a create that fails to claim a window its peer recovered leaves a pending record with a reason', async t => {
@@ -415,6 +439,7 @@ test('a create that fails to claim a window its peer recovered leaves a pending 
   const x = bridge(t, { ...w, registry: { ...w.registry, registerWindow } }, { id: 'x', at: { opened: () => peer.call('dia_windows') } });
   assert.match((await x.call('dia_window_create')).error, /registry write failed; recovered agent window preserved/);
   assert.equal(w.registry.readRegistry().find(entry => entry.pending).reason, 'window_already_recovered');
+  assert.deepEqual(w.marks(), ['x']);
 });
 
 test('a window this call opened is restored when a peer recovers it first', async t => {
@@ -522,6 +547,27 @@ for (const failClose of [false, true]) test(`a failed restore and a failed tab l
   assert.deepEqual(w.dia.order, failClose ? ['x', 'user'] : ['user']); assert.deepEqual(w.marks(), failClose ? ['x'] : []);
 });
 
+test('dia_tab_focus clears the mark of the window it raised, not of the one an earlier read put the tab in', async t => {
+  const w = world(), { x } = await failedCreate(t, w, 'not_raised'), live = w.inventory;
+  await bridge(t, w, { id: 'z', restore: async () => skipped('not_raised', 'z') }).call('dia_window_create');
+  assert.deepEqual(w.marks(), ['x', 'z']);
+  const before = live();
+  w.inventory = () => before;
+  w.tabs.get('z').push(w.tabs.get('x').pop());
+  assert.equal((await x.call('dia_tab_focus', { tabId: 'new-x' })).body.windowId, 'z');
+  assert.deepEqual(w.marks(), ['x']);
+});
+
+test('dia_tab_focus clears the mark of a window the read before it missed', async t => {
+  let missed = false;
+  const w = world(), { x } = await failedCreate(t, w, 'not_raised', { hidden: id => missed && id === 'x' });
+  missed = true;
+  assert.equal((await x.call('dia_tab_focus', { tabId: 'new-x' })).error, null);
+  assert.deepEqual(w.marks(), []);
+  await bridge(t, w, { id: 'y' }).call('dia_window_create');
+  assert.deepEqual(w.dia.order, ['x', 'y', 'user']);
+});
+
 test('another app in front keeps the old guard: no Dia window is restored', async t => {
   const w = world({ front: EDITOR }), f = bridge(t, w, { at: { tab: () => w.leave(DIA) } });
   const { body, props } = await f.call('dia_window_create');
@@ -557,6 +603,13 @@ test('a failed identification releases its mark', async t => {
   const f = bridge(t, { ...w, registry: { ...w.registry, registerWindow: (...args) => w.registry.registerWindow(...args) } });
   assert.match((await f.call('dia_window_create')).error, /registry write failed/);
   assert.deepEqual(w.marks(), []); assert.deepEqual(f.restores, []);
+});
+
+test('a failed identification keeps its mark when the window could not be closed', async t => {
+  const w = world(), registerWindow = (id, value) => { if (!value.closing) throw new Error('registry write failed'); return w.registry.registerWindow(id, value); };
+  const x = bridge(t, { ...w, registry: { ...w.registry, registerWindow } }, { id: 'x', failClose: true, failSeedClose: true });
+  assert.match((await x.call('dia_window_create')).error, /registry write failed; agent window cleanup failed/);
+  await staysBehind(t, w);
 });
 
 test('dia_tab_create in a new agent window restores the user\'s Dia window', async t => {
@@ -598,6 +651,27 @@ test('the tool deadline during a restore closes the new window, releases its mar
   assert.match((await f.call('dia_window_create')).error, /timed out after 400ms/);
   for (let i = 0; i < 100 && !w.closed.length; i++) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(f.restores.length, 1); assert.deepEqual(w.closed, ['agent']); assert.deepEqual(w.marks(), []); assert.ok(!f.events.includes('tab'));
+});
+
+test('the tool deadline during a restore keeps the mark of a window that could not be closed', async t => {
+  const w = world(), x = bridge(t, w, { id: 'x', restore: () => new Promise(() => {}), toolTimeoutMs: 400, failClose: true, failSeedClose: true });
+  assert.match((await x.call('dia_window_create')).error, /timed out after 400ms/);
+  const reason = () => w.registry.readRegistry().find(entry => entry.pending)?.reason;
+  for (let i = 0; i < 100 && reason() !== 'cleanup_failed'; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(reason(), 'cleanup_failed');
+  await staysBehind(t, w);
+});
+
+for (const failClose of [false, true]) test(`a create cancelled just before its restore leaves a mark only when the window stays (close ${failClose ? 'fails' : 'works'})`, async t => {
+  const w = world(), cancel = new AbortController();
+  // The last step of the identification, after which the create hands its window over.
+  const unregisterPendingWindow = seed => { w.registry.unregisterPendingWindow(seed); cancel.abort(new Error('cancelled by the client')); };
+  const x = bridge(t, { ...w, registry: { ...w.registry, unregisterPendingWindow } }, { id: 'x', failClose, failSeedClose: failClose });
+  assert.ok((await x.call('dia_window_create', {}, { signal: cancel.signal })).error);
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.deepEqual(x.restores, []); assert.ok(!x.events.includes('tab'));
+  if (failClose) return staysBehind(t, w);
+  assert.deepEqual(w.dia.order, ['user']); assert.deepEqual(w.marks(), []);
 });
 
 for (const [name, options] of [['left out', { injectRestore: false }], ['turned off', { restore: null }]]) test(`a bridge on a fake Dia never falls back to the real restore script: ${name}`, async t => {
