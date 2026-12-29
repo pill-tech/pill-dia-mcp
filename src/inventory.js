@@ -116,7 +116,9 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
   // mappers that need such evidence make one read, not one each.
   // askDespiteSibling skips only another process's cooldown: parallel callers still
   // join one read, and once that times out this process's own cooldown holds.
-  async function readInventory({ allowStale = false, retry = false, pageReuseMs = 0, pageReuseIf, reuse = true, joinProof = false, askDespiteSibling = false, tool = inventoryCall.getStore()?.tool || "unknown" } = {}) {
+  // onRead(inventory) runs as this call's own native read becomes lastFresh, so the
+  // caller knows its rows before any other call can be handed them.
+  async function readInventory({ allowStale = false, retry = false, pageReuseMs = 0, pageReuseIf, reuse = true, joinProof = false, askDespiteSibling = false, onRead, tool = inventoryCall.getStore()?.tool || "unknown" } = {}) {
     const call = inventoryCall.getStore();
     const guarded = Boolean(call?.trackMutation) || Number.isInteger(call?.mutationGuardFd);
     const shareable = allowStale && !retry && !guarded;
@@ -201,6 +203,7 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
         await saveInventorySnapshot(snapshot, file, now);
         throwIfCancelled();
       }
+      onRead?.(inventory);
       if (!lastFresh || epoch >= lastFreshEpoch) {
         lastFresh = freshResult;
         lastFreshEpoch = epoch;
@@ -424,9 +427,11 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
     finally { mapping.end(); }
   }
   // Waits until the read's own mapping has proved it, or no running one can any more.
-  // Rows that an earlier mapping covers wait only for a mapping that may be their own:
-  // a mutation's read is never shared, so it is not one. Only calls with cached rows
-  // wait, and they have left the set, so waits never form a circle or a queue.
+  // Rows that an earlier mapping covers wait only for a mapping that may be their own.
+  // Nobody joins a mutation's read in flight, but once it is done a hot caller can get
+  // its rows. The mutation names them by then (onRead), even if its reader has yet to
+  // return, so one without rows owns none. Only calls with cached rows wait, and they
+  // have left the set, so waits never form a circle or a queue.
   async function awaitProof(inventory) {
     const waiting = new Set(mappings);
     const mayOwn = ({ mutation, rows }) => rows ? rows === inventory : !mutation;
@@ -447,6 +452,7 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
     // (shareable, with fallback) now instead.
     const state = reusedInventory || (isPreparedInventory(preparedInventory) ? preparedInventory
       : await inventory({ allowStale: !mutation, retry, ...(reuse ? {} : { reuse: false, joinProof }), ...(askDespiteSibling ? { askDespiteSibling } : {}),
+        ...(mutation ? { onRead: rows => { mapping.rows = rows; } } : {}),
         ...(!mutation && reuse && pageReuseMs > 0 ? { pageReuseMs, pageReuseIf: result => mappingCovers(result.inventory) } : {}) }));
     const cached = isCachedInventory(state);
     // Inventory can finish before its starter proves the native/CDP identity.
@@ -635,6 +641,11 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
       const candidates = state.targetInfos.filter(target => target.type === "page" &&
         (target.browserContextId || "default") === profile.browserContextId &&
         tab.targetMatches.some(match => match.targetId === target.targetId) && (!targetId || target.targetId === targetId));
+      // No page at all, so no targetId could help: the same error as from a fresh read. A
+      // stale snapshot does not show that much.
+      if (!candidates.length && !targetId && !state.inventoryStale) {
+        throw tabLookupError(`Tab ${tabId} in profile ${profileName} does not resolve to exactly one live CDP page target`, history.failureClass(tabId) || 'target_not_found');
+      }
       if (candidates.length !== 1 || (!targetId && profile.tabs.some(other => other.id !== tabId && other.targetMatches.some(match => match.targetId === candidates[0].targetId)))) throw new Error(`Tab ${tabId} in profile ${profileName} does not resolve to exactly one live CDP page target; provide targetId for shared native matches`);
       return { ...state, profile, tab, target: candidates[0] };
     }

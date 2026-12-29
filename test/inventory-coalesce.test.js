@@ -252,20 +252,20 @@ test('an unproved hot tab lookup refreshes inventory before deriving profile ide
   assert.equal(reads, 2);
 });
 
-function coldBridge(t, { nativePending, targetsPending, remember = () => {} } = {}) {
+function coldBridge(t, { nativePending, targetsPending, remember = () => {}, wrap = read => read } = {}) {
   let native = profileInventory(), pages = profileTargets(), reads = 0, targetReads = 0;
   native[0].activeProfile = 'Alpha'; native[0].activeTabId = 'p';
   const mappingStarted = deferred(), handlers = new Map();
   const read = createInventoryReader({ file: null, now: () => 10000, read: async () => {
     reads++; await nativePending; return native;
   } });
-  const bridge = createBridge({ logger() {}, readInventory: read,
+  const bridge = createBridge({ logger() {}, readInventory: wrap(read),
     server: { tool: (name, _description, _schema, handler) => handlers.set(name, handler) },
     sweepOptions: isolatedSweep(), lifecycleOptions: isolatedLifecycle(),
     memoryStore: { load: () => ({}), remember }, tabs: { tabBindings: new Map() },
     windows: { readRegistry: () => [], resolvePendingWindows: async () => ({ registry: [], targets: pages }) },
     cdp: { getVersion: async () => ({}), getBrowserContexts: async () => [],
-      getBrowserTargets: async () => { targetReads++; mappingStarted.resolve(); await targetsPending; return pages; } }
+      getBrowserTargets: async () => { targetReads++; mappingStarted.resolve(); await targetsPending; return pages; }, activateTarget: async () => ({}) }
   });
   t.after(() => bridge.stopSweeps());
   return { read, mappingStarted: mappingStarted.promise, reads: () => reads, targetReads: () => targetReads,
@@ -274,8 +274,10 @@ function coldBridge(t, { nativePending, targetsPending, remember = () => {} } = 
       [native[0].profiles[0].tabs[0].url, native[0].profiles[1].tabs[0].url] = [pages[1].url, pages[0].url];
       pages = [{ ...pages[0], url: pages[1].url }, { ...pages[1], url: pages[0].url }];
     },
-    async run(tool = 'dia_profiles') {
-      const result = await handlers.get(tool)({ detail: 'full' });
+    // Each native read builds its own rows, as Dia's does.
+    replaceTargets() { native = structuredClone(native); pages = pages.map(page => ({ ...page, targetId: `new-${page.targetId}` })); },
+    async run(tool = 'dia_profiles', args = { detail: 'full' }) {
+      const result = await handlers.get(tool)(args);
       assert.equal(result.isError, undefined, result.content[0].text);
       return JSON.parse(result.content[0].text);
     }
@@ -411,10 +413,11 @@ test('a mutation maps its own fresh read without waiting for a read-only mapping
 });
 
 // A clock-free reader: hot rows stay hot, and each native read waits until it is settled.
-function mapper({ targets = async () => profileTargets(), ...options } = {}) {
+// wrap stands in for the server's own work between a native read and its mapping.
+function mapper({ targets = async () => profileTargets(), wrap = read => read, ...options } = {}) {
   const reads = [], bindings = new Map();
   const read = createInventoryReader({ file: null, hotMs: 60_000, log() {}, read: () => { const pending = deferred(); reads.push(pending); return pending.promise; }, ...options });
-  return { reads, read, bindings, ...createMappedStateReader({ inventory: read, bindings, targets }) };
+  return { reads, read, bindings, ...createMappedStateReader({ inventory: wrap(read), bindings, targets }) };
 }
 const turns = async (count = 20) => { for (let turn = 0; turn < count; turn++) await new Promise(resolve => setImmediate(resolve)); };
 
@@ -437,6 +440,76 @@ test('covered rows still wait for the mapping of their own read, not for an outd
   f.reads[1].resolve(profileInventory()); await turns(); hold.resolve();
   for (const state of await Promise.all([leader, joining])) assertProfileMappings(state);
   assert.equal((await lookup).target.targetId, 'alpha-target'); assert.equal(f.reads.length, 2);
+});
+
+// Dia replaced both pages' targets after the first mapping, and the server still works on
+// a mutation's rows (say it wakes a frozen window) once its native read is done.
+async function heldMutation({ rereads = false } = {}) {
+  let pages = profileTargets().map(target => ({ ...target, targetId: `old-${target.targetId}` }));
+  const hold = deferred(), f = mapper({ targets: async () => pages, wrap: read => async options => {
+    const state = await read(options);
+    if (options.allowStale) return state;
+    await hold.promise; return rereads ? read({ ...options, retry: true }) : state;
+  } });
+  const first = f.readMappedState(); f.reads[0].resolve(profileInventory()); await first;
+  pages = profileTargets();
+  const mutation = f.readMappedState({ mutation: true }); f.reads[1].resolve(profileInventory()); await turns();
+  return { ...f, hold, mutation };
+}
+
+for (const rereads of [false, true]) test(`hot rows of a mutation still on its way to its mapping wait for that mapping (reads again=${rereads})`, async () => {
+  const f = await heldMutation({ rereads }); let settled = 0;
+  const calls = [f.readMappedState(), f.readMappedState(), f.tabTarget({ profileName: 'Alpha', tabId: 'p' })];
+  for (const call of calls) call.finally(() => settled++).catch(() => {});
+  await turns(); assert.equal(settled, 0, 'the older mapping does not know the new targets');
+  f.hold.resolve(); await turns();
+  if (rereads) { assert.equal(f.reads.length, 3); f.reads[2].resolve(profileInventory()); }
+  const [one, two, lookup] = await Promise.all(calls);
+  for (const state of [one, two]) { assert.equal(state.inventoryShared, true); assertProfileMappings(state); }
+  assert.equal(lookup.target.targetId, 'alpha-target'); assertProfileMappings(await f.mutation);
+  assert.equal(f.reads.length, rereads ? 3 : 2, 'no read of their own');
+});
+
+test('hot rows of a mutation that fails before its mapping are released, not left waiting', async () => {
+  const f = await heldMutation(), failure = Error('wake failed'), failed = assert.rejects(f.mutation, error => error === failure);
+  const joining = f.readMappedState(); await turns(); f.hold.reject(failure); await failed;
+  assert.equal((await joining).inventoryShared, true); assert.equal(f.reads.length, 2);
+});
+
+test('the server passes on whose rows a mutation read: dia_profiles waits for its mapping', async t => {
+  const hold = deferred(), read = deferred(), f = coldBridge(t, { wrap: source => async options => {
+    const state = await source(options);
+    if (inventoryCall.getStore()?.tool === 'dia_tab_activate') { read.resolve(); await hold.promise; }
+    return state;
+  } });
+  t.after(() => hold.resolve());
+  assertProfileMappings(await f.run()); f.replaceTargets();
+  const mutation = f.run('dia_tab_activate', { profileName: 'Alpha', tabId: 'p' }); await read.promise;
+  let settled = false; const listing = f.run().finally(() => { settled = true; });
+  await turns(); assert.equal(settled, false); hold.resolve();
+  const ids = (await listing).profiles.map(row => row.tabs[0].targetMatches.map(match => match.targetId));
+  assert.deepEqual(ids, [['new-alpha-target'], ['new-charlie-target']]); await mutation;
+});
+
+// Dia put both tabs to sleep: they are listed, but no CDP page has their URL.
+for (const shared of [false, true]) test(`lookups of sleeping tabs all report target_not_found (after a listing=${shared})`, async () => {
+  const rows = () => { const [window] = profileInventory(); for (const id of ['s1', 's2']) window.profiles[0].tabs.push({ id, url: `https://example.test/${id}` }); return [window]; };
+  const f = mapper(), first = shared ? f.readMappedState() : f.read(readonly); f.reads[0].resolve(rows()); await first;
+  const lookups = ['s1', 's2'].map(tabId => f.tabTarget({ profileName: 'Alpha', tabId }));
+  const failed = Promise.all(lookups.map(lookup => assert.rejects(lookup, error => {
+    assert.equal(error.errorClass, 'target_not_found'); assert.equal(error.step, 'tab_lookup');
+    assert.doesNotMatch(error.message, /provide targetId/); return true;
+  })));
+  await turns(); assert.equal(f.reads.length, 2, 'one shared proof'); f.reads[1].resolve(rows()); await failed;
+  assert.equal(f.reads.length, 2);
+});
+
+test('a stale snapshot does not claim that a tab has no page', async () => {
+  const rows = profileInventory(); rows[0].profiles[0].tabs.push({ id: 's', url: 'https://example.test/s' });
+  let stale = false; const f = createMappedStateReader({ bindings: new Map(), targets: async () => profileTargets(),
+    inventory: async () => stale ? { inventory: rows, inventoryStale: true } : { inventory: rows } });
+  await f.readMappedState(); stale = true;
+  await assert.rejects(f.tabTarget({ profileName: 'Alpha', tabId: 's' }), error => error.errorClass === undefined && /exactly one live CDP page target/.test(error.message));
 });
 
 const withClosedTab = () => { const rows = profileInventory(); rows[0].profiles[0].tabs.push({ id: 'closed', url: 'https://example.test/closed' }); return rows; };
