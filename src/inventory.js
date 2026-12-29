@@ -13,6 +13,10 @@ import { inventorySnapshotFile, loadInventorySnapshot, saveInventorySnapshot, in
 import { closedWindowRecords } from './windows.js';
 
 const isScriptError = error => /osascript|Dia scripting|invalid JSON/.test(error?.message || "");
+const failureFields = error => {
+  const errorClass = error?.errorClass || (isScriptTimeout(error) ? 'apple_event_timeout' : 'other');
+  return { step: error?.step || 'read_inventory', errorClass, causeErrorClass: errorClass, errorName: error?.name ?? null, errorCode: error?.code ?? null };
+};
 // Windows or tabs moved while the bulk read collected them, so it proves nothing. JXA
 // retries once in its own process, unless its first pass was already slow. Either way
 // Dia is answering, so a mutation's read tries again in a fresh osascript process.
@@ -59,10 +63,7 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
   hotMs = Number(process.env.DIA_INVENTORY_HOT_MS ?? 2000), file = inventorySnapshotFile(), timeoutFile = inventoryTimeoutFile(file),
   readGuardFile = inventoryReadGuardFile(file), guardWaitMs = READ_GUARD_WAIT_MS, nativeTimeoutMs = OSASCRIPT_TIMEOUT_MS, acquireGuard, closedWindows = () => new Map(),
   timeoutCooldownMs = Number(process.env.DIA_INVENTORY_TIMEOUT_COOLDOWN_MS ?? 15_000) } = {}) {
-  const logFailure = (fields, error) => log({ ...fields, step: error?.step || 'read_inventory',
-    errorClass: error?.errorClass || (isScriptTimeout(error) ? 'apple_event_timeout' : 'other'),
-    causeErrorClass: error?.errorClass || (isScriptTimeout(error) ? 'apple_event_timeout' : 'other'),
-    errorName: error?.name ?? null, errorCode: error?.code ?? null });
+  const logFailure = (fields, error) => log({ ...fields, ...failureFields(error) });
   // lastGoodEpoch: when this process's newest successful read began. It stays when
   // another process's shared snapshot replaces lastGood.
   let lastGood, lastGoodEpoch;
@@ -297,6 +298,8 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
         // The failed read's start, so a slow failure never marks a scan that began
         // after it stale, and never moves lastFailed back past a newer failure.
         if (isScriptError(error) && !(lastFailed?.at > timing.started)) lastFailed = { at: timing.started, timeout: isScriptTimeout(error) };
+        // What this call has already waited for, so it need not also wait for a window read.
+        if (call && isScriptTimeout(error)) call.fullTimeoutAt = now();
         // Not lastFresh: a read that just succeeded sets that only once its snapshot is saved.
         if (isScriptTimeout(error) && !(lastGood?.readAt > timing.started || lastAnswerAt > timing.started)) {
           lastTimeoutAt = now();
@@ -447,12 +450,12 @@ export function createWindowSnapshots({ read, fresh = () => undefined, stale = (
     const kept = snapshots.get(window.id), snapshot = { inventory: [window], readAt, inventoryEpoch };
     if (!kept || !isNewerSnapshot(kept, snapshot)) snapshots.set(window.id, snapshot);
   };
+  // A newer snapshot, this process's or another's, proves that Dia answers again.
+  const silentSince = at => Number.isFinite(at) && !(lastAnswerAt > at) && ![fresh(), stale()].some(snapshot => snapshot?.readAt > at);
   const cooling = () => {
     if (!timedOut) return false;
     const age = now() - timedOut.at;
-    if (Number.isFinite(timeoutCooldownMs) && age >= 0 && age < timeoutCooldownMs && timedOut.epoch === inventoryEpoch() &&
-      // A newer snapshot, this process's or another's, proves that Dia answers again.
-      ![fresh(), stale()].some(snapshot => snapshot?.readAt > timedOut.at)) return true;
+    if (Number.isFinite(timeoutCooldownMs) && age >= 0 && age < timeoutCooldownMs && timedOut.epoch === inventoryEpoch() && silentSince(timedOut.at)) return true;
     timedOut = undefined;
     return false;
   };
@@ -473,8 +476,19 @@ export function createWindowSnapshots({ read, fresh = () => undefined, stale = (
     shared.result.catch(() => {}); // Callers that left no longer handle it.
     return shared;
   };
+  // The caller of a window read logs its timeout, as only it knows whether something
+  // else answered. A cooldown asked Dia nothing, so it is no failure of its own.
+  const logUnanswered = ({ cooldown = false, durationMs, error }) => {
+    if (!cooldown) log({ durationMs, event: 'timeout', recovered: false, recovery: 'none', ...failureFields(error) });
+  };
   return {
-    answered, forget, record,
+    answered, forget, record, logUnanswered,
+    // After a full read of this call: when it timed out behind the call's own window read,
+    // the cooldown counts from there, or that longer read alone would use it up.
+    extendCooldown() {
+      const call = inventoryCall.getStore();
+      if (timedOut && call?.windowTimedOut && call.fullTimeoutAt > timedOut.at && silentSince(timedOut.at)) timedOut.at = call.fullTimeoutAt;
+    },
     // The newest of this process's own fresh snapshots that can hold this window.
     newest(windowId) {
       const snapshot = own(windowId);
@@ -488,16 +502,20 @@ export function createWindowSnapshots({ read, fresh = () => undefined, stale = (
     },
     // One native read of the window, shared by parallel callers unless a window or tab
     // changed since it began. { timeout: true } when Dia did not answer, now or (cooldown)
-    // moments ago; null when the read failed in any other way.
+    // moments ago; null when the read failed in any other way. A call whose own full read
+    // timed out does not wait again. Another call's says little about this short one.
     async refresh(windowId) {
       throwIfCancelled();
-      if (cooling()) return { timeout: true, cooldown: true, durationMs: 0 };
+      const call = inventoryCall.getStore();
+      if (cooling() || silentSince(call?.fullTimeoutAt)) return { timeout: true, cooldown: true, durationMs: 0 };
       let shared = inFlight.get(windowId);
       if (shared?.epoch !== inventoryEpoch()) shared = start(windowId);
       try { return (await awaitSharedRead(shared, () => { if (inFlight.get(windowId) === shared) inFlight.delete(windowId); })).result; }
       catch (error) {
         throwIfCancelled();
-        return isScriptTimeout(error) ? { timeout: true, durationMs: now() - shared.started } : null;
+        if (!isScriptTimeout(error)) return null;
+        if (call) call.windowTimedOut = true;
+        return { timeout: true, durationMs: now() - shared.started, error };
       }
     },
     // A refresh the caller has verified, as tabTarget's reused inventory.
@@ -509,9 +527,12 @@ export function createWindowSnapshots({ read, fresh = () => undefined, stale = (
     },
     // What a refresh that timed out answers for this bound tab, or null when nothing read
     // earlier shows it in its window. Only that window's row: the rest proves nothing here.
-    fallback({ cooldown = false, durationMs }, { windowId, tabId, binding }) {
-      const kept = own(windowId);
-      for (const snapshot of [kept && { ...kept, source: 'memory' }, stale()]) {
+    fallback(read, { windowId, tabId, binding }) {
+      const { cooldown = false, durationMs } = read, kept = own(windowId), last = stale();
+      const snapshots = [kept && { ...kept, source: 'memory' }, last];
+      // The fresher one first. Another process's has no epoch here, so its time decides.
+      if (kept && last && (last.inventoryEpoch === undefined ? last.readAt > kept.readAt : isNewerSnapshot(last, kept))) snapshots.reverse();
+      for (const snapshot of snapshots) {
         const window = snapshot?.inventory.find(window => window.id === windowId);
         if (!window) continue;
         const { source, readAt, inventoryEpoch } = snapshot, ageMs = now() - readAt;
@@ -523,6 +544,7 @@ export function createWindowSnapshots({ read, fresh = () => undefined, stale = (
         if (call) call.stale = answer;
         return answer;
       }
+      logUnanswered(read);
       return null;
     }
   };

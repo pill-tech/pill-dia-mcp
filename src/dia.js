@@ -84,6 +84,9 @@ export const OSASCRIPT_TIMEOUT_MS = osascriptTimeoutMs();
 export const osascriptTimeoutMessage = timeoutMs => `osascript timed out after ${timeoutMs}ms (macOS may be slow to start osascript or load Dia's scripting dictionary under heavy load; Dia may be unresponsive or showing a modal dialog; or macOS may be asking whether this app may control Dia: answer that Automation prompt, then retry)`;
 export const BULK_RETRY_MAX_FIRST_MS = Number(process.env.DIA_BULK_RETRY_MAX_FIRST_MS) || 5_000;
 
+// The operations of getDiaInventory and getDiaWindowInventory.
+const INVENTORY_READ = /^read (profile inventory$|Dia window )/;
+
 // execFile's timeout only sends a signal; its promise still waits for the child's stdio
 // to close, which took 1–2.6 s on a loaded Mac (#74). The deadline below rejects at
 // timeoutMs itself and kills the child through the AbortSignal, so execute's own
@@ -205,7 +208,9 @@ export async function runOsascript(args, maxBuffer, timeoutMs = OSASCRIPT_TIMEOU
     annotate();
     Object.assign(diagnostic, metadata);
     emit("osascript", "osascript.call", { ok: false, durationMs: Date.now() - started, error: { tag: errorTag(diagnostic) }, props: { ...dispatch?.props, ...metadata } });
-    if (timedOut && operation !== "read profile inventory") logInventory({ durationMs: Date.now() - started, event: "timeout", recovered: false, ...metadata, causeErrorClass: metadata.errorClass });
+    // Callers of an inventory read, full or of one window, log its timeout themselves:
+    // they know whether an earlier snapshot answered instead.
+    if (timedOut && !INVENTORY_READ.test(operation)) logInventory({ durationMs: Date.now() - started, event: "timeout", recovered: false, ...metadata, causeErrorClass: metadata.errorClass });
     throw failure;
   } finally {
     clearTimeout(timer);

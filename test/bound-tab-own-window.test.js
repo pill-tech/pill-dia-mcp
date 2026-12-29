@@ -5,11 +5,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { join } from 'node:path';
 import { createBridge } from '../src/server.js';
+import { runOsascript } from '../src/dia.js';
 import { createInventoryReader, createWindowSnapshots } from '../src/inventory.js';
 import { inventorySnapshot, saveInventorySnapshot } from '../src/inventory-snapshot.js';
 import { inventoryCall, inventoryEpoch, markInventoryChanged } from '../src/inventory-context.js';
 import * as windows from '../src/windows.js';
-import { safeLine } from '../src/toollog.js';
+import { logContext, safeLine } from '../src/toollog.js';
 import { isolatedSweep, isolatedLifecycle } from './sweep-fixture.js';
 
 const REUSE_MS = 60_000, COOLDOWN_MS = 15_000;
@@ -22,9 +23,9 @@ const until = async condition => { for (let i = 0; i < 500 && !condition(); i++)
 
 // A bridge on a stand-in Dia: `agent` holds the bound tabs t1 and t2, `other` holds t3.
 // events lists the AppleScript reads: 'full', or 'one <window>'.
-function fixture(t, { reader = true, file = null } = {}) {
+function fixture(t, { reader = true, file = null, sweep = {} } = {}) {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-  const sweepOptions = isolatedSweep(), { dir } = sweepOptions, handlers = new Map();
+  const sweepOptions = { ...isolatedSweep(), ...sweep }, { dir } = sweepOptions, handlers = new Map();
   const f = { dir, events: [], logs: [], memory: [], inventory: [native('user', ['u1']), native('agent', ['t1', 't2']), native('other', ['t3'])],
     pages: [page('p1', 'https://t1.test/'), page('p2', 'https://t2.test/'), page('p3', 'https://t3.test/'), page('pu', 'https://u1.test/')], evaluated: 0 };
   const bind = (tabId, targetId, windowId) => [tabId, { profileName: 'Alpha', targetId, browserContextId: 'ctx', windowId, tabId }];
@@ -35,11 +36,12 @@ function fixture(t, { reader = true, file = null } = {}) {
   f.entry = f.registry.registerWindow('agent', { profileName: 'Alpha' });
   f.registry.registerWindow('other', { profileName: 'Alpha' });
   f.update = patch => windows.updateWindowLifecycle(f.entry, patch, dir);
-  f.reader = createInventoryReader({ hotMs: 0, file, log() {}, read: async () => { f.events.push('full'); await f.onFull?.(); if (f.fullError) throw f.fullError; return structuredClone(f.inventory); } });
-  const bridge = createBridge({ logger: line => f.logs.push(safeLine(line)), sweepOptions, lifecycleOptions: isolatedLifecycle(), readInventory: f.reader,
+  f.reader = createInventoryReader({ hotMs: 0, file, log() {}, wait: async () => {}, read: async () => { f.events.push('full'); await f.onFull?.(); if (f.fullError) throw f.fullError; return structuredClone(f.inventory); } });
+  const bridge = createBridge({ logger: line => f.logs.push(safeLine(line)), sweepOptions, readInventory: f.reader,
+    lifecycleOptions: { acquire: async () => { await f.onGuard?.(); return isolatedLifecycle().acquire(); } },
     server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) }, windows: f.registry, tabs: { tabBindings: f.bindings },
     memoryStore: { load: () => ({}), remember: async profiles => { f.memory.push(profiles); } },
-    dia: { frontmostApp: async () => null, findDiaSeedWindows: async () => ({ stable: false, windows: [] }),
+    dia: { frontmostApp: async () => null, executeDiaJavascript: async () => { f.executed = (f.executed || 0) + 1; return { value: 2 }; }, findDiaSeedWindows: async () => ({ stable: false, windows: [] }),
       createDiaTab: async (_profile, url, windowId) => { f.inventory.find(window => window.id === windowId).profiles[0].tabs.push(row('t9')); f.pages.push(page('p9', url)); return { tabId: 't9' }; },
       closeDiaWindow: async id => { f.inventory = f.inventory.filter(window => window.id !== id); return { windowId: id, closed: true, confirmedAbsent: true }; },
       ...(reader ? { getDiaWindowInventory: async (id, options) => { f.events.push(`one ${id}`); f.readOptions = options; f.signal = inventoryCall.getStore()?.signal;
@@ -47,7 +49,7 @@ function fixture(t, { reader = true, file = null } = {}) {
     cdp: { getBrowserTargets: async () => { await f.onTargets?.(); return f.pages; }, getWindowForTarget: async () => ({ windowId: 1 }),
       callTarget: async (_target, method) => method === 'Page.getNavigationHistory' ? { entries: [{ id: 1, url: 'https://t1.test/', transitionType: 'typed' }], currentIndex: 0 } : { result: { value: '{}' } },
       evaluateTarget: async () => { f.evaluated++; return { result: { value: 2 } }; }, navigateTarget: async () => ({}), screenshotTarget: async () => ({ data: '' }), uploadFilesTarget: async () => ({ files: 1 }) } });
-  t.after(() => bridge.stopSweeps());
+  f.startSweeps = bridge.startSweeps; t.after(() => bridge.stopSweeps());
   f.age = ms => t.mock.timers.tick(ms);
   f.call = async (tool, args = {}, extra) => {
     const response = await handlers.get(tool)({ profileName: 'Alpha', tabId: 't1', ...args }, extra), { text } = response.content[0];
@@ -263,6 +265,85 @@ test('a window that froze during a timed-out refresh is left to the full read', 
   await f.evaluate(); assert.deepEqual(f.events.slice(0, 2), ['one agent', 'full']);
 });
 
+// Runs once at the hook, so the full read that follows finds the window as it left it.
+const once = (f, hook, action) => { f[hook] = () => { f[hook] = undefined; action(f); }; };
+for (const [when, hook] of [['during the page lookup', 'onTargets'], ['by winning the window lock', 'onGuard']]) test(`a window that freezes after its refresh, ${when}, is woken through the full read`, async t => {
+  const f = fixture(t); await f.expire(); once(f, hook, freeze);
+  assert.equal((await f.evaluate()).isError, false); assert.deepEqual(f.events, ['one agent', 'full']);
+  assert.equal(f.registry.readRegistry().find(entry => entry.windowId === 'agent').frozen ?? null, null);
+});
+
+test("a full read's timeout does not stop the next call from reading its own window", async t => {
+  const f = fixture(t); await f.expire(); f.fullError = timeoutError();
+  assert.match((await f.call('dia_windows')).inventory, /^stale/); assert.deepEqual(f.events, ['full']);
+  const result = await f.evaluate(); assert.equal(result.isError, false); assert.equal(result.inventory, undefined);
+  assert.deepEqual(f.events, ['full', 'one agent']);
+});
+
+for (const known of [true, false]) test(`a call whose own full read timed out does not wait for the window too, ${known ? 'with' : 'without'} an earlier snapshot`, async t => {
+  const f = fixture(t); if (known) await f.expire();
+  f.fullError = timeoutError(); f.onFull = () => f.age(25_000);
+  const result = await f.call('dia_tab_execute', { javascript: '1+1' });
+  assert.deepEqual(f.events, known ? ['full', 'full'] : ['full', 'full', 'full']);
+  if (known) { assert.equal(result.isError, false); assert.match(result.inventory, /^stale \(110s\)/); assert.equal(f.executed, 1); }
+  f.events.length = 0; assert.equal((await f.evaluate()).isError, false); assert.deepEqual(f.events, ['one agent'], 'but the next call does');
+});
+
+test('the cooldown outlasts the full read that follows a timed-out refresh', async t => {
+  const f = fixture(t), all = f.inventory; f.inventory = [native('user', ['u1'])]; await f.expire(); f.inventory = all;
+  f.oneError = f.fullError = timeoutError(); f.onRead = () => f.age(10_000); f.onFull = () => f.age(25_000);
+  await f.evaluate(); assert.deepEqual(f.events, ['one agent', 'full']);
+  f.events.length = 0; await f.evaluate(); assert.deepEqual(f.events, [], 'neither read again');
+  f.age(COOLDOWN_MS); await f.evaluate(); assert.equal(f.events[0], 'one agent');
+});
+
+for (const [name, { ownAge, sharedAge, tabs = ['t1', 't2'], stale, source }] of Object.entries({
+  "another process's newer snapshot": { ownAge: 611, sharedAge: 11, stale: 11, source: 'shared_file' },
+  "its own over another process's older one": { ownAge: 61, sharedAge: 500, stale: 61, source: 'memory' },
+  'its own when the newer one lacks the tab': { ownAge: 611, sharedAge: 11, tabs: ['t2'], stale: 611, source: 'memory' }
+})) test(`a timed-out refresh answers from ${name}`, async t => {
+  const file = join(isolatedSweep().dir, 'inventory-last-good.json'), f = fixture(t, { file }), oldest = Math.max(ownAge, sharedAge);
+  const share = () => saveInventorySnapshot(inventorySnapshot([native('agent', tabs)], Date.now(), Date.now()), file);
+  if (ownAge === oldest) await f.evaluate(); else await share();
+  f.age(Math.abs(ownAge - sharedAge) * 1000);
+  if (ownAge === oldest) await share(); else await f.evaluate();
+  f.age(Math.min(ownAge, sharedAge) * 1000); f.events.length = 0; f.oneError = timeoutError();
+  assert.equal((await f.evaluate()).inventory, `stale (${stale}s), AppleScript timed out`);
+  assert.equal(f.recoveries().at(-1).source, source); assert.deepEqual(f.events, ['one agent']);
+});
+
+test('a stale answer gives its window up for idle freezing, a fresh one does not', async t => {
+  for (const timedOut of [false, true]) await t.test(timedOut ? 'stale' : 'fresh', async t => {
+    let tick; const f = fixture(t, { sweep: { schedule: run => { tick = run; return {}; }, cancel() {}, scriptActivity: () => null, resourceSample: null, longLived: null, pruneState: null } });
+    await f.expire(); if (timedOut) f.oneError = timeoutError();
+    assert.equal(/^stale/.test((await f.evaluate()).inventory), timedOut);
+    await f.startSweeps({ immediate: false }); await tick();
+    const { reasons } = f.logs.filter(line => line.name === 'window.freeze_tick').at(-1).props;
+    assert.equal(reasons.failed_before, timedOut ? 1 : undefined, JSON.stringify(reasons));
+    t.mock.timers.reset();
+  });
+});
+
+test('a timed-out window read is logged by its caller alone', async () => {
+  const lines = [], run = operation => assert.rejects(runOsascript([], 1024, 20, operation, () => new Promise(() => {}), 'find_window'), /osascript timed out/);
+  const logged = () => lines.filter(line => line.name === 'inventory.recovery').length;
+  await logContext.run({ write: line => lines.push(safeLine(line)) }, async () => {
+    await run('read Dia window agent'); await run('read profile inventory'); assert.equal(logged(), 0);
+    await run('execute'); assert.equal(logged(), 1);
+  });
+  assert.equal(lines.filter(line => line.name === 'osascript.call').length, 3);
+});
+
+for (const [name, { prepare = () => {}, tool = 'dia_evaluate', args = { expression: '1+1' } }] of Object.entries({
+  'a refresh with no earlier snapshot': {}, 'a refresh whose window froze': { prepare: async f => { await f.expire(); f.onRead = () => freeze(f); } },
+  dia_tab_create: { tool: 'dia_tab_create', args: { tabId: undefined, url: 'about:blank', target: 'agent', windowId: 'agent' } },
+  dia_window_close: { tool: 'dia_window_close', args: { windowId: 'agent' } }
+})) test(`a window read that times out in ${name} is logged once, as unrecovered`, async t => {
+  const f = fixture(t); await prepare(f); f.oneError = Object.assign(timeoutError(), { step: 'find_window' }); await f.call(tool, args);
+  assert.deepEqual(f.recoveries().map(({ event, recovered, recovery, step, errorClass }) => [event, recovered, recovery, step, errorClass]),
+    [['timeout', false, 'none', 'find_window', 'apple_event_timeout']]);
+});
+
 test('a stale answer still needs the live page', async t => {
   const f = fixture(t); await f.expire(); f.oneError = timeoutError(); f.pages = f.pages.slice(1);
   const result = await f.evaluate(); assert.match(result.error, /Bound CDP target for tab t1 is gone/); assert.deepEqual(f.events, ['one agent']);
@@ -306,8 +387,23 @@ test('a refresh does not join a read that began before a window or tab changed',
 test('a timeout starts no cooldown when Dia answered since that read began, or when it is turned off', async () => {
   let fail; const f = store({ read: () => new Promise((_, reject) => { f.reads++; fail = reject; }) });
   const slow = f.snapshots.refresh('agent'); f.at += 10; f.snapshots.answered(); fail(timeoutError());
-  assert.deepEqual(await slow, { timeout: true, durationMs: 10 }); const next = f.snapshots.refresh('agent'); assert.equal(f.reads, 2); fail(timeoutError());
+  const { error, ...answer } = await slow; assert.deepEqual(answer, { timeout: true, durationMs: 10 }); assert.match(error.message, /timed out/); const next = f.snapshots.refresh('agent'); assert.equal(f.reads, 2); fail(timeoutError());
   await next; assert.equal((await f.snapshots.refresh('agent')).cooldown, true);
   f.at += 1; f.snapshots.answered(); const answered = f.snapshots.refresh('agent'); assert.equal(f.reads, 3, 'an answer ends it'); fail(timeoutError()); await answered;
   const off = store({ timeoutCooldownMs: 0 }); off.error = timeoutError(); await off.snapshots.refresh('agent'); await off.snapshots.refresh('agent'); assert.equal(off.reads, 2);
+});
+
+test("a call's own full timeout skips the window read until something newer answers", async () => {
+  const f = store(), refresh = call => inventoryCall.run(call, () => f.snapshots.refresh('agent'));
+  assert.deepEqual(await refresh({ fullTimeoutAt: 1000 }), { timeout: true, cooldown: true, durationMs: 0 }); assert.equal(f.reads, 0);
+  await refresh({}); assert.equal(f.reads, 1); f.full = { inventory: [], readAt: 1001 }; await refresh({ fullTimeoutAt: 1000 }); assert.equal(f.reads, 2);
+});
+
+test('only a full timeout of the same call extends the cooldown, and only while Dia stays silent', async () => {
+  for (const [name, { same = true, full, extended }] of Object.entries({ 'same call': { extended: true }, 'another call': { same: false, extended: false },
+    'answered meanwhile': { full: { inventory: [], readAt: 2000 }, extended: false } })) {
+    const f = store(), call = {}; f.error = timeoutError(); await inventoryCall.run(call, () => f.snapshots.refresh('agent'));
+    f.at += 25_000; f.full = full; const later = same ? call : {}; later.fullTimeoutAt = f.at; inventoryCall.run(later, () => f.snapshots.extendCooldown());
+    f.at += COOLDOWN_MS - 1; assert.equal(Boolean((await f.snapshots.refresh('agent')).cooldown), extended, name);
+  }
 });

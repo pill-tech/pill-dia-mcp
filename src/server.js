@@ -105,7 +105,9 @@ export function createBridge({ owner = currentOwner(), runTool = fn => fn(), sha
   }
   const readFullInventory = async options => {
     const epoch = inventoryEpoch();
-    const state = await evaluatePhase('inventoryWait', () => readInventorySource(options));
+    let state;
+    try { state = await evaluatePhase('inventoryWait', () => readInventorySource(options)); }
+    finally { ownWindowSnapshots.extendCooldown(); }
     if (!isCachedInventory(state)) ownWindowSnapshots.prune(state.inventory, epoch);
     return state;
   };
@@ -855,12 +857,14 @@ async function forgetClosed(entry, registered = true) {
 // Reads one agent window instead of every window and tab. Null when that cannot decide:
 // the caller then reads the full inventory, as it does without this reader.
 async function readOwnWindow(windowId, { timeoutMs, rethrow = () => false } = {}) {
+  const started = Date.now();
   try {
     const [window] = await windowPhase('inventoryWait', () => withinCall(getWindowInventory(windowId, { timeoutMs })));
     ownWindowSnapshots.answered();
     return window?.id === windowId ? window : null;
   } catch (error) {
     throwIfCancelled();
+    if (isScriptTimeout(error)) ownWindowSnapshots.logUnanswered({ durationMs: Date.now() - started, error });
     if (rethrow(error)) throw error;
     return null;
   }
@@ -917,7 +921,7 @@ async function readOwnWindowSnapshot({ windowId, profileName, tabId, binding }) 
       const row = classifyWindows([window], registry)[0];
       if (row.owner === 'this_session' && !row.closing) return ownWindowSnapshots.accept(read);
     }
-  }
+  } else if (read?.timeout) ownWindowSnapshots.logUnanswered(read);
   ownWindowSnapshots.forget(windowId);
   return null;
 }
