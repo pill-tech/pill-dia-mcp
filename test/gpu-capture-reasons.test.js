@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
 import { captureGpu } from '../src/gpu-capture.js';
 import { collectProcessAttribution, validateRendererIdentities, explainAttribution, scanTraceEvents, parseTrace } from '../src/process-attribution.js';
 import { abortSource } from '../src/gpu-capture-steps.js';
@@ -80,8 +81,9 @@ test('cdp_cancelled mid-trace: the capture deadline names the in-flight IO.read 
 for (const [message, source] of [['Sweep stopped', 'shutdown'], ['Sweep deadline exceeded', 'sweep_deadline'], ['Mutation failed', 'caller']]) {
   test(`caller abort "${message}" is recorded as ${source} with the trace wait in flight`, async t => {
     const f = fixture(t), controller = new AbortController();
-    setTimeout(() => controller.abort(new Error(message)), 50);
-    const result = await captureGpu({ ...f.options, signal: controller.signal });
+    // Abort from inside the trace wait itself: a fixed delay can land in an earlier step on a loaded box.
+    const wait = (...args) => { const waiting = delay(...args); controller.abort(new Error(message)); return waiting; };
+    const result = await captureGpu({ ...f.options, signal: controller.signal, attribute: options => collectProcessAttribution({ ...options, wait }) });
     assert.equal(result.attributionReason, 'cdp_cancelled');
     assert.equal(result.abort.source, source);
     assert.deepEqual(result.abort.inFlight.map(row => row.step), ['Tracing.record']);
