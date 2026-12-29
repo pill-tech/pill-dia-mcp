@@ -472,8 +472,37 @@ for (const rereads of [false, true]) test(`hot rows of a mutation still on its w
 
 test('hot rows of a mutation that fails before its mapping are released, not left waiting', async () => {
   const f = await heldMutation(), failure = Error('wake failed'), failed = assert.rejects(f.mutation, error => error === failure);
-  const joining = f.readMappedState(); await turns(); f.hold.reject(failure); await failed;
-  assert.equal((await joining).inventoryShared, true); assert.equal(f.reads.length, 2);
+  const joining = f.readMappedState(); await turns(); assert.equal(f.reads.length, 2); f.hold.reject(failure); await failed;
+  // Nothing maps those rows any more, and the older mapping only knows pages that are gone.
+  await turns(); assert.equal(f.reads.length, 3); f.reads[2].resolve(profileInventory());
+  assertProfileMappings(await joining);
+});
+
+// A raw read (dia_tab_focus, prepareNativeTab) maps nothing, and another session's
+// mapping of a shared read is not known here. Either leaves hot rows of the same tabs.
+for (const by of ['a raw mutation read', "another session's mutation"]) test(`hot rows of ${by} do not hide the pages that replaced the mapped ones`, async () => {
+  let pages = profileTargets().map(target => ({ ...target, targetId: `old-${target.targetId}` }));
+  const targets = async () => pages, f = mapper({ targets });
+  const first = f.readMappedState(); f.reads[0].resolve(profileInventory()); await first;
+  pages = profileTargets();
+  const other = createMappedStateReader({ inventory: f.read, bindings: new Map(), targets });
+  const mutation = by === 'a raw mutation read' ? f.read({ retry: true }) : other.readMappedState({ mutation: true });
+  f.reads[1].resolve(profileInventory()); await mutation;
+  const listings = [f.readMappedState(), f.readMappedState(), f.readMappedState()]; await turns();
+  assert.equal(f.reads.length, 3, 'one fresh proof for all of them'); f.reads[2].resolve(profileInventory());
+  for (const state of await Promise.all(listings)) assertProfileMappings(state);
+  assertProfileMappings(await f.readMappedState()); assert.equal(f.reads.length, 3);
+});
+
+test('hot rows of a raw read cost no read while the mapped pages live, and one when a tab falls asleep', async () => {
+  let pages = profileTargets(); const f = mapper({ targets: async () => pages });
+  const raw = async () => { const read = f.read({ retry: true }); f.reads.at(-1).resolve(profileInventory()); await read; };
+  const first = f.readMappedState(); f.reads[0].resolve(profileInventory()); await first;
+  await raw(); assertProfileMappings(await f.readMappedState()); assert.equal(f.reads.length, 2);
+  pages = pages.slice(0, 1);
+  const asleep = f.readMappedState(); await turns(); assert.equal(f.reads.length, 3); f.reads[2].resolve(profileInventory());
+  assert.deepEqual((await asleep).profiles.map(row => row.tabs[0].targetMatches.length), [1, 0]);
+  await raw(); await f.readMappedState(); assert.equal(f.reads.length, 4, 'the new mapping knows that it has no page');
 });
 
 test('the server passes on whose rows a mutation read: dia_profiles waits for its mapping', async t => {
@@ -491,9 +520,18 @@ test('the server passes on whose rows a mutation read: dia_profiles waits for it
   assert.deepEqual(ids, [['new-alpha-target'], ['new-charlie-target']]); await mutation;
 });
 
+test('a cursor page keeps the snapshot its own listing mapped, also when a page has closed since', async () => {
+  let pages = profileTargets(); const f = mapper({ hotMs: 0, targets: async () => pages });
+  const first = f.readMappedState(); f.reads[0].resolve(profileInventory()); await first;
+  pages = pages.slice(0, 1);
+  const next = await f.readMappedState({ pageReuseMs: 60_000 });
+  assert.equal(next.inventoryShared, true); assert.equal(f.reads.length, 1);
+  assert.deepEqual(next.profiles.map(row => row.tabs[0].targetMatches.length), [1, 0]);
+});
+
 // Dia put both tabs to sleep: they are listed, but no CDP page has their URL.
-for (const shared of [false, true]) test(`lookups of sleeping tabs all report target_not_found (after a listing=${shared})`, async () => {
-  const rows = () => { const [window] = profileInventory(); for (const id of ['s1', 's2']) window.profiles[0].tabs.push({ id, url: `https://example.test/${id}` }); return [window]; };
+for (const sameUrl of [false, true]) for (const shared of [false, true]) test(`lookups of sleeping tabs all report target_not_found (after a listing=${shared}, same URL=${sameUrl})`, async () => {
+  const rows = () => { const [window] = profileInventory(); for (const id of ['s1', 's2']) window.profiles[0].tabs.push({ id, url: `https://example.test/${sameUrl ? 's' : id}` }); return [window]; };
   const f = mapper(), first = shared ? f.readMappedState() : f.read(readonly); f.reads[0].resolve(rows()); await first;
   const lookups = ['s1', 's2'].map(tabId => f.tabTarget({ profileName: 'Alpha', tabId }));
   const failed = Promise.all(lookups.map(lookup => assert.rejects(lookup, error => {

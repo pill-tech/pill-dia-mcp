@@ -1353,16 +1353,15 @@ export function resolveTabTarget({ profile, targetInfos, tabId, targetId, bindin
     return { tab, target };
   }
   if (!tabId) throw new Error("Provide tabId or targetId");
+  const unresolved = `Tab ${tabId} in profile ${profile.profile} does not resolve to exactly one CDP page target`;
+  // First, also for tabs that share a URL: without a page there is no targetId to give.
+  if (!candidates.length) throw tabLookupError(unresolved, history?.failureClass(tabId) || 'target_not_found');
   // One live target can still belong to either of two native tabs if one is
   // dormant. A unique CDP match alone is not enough to distinguish those tabs.
   if (!bound && profile.tabs.some(other => other.id !== tabId && other.url && normalizeUrl(other.url) === normalizeUrl(tab.url))) {
     throw new Error(`Tab ${tabId} in profile ${profile.profile} shares its URL with another native tab; provide targetId to disambiguate`);
   }
-  if (candidates.length !== 1) {
-    const message = `Tab ${tabId} in profile ${profile.profile} does not resolve to exactly one CDP page target`;
-    if (!candidates.length) throw tabLookupError(message, history?.failureClass(tabId) || 'target_not_found');
-    throw new Error(message);
-  }
+  if (candidates.length !== 1) throw new Error(unresolved);
   return { tab, target: candidates[0] };
 }
 

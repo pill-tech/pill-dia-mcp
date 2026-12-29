@@ -87,6 +87,15 @@ test("one loaded target cannot distinguish two identical native tabs", () => {
   assert.equal(resolveTabTarget({ profile: p, targetInfos, tabId: "one", targetId: "loaded" }).target.targetId, "loaded");
 });
 
+test("identical native tabs without any page report the missing page, not a targetId to give", () => {
+  const p = { profile: "Alpha", browserContextId: "alpha", tabs: [tab("one", "https://alpha.test/"), tab("two", "https://alpha.test/")] };
+  const targetInfos = [page("foreign", "work", "https://alpha.test/"), page("other", "alpha", "https://alpha.test/other")];
+  const failsAs = (errorClass, history) => assert.throws(() => resolveTabTarget({ profile: p, targetInfos, tabId: "one", history }),
+    error => error.errorClass === errorClass && error.step === "tab_lookup" && !/targetId/.test(error.message));
+  failsAs("target_not_found");
+  failsAs("target_closed", { failureClass: id => id === "one" ? "target_closed" : undefined });
+});
+
 test("page tools resolve a second-window tab and deduplicate shared native IDs", () => {
   const state = [
     { id: "one", profiles: [profile("Charlie", [tab("shared", "https://work.test/")])] },

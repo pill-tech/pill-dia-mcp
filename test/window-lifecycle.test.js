@@ -905,3 +905,31 @@ for (const failure of ['returns null', 'throws']) for (const frozen of [true, fa
   assert.equal(await bySibling(f, manager, call), undefined, 'the tool itself still runs');
   assert.equal(attempts, 1); assert.equal(call.context.windowReleases.length, 0); assert.equal(Boolean(f.read()[0].frozen), frozen);
 });
+
+// An agent window that Dia shows in front, frozen, and that no wake helps: every call that
+// reads it natively tries again and needs its lock alone, while a call that uses it keeps a share.
+for (const tool of ['dia_tab_activate', 'dia_profiles']) test(`a lookup that holds a window lock does not wait for the mapping of a ${tool} that queues for it`, async t => {
+  const f = fixture(t); await f.freeze(); f.window.frontmost = true;
+  f.fail = (method, params) => { if (params?.state === 'active') throw Error('wake failed'); };
+  let at = 10_000, reads = 0, evaluations = 0;
+  const handlers = new Map(), acting = Promise.withResolvers(), stale = Promise.withResolvers(), read = Promise.withResolvers();
+  const bridge = createBridge({ lazySweeps: true, toolTimeoutMs: 3000, logger() {}, server: { tool: (name, _d, _s, fn) => handlers.set(name, fn) },
+    readInventory: createInventoryReader({ file: null, log() {}, now: () => at, read: async () => { if (++reads === 2) read.resolve(); return structuredClone(f.inventory); } }),
+    sweepOptions: { dir: f.dir, acquire: async () => null }, lifecycleOptions: f.options, windows: { readRegistry: f.read }, tabs: { tabBindings: new Map() },
+    dia: { getDiaActiveProfile: async () => ({}) },
+    cdp: { getBrowserTargets: async () => f.pages, getWindowForTarget: f.options.getWindowForTarget, callTarget: f.callTarget, activateTarget: async () => ({}),
+      getVersion: async () => ({}), getBrowserContexts: async () => [],
+      evaluateTarget: async () => {
+        if (++evaluations > 1) return { result: { value: 1 } };
+        acting.resolve(); await stale.promise; throw Error('Unable to open target socket');
+      } } });
+  t.after(() => bridge.stopSweeps());
+  const evaluate = handlers.get('dia_evaluate')({ profileName: 'Alpha', tabId: 'tab', expression: '1' });
+  await acting.promise; at += 3000; // Past hot reuse: the other call reads for itself.
+  let settled = false; const other = handlers.get(tool)({ profileName: 'Alpha', tabId: 'tab' }).finally(() => { settled = true; });
+  await read.promise; await turns(); assert.equal(settled, false, 'it queues for the lock');
+  stale.resolve();
+  const result = await evaluate; assert.equal(result.isError, undefined, result.content[0].text);
+  assert.equal(evaluations, 2); assert.equal(reads, 3, 'its retry got the rows of the other call, then read once for itself, as the window is frozen');
+  const second = await other; assert.equal(second.isError, undefined, second.content[0].text);
+});

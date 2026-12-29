@@ -419,6 +419,13 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
   const mappingCovers = inventory => Array.isArray(inventory) && inventory.every(window => window.profiles.every(profile =>
     lastMapped?.some(previous => previous.profile === profile.name && previous.windowId === window.id &&
       profile.tabs.every(tab => previous.tabs.some(prior => prior.id === tab.id)))));
+  // Whether a page that the last mapping matched to one of these tabs is gone. Dia may
+  // have replaced it, which mappingCovers cannot tell: the tab keeps its id.
+  const lostTarget = (profiles, targetInfos) => {
+    const live = new Set(targetInfos.filter(target => target.type === 'page').map(target => target.targetId));
+    const listed = new Set(profiles.flatMap(profile => profile.tabs.map(tab => tab.id)));
+    return Boolean(lastMapped?.some(previous => previous.tabs.some(tab => listed.has(tab.id) && tab.targetMatches.some(match => !live.has(match.targetId)))));
+  };
   async function readMappedState(options = {}) {
     const mapping = { mutation: Boolean(options.mutation) };
     mapping.ended = new Promise(resolve => { mapping.end = () => { mappings.delete(mapping); resolve(); }; });
@@ -431,8 +438,12 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
   // Nobody joins a mutation's read in flight, but once it is done a hot caller can get
   // its rows. The mutation names them by then (onRead), even if its reader has yet to
   // return, so one without rows owns none. Only calls with cached rows wait, and they
-  // have left the set, so waits never form a circle or a queue.
+  // have left the set, so waits on mappings alone never form a circle or a queue. A
+  // window lock could close one: a mapping may queue for a lock that this call keeps
+  // until it ends. So a call that holds any goes on unproved, and callers that need
+  // the proof read for themselves.
   async function awaitProof(inventory) {
+    if (inventoryCall.getStore()?.windowReleases?.length) return;
     const waiting = new Set(mappings);
     const mayOwn = ({ mutation, rows }) => rows ? rows === inventory : !mutation;
     while (lastMappedInventory !== inventory) {
@@ -489,11 +500,15 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
             ).map(target => ({ targetId: target.targetId, browserContextId: context, url: target.url, title: target.title })) };
           }) };
       });
-      if (requireMappingProof && state.inventoryShared && profiles.some(profile => {
+      // Rows of a raw read, or of another session's, have no mapping here: an older one
+      // that covers them may not know their pages. Remapping drops the lost ones, so
+      // this costs one shared read, not one per call.
+      const outdated = lastMappedInventory !== state.inventory && lostTarget(profiles, targetInfos);
+      if (requireMappingProof && state.inventoryShared && (outdated || profiles.some(profile => {
         const proved = lastMapped?.some(previous => previous.profile === profile.profile && previous.windowId === profile.windowId &&
           profile.tabs.every(tab => previous.tabs.some(prior => prior.id === tab.id)));
         return !proved && (profile.mappingStatus !== 'mapped' || profile.tabs.some(tab => !tab.targetMatches.length));
-      })) {
+      }))) {
         // Raw inventory consumers (e.g. dia_windows) may leave no mapping proof
         // for a hot or in-flight read. Obtain fresh native evidence rather than
         // matching cached URLs to CDP, through a read-only native read: it keeps
@@ -641,8 +656,8 @@ export function createMappedStateReader({ inventory = readInventory, targets = g
       const candidates = state.targetInfos.filter(target => target.type === "page" &&
         (target.browserContextId || "default") === profile.browserContextId &&
         tab.targetMatches.some(match => match.targetId === target.targetId) && (!targetId || target.targetId === targetId));
-      // No page at all, so no targetId could help: the same error as from a fresh read. A
-      // stale snapshot does not show that much.
+      // No page at all, so no targetId could help: the same class as from a fresh read
+      // (resolveTabTarget). A stale snapshot does not show that much.
       if (!candidates.length && !targetId && !state.inventoryStale) {
         throw tabLookupError(`Tab ${tabId} in profile ${profileName} does not resolve to exactly one live CDP page target`, history.failureClass(tabId) || 'target_not_found');
       }
