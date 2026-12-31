@@ -120,7 +120,7 @@ test('rollup and report count guard reads, sources and skips; old lines stay leg
   assert.deepEqual(create.outcomes.ok.phases.focusGuardAfter, { count: 6, p50: 0, p95: 652, max: 652 });
   const report = formatReport(result);
   assert.match(report, /Window create phases/);
-  assert.match(report, /Focus guard reads \(read only; the after settle is in focusGuardAfter\)/);
+  assert.match(report, /Focus guard reads \(read only; focusGuardAfter holds only what is left of the after settle\)/);
   assert.match(report, /\nbefore  5  30\.0  300\.0  300\.0  3  1  1\n/);
   assert.match(report, /\nafter  2  40\.0  400\.0  400\.0  1  1  0\n/);
   assert.match(report, /Focus guard after-read: ran 2; skipped dia_frontmost 1, before_unavailable 1, create_failed 1; legacy \(no guard fields\) 2/);

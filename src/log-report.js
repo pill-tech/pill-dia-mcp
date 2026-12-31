@@ -57,7 +57,7 @@ const age = ms => ms >= 86_400_000 ? `${Math.floor(ms / 86_400_000)}d` : ms >= 3
 // settle, which starts at the native tab creation.
 function focusGuardLines(guard) {
   if (!guard) return ['Focus guard reads: not in this rollup'];
-  return ['Focus guard reads (read only; the after settle is in focusGuardAfter): read  samples  p50 ms  p95 ms  max ms  lsappinfo  jxa  failed',
+  return ['Focus guard reads (read only; focusGuardAfter holds only what is left of the after settle): read  samples  p50 ms  p95 ms  max ms  lsappinfo  jxa  failed',
     ...Object.entries(guard.reads).map(([read, row]) => `${read}  ${row.count || '-'}  ${ms(row.p50)}  ${ms(row.p95)}  ${ms(row.max)}  ${row.sources.lsappinfo}  ${row.sources.jxa}  ${row.sources.failed}`),
     `Focus guard after-read: ran ${guard.afterRead.ran}; skipped dia_frontmost ${guard.afterRead.dia_frontmost}, before_unavailable ${guard.afterRead.before_unavailable}, create_failed ${guard.afterRead.create_failed}; legacy (no guard fields) ${guard.legacy}`];
 }
