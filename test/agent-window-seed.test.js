@@ -424,6 +424,8 @@ for (const outcome of ['ok', 'profile failure', 'profile deadline', 'focus befor
 // read, the before-read finishes before any Dia creation, and every skip says why.
 const DIA_APP = { name: 'Dia', bundleId: 'company.thebrowser.dia', pid: 2 };
 const EDITOR = { name: 'Editor', bundleId: 'com.example.editor', pid: 7 };
+// The guard's 250 ms settle, less timer rounding.
+const SETTLE_FLOOR_MS = 240;
 for (const [scenario, plan] of Object.entries({
   'steal restored': { before: { ...EDITOR, source: 'lsappinfo' }, after: { ...DIA_APP, source: 'lsappinfo' }, restored: true, skipped: null, sources: { before: 'lsappinfo', after: 'lsappinfo' } },
   'steal restored after jxa fallback': { before: { ...EDITOR, source: 'jxa' }, after: { ...DIA_APP, source: 'jxa' }, restored: true, skipped: null, sources: { before: 'jxa', after: 'jxa' } },
@@ -437,13 +439,14 @@ for (const [scenario, plan] of Object.entries({
 })) test(`focus guard on window create: ${scenario}`, async t => {
   const f = fixture(t, { nativeUrl: 'seed' });
   const handlers = new Map(), rows = [], order = [], activated = [];
-  let reads = 0;
+  let reads = 0, nativeTabAt, afterReadAt;
   createBridge({ logger: row => rows.push(safeLine(row)),
     server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) },
     sweepOptions: isolatedSweep(), lifecycleOptions: isolatedLifecycle(),
     windows: f.registry, readInventory: f.readInventory,
     dia: { frontmostApp: async () => {
       const read = reads++ === 0 ? 'before' : 'after';
+      if (read === 'after') afterReadAt = performance.now();
       order.push(`read:${read}`);
       if (plan[read] === 'throw') throw Error('lsappinfo and jxa failed');
       return plan[read];
@@ -457,6 +460,7 @@ for (const [scenario, plan] of Object.entries({
         create: async (_profile, value) => {
           order.push('nativeTab'); seed = value;
           if (plan.failCreate) throw Error('profile failed');
+          nativeTabAt = performance.now();
           return { tabId: 'new-tab' };
         }, targets: async () => [{ targetId: 'new-target', url: seed, type: 'page' }],
         navigate: async () => ({}), checkNavigation: async () => ({ coverage: 'known' })
@@ -464,6 +468,7 @@ for (const [scenario, plan] of Object.entries({
     } }
   });
   const result = await handlers.get('dia_window_create')({ profileName: 'Alpha', url: 'about:blank' });
+  const returnedAt = performance.now();
   assert.equal(Boolean(result.isError), Boolean(plan.failCreate));
   // The before-read settles before any Dia creation; the after-read comes after all of it.
   assert.equal(order[0], 'read:before');
@@ -482,8 +487,14 @@ for (const [scenario, plan] of Object.entries({
   assert.deepEqual(Object.keys(call.props.guardMs).sort(), afterRan ? ['after', 'before'] : ['before']);
   assert.ok(Object.values(call.props.guardMs).every(value => Number.isFinite(value) && value >= 0));
   assert.ok(call.props.guardMs.before <= call.props.phaseMs.focusGuardBefore + .001);
-  // guardMs is the read alone; the 250 ms settle stays in the phase.
-  if (afterRan) assert.ok(call.props.phaseMs.focusGuardAfter >= call.props.guardMs.after + 240);
+  // The settle runs from the native tab creation, so it overlaps the navigation and seed
+  // close, and focusGuardAfter holds only what is left of it: no bound on that phase is
+  // safe. Both bounds here run from the creation, so a slow machine only widens them.
+  if (afterRan) {
+    assert.ok(afterReadAt - nativeTabAt >= SETTLE_FLOOR_MS, `after-read came ${afterReadAt - nativeTabAt} ms after the native tab`);
+    // guardMs is the read alone: the settle fits beside it, not inside it.
+    assert.ok(returnedAt - nativeTabAt >= call.props.guardMs.after + SETTLE_FLOOR_MS, `guardMs.after ${call.props.guardMs.after} of ${returnedAt - nativeTabAt} ms since the native tab`);
+  }
   assert.deepEqual(call.props.guardSource, plan.sources);
 });
 

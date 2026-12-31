@@ -26,9 +26,10 @@ export function cancelCause(reason) {
 const ATTEMPT_MS_CAP = 20;
 const round = value => Math.round(value * 10) / 10;
 
-// Focus guard reads (#78). guardMs is the frontmost read alone; the fixed settle
-// before the after-read stays in the focusGuardAfter phase. guardSkipped null
-// means the after-read ran; a reason says why it did not.
+// Focus guard reads (#78). guardMs is the frontmost read alone. The fixed settle
+// before the after-read starts at the native tab creation, so it overlaps the phases
+// after it; focusGuardAfter holds only what is left. guardSkipped null means the
+// after-read ran; a reason says why it did not.
 export const GUARD_READS = ['before', 'after'];
 export const GUARD_SOURCES = ['lsappinfo', 'jxa', 'failed'];
 export const GUARD_SKIPPED = ['dia_frontmost', 'before_unavailable', 'create_failed'];

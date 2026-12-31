@@ -53,7 +53,8 @@ export function keepOpenOrphanReport(registry, now = Date.now(), alive = pidAliv
     labels: orphans.map(entry => String(entry.label || '').replace(/[\r\n\t]/g, ' ').slice(0, 80)).filter(Boolean) };
 }
 const age = ms => ms >= 86_400_000 ? `${Math.floor(ms / 86_400_000)}d` : ms >= 3_600_000 ? `${Math.floor(ms / 3_600_000)}h` : `${Math.floor(ms / 60_000)}m`;
-// guardMs is the frontmost read alone; the 250 ms settle stays in focusGuardAfter.
+// guardMs is the frontmost read alone; focusGuardAfter holds what is left of the 250 ms
+// settle, which starts at the native tab creation.
 function focusGuardLines(guard) {
   if (!guard) return ['Focus guard reads: not in this rollup'];
   return ['Focus guard reads (read only; the after settle is in focusGuardAfter): read  samples  p50 ms  p95 ms  max ms  lsappinfo  jxa  failed',
