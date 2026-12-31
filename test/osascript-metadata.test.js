@@ -285,6 +285,15 @@ test('closeDiaWindow runs its script as JavaScript by default and reads the answ
   assert.deepEqual(args().slice(0, 3), ['-l', 'JavaScript', '-e']);
 });
 
+test('script output that is no JSON is reported by its length, never quoted', async t => {
+  standInOsascript(t, '', 'exit 0', { stdout: 'S3CR3T:x@h\n' });
+  await assert.rejects(getDiaInventory(), error => {
+    // The words "invalid JSON" are what tells a script's failure from others.
+    assert.equal(error.message, 'Unable to read profile inventory through Dia scripting: Dia read profile inventory returned invalid JSON (10 characters)');
+    return true;
+  });
+});
+
 test('wrapped JXA inventory failure message carries no protocol markers and keeps bulk metadata', async t => {
   standInOsascript(t, identityStderr);
   await assert.rejects(getDiaInventory(), error => {

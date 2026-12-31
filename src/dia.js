@@ -459,8 +459,9 @@ function parseJxaJson(stdout, operation) {
   const text = stdout.trim();
   try {
     return JSON.parse(text);
-  } catch (error) {
-    throw new Error(`Dia ${operation} returned invalid JSON: ${error.message}`);
+  } catch {
+    // The parser's own message quotes a few characters of the output, cut anywhere: a tab's address may be among them.
+    throw new Error(`Dia ${operation} returned invalid JSON (${text.length} characters)`);
   }
 }
 

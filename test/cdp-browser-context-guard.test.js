@@ -219,3 +219,18 @@ test('all cookies read and written back never reach Dia with a hidden value', as
   await b.call('Network.setCookies', { cookies: reply.cookies.filter(({ value }) => value !== '[redacted]') });
   assert.deepEqual(b.sent[0].params.cookies, [{ name: 'theme', value: 'dark' }]);
 });
+
+test('a cookie whose number a reply showed as a card is refused too', async () => {
+  const { redactValue } = await import('../src/redact.js');
+  // A millisecond timestamp that passes the card check, as 1 in 10 do.
+  const cookies = [{ name: 'theme', value: 'dark' }, { name: '_fbp', value: 'fb.1.1700000000004.123456' }], reply = redactValue({ cookies });
+  assert.equal(reply.cookies[1].value, 'fb.1.•••• 0004.123456');
+  for (const [method, params] of [['Network.setCookies', reply], ['Network.setCookie', reply.cookies[1]], ['Network.setCookie', { name: 'form', value: 'cvc=•••' }], ['Network.setCookie', { name: 'form', value: 'exp=••/••' }]]) {
+    const b = bridge({ outside: true }), result = await b.call(method, params, 2);
+    assert.equal(result.isError, true, method); assert.match(result.content[0].text, /a cookie value holds •[•/]*, which replaced a number that looked like card details/);
+    assert.ok(!/_fbp|0004/.test(result.content[0].text), 'the cookie is not quoted');
+    assert.deepEqual(b.sent, []); assert.equal(b.lookups(), 0); assert.ok(b.binding.pendingNavigation);
+  }
+  const b = bridge(); await b.call('Network.setCookies', { cookies });
+  assert.deepEqual(b.sent[0].params.cookies, cookies, 'the real values are sent whole');
+});

@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { acquireKernelGuard } from './window-sweep.js';
 import { contextMemoryFile } from './context-memory.js';
-import { redactStoredAddress } from './redact.js';
+import { redactStoredAddress, redactStoredName } from './redact.js';
 import { emit, getLogBuild } from './toollog.js';
 
 export const inventorySnapshotFile = (env = process.env) => join(dirname(contextMemoryFile(env)), 'inventory-last-good.json');
@@ -59,12 +59,11 @@ function withoutSecrets(snapshot) {
     if (!cut.has(key)) cut.set(key, redactStoredAddress(tab));
     return { ...tab, ...cut.get(key) };
   };
-  // Dia names a window after its active tab, so the name is read next to that tab's address, as the tab's title is, and
-  // next to that of any tab it is the title of: the active tab may be unknown, or have changed during the read.
+  // The tabs a window may be named after: the active one, and any it is the title of, as the active tab may be unknown,
+  // or have changed during the read.
   const cutName = ({ name, activeTabId, profiles }) => {
     if (name === undefined) return {};
-    const named = profiles.flatMap(profile => profile.tabs).filter(tab => tab.title === name || (activeTabId && tab.id === activeTabId));
-    return { name: [{ url: '' }, ...named].reduce((title, { url }) => redactStoredAddress({ url, title }).title, name) };
+    return { name: redactStoredName(name, profiles.flatMap(profile => profile.tabs).filter(tab => tab.title === name || (activeTabId && tab.id === activeTabId))) };
   };
   return { ...snapshot, inventory: snapshot.inventory.map(window => ({ ...window, ...cutName(window),
     profiles: window.profiles.map(profile => ({ ...profile, tabs: profile.tabs.map(cutTab) })) })) };

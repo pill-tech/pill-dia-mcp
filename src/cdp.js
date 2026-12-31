@@ -8,7 +8,7 @@ import { currentOwner, ownerContext } from "./session-owner.js";
 import { recordNavigationIntent } from "./navguard.js";
 import { navigationMetadata, tabLookupError } from './error-metadata.js';
 import { normalizeTabUrl as normalizeUrl } from "./tab-url.js";
-import { HIDDEN, redactText } from "./redact.js";
+import { heldMask, redactText } from "./redact.js";
 export { normalizeTabUrl } from "./tab-url.js";
 import { emit, observed, safeHost, safeFileExtension, recordDownloadNavigation, recordCdpCancel, logContext, setLogTarget, errorProps, errorTag, startEvaluatePhase, recordEvaluateResult } from "./toollog.js";
 import { changesInventory, inventoryCall, markInventoryChanged, throwIfCancelled, withinCall } from "./inventory-context.js";
@@ -126,6 +126,11 @@ async function fetchJsonRaw(url, options = {}, timeoutMs = HTTP_TIMEOUT_MS) {
     catch { throw new Error(`CDP returned invalid JSON from ${url} (${text.length} characters)`); }
   });
 }
+
+// What /json/version answered a diagnostic read. As above, the parser's own message stays out.
+const versionJson = response => response.json().catch(error => {
+  throw error?.name === "SyntaxError" ? new Error(`CDP returned invalid JSON from ${DEFAULT_CDP_ENDPOINT}/json/version`) : error;
+});
 
 function httpStep(url) {
   const path = new URL(url).pathname;
@@ -512,20 +517,25 @@ export function refusedNavigationUrlError(url, { endpoint = DEFAULT_CDP_ENDPOINT
   return refused('it is Dia\'s own debugging endpoint, which lists and controls the tabs of every profile. Use dia_profiles, dia_windows or dia_page_state to read tabs; other local ports are fine.');
 }
 
-// An address copied from a tool's reply has [redacted] where its secret was, and would open a broken page or send that
-// text as the credential. For addresses a caller gives: a page's own may hold the text, so dia_tab_recreate does not ask.
+// An address copied from a tool's reply has [redacted] where its secret was, or bullets where a number looked like a
+// card's, and would open a broken page or send that text as the credential. For addresses a caller gives: a page's own may
+// hold the text, so dia_tab_recreate does not ask.
+const maskedWhat = mask => mask.includes('•') ? 'a number that looked like card details' : 'a secret';
 export function redactedNavigationUrlError(url, { tool = 'dia_navigate' } = {}) {
-  if (typeof url !== 'string' || !url.includes(HIDDEN)) return null;
-  return Object.assign(new Error(`${tool} refuses this address: it holds ${HIDDEN}, which replaced a secret in an earlier reply, so it is not the real address. Use the original address, or act on the tab that already has it open by its tabId. If the address really holds that text, write its brackets as %5B and %5D.`),
+  const mask = typeof url === 'string' ? heldMask(url) : null;
+  if (!mask) return null;
+  return Object.assign(new Error(`${tool} refuses this address: it holds ${mask}, which replaced ${maskedWhat(mask)} in an earlier reply, so it is not the real address. Use the original address, or act on the tab that already has it open by its tabId. If the address really holds that text, write ${mask.includes('•') ? 'each • as %E2%80%A2' : 'its brackets as %5B and %5D'}.`),
     { tag: 'cdp_method_refused', errorClass: 'cdp_method_refused' });
 }
 
-// The same for cookies: a reply hides the value of one named like a secret (`session_token`), and written back it would
-// replace the real one and could sign the person out.
+// The same for cookies: a reply hides the value of one named like a secret (`session_token`), and a number in any that
+// looks like a card's, as 1 in 10 timestamps in milliseconds does (`_fbp`). Written back, it would replace the real one
+// and could sign the person out.
 export function redactedCookieError(method, params) {
   const cookies = method === 'Network.setCookie' ? [params] : method === 'Network.setCookies' && Array.isArray(params?.cookies) ? params.cookies : [];
-  if (!cookies.some(cookie => typeof cookie?.value === 'string' && cookie.value.includes(HIDDEN))) return null;
-  return refusedCdpError(method, `a cookie value holds ${HIDDEN}, which replaced a secret in an earlier reply, so it would overwrite the real cookie. Send only cookies whose real value you have; the others are still in the profile.`);
+  const mask = cookies.map(cookie => typeof cookie?.value === 'string' ? heldMask(cookie.value) : null).find(Boolean);
+  if (!mask) return null;
+  return refusedCdpError(method, `a cookie value holds ${mask}, which replaced ${maskedWhat(mask)} in an earlier reply, so it would overwrite the real cookie. Send only cookies whose real value you have; the others are still in the profile.`);
 }
 
 // The params to send for a command of the selected tab, given the reply of
@@ -1191,7 +1201,7 @@ export async function getSystemProcessInfo({ signal } = {}) {
       const version = await observeHttp(`${DEFAULT_CDP_ENDPOINT}/json/version`, 3000, async () => {
         const response = await fetch(`${DEFAULT_CDP_ENDPOINT}/json/version`, { signal: controller.signal });
         if (!response.ok) throw new Error('Process info unavailable');
-        return response.json();
+        return await versionJson(response);
       }, { signal });
       throwIfCancelled();
       socket = await openSocket(version.webSocketDebuggerUrl, 'Dia process info', 3000);
@@ -1213,7 +1223,7 @@ export async function withBrowserDiagnostics(operation, { signal, step = (_name,
       const version = await observeHttp(`${DEFAULT_CDP_ENDPOINT}/json/version`, 2000, async () => {
         const response = await fetch(`${DEFAULT_CDP_ENDPOINT}/json/version`, { signal: fetchSignal });
         if (!response.ok) throw new Error('Browser diagnostics unavailable');
-        return response.json();
+        return await versionJson(response);
       }, { signal });
       if (!/\/devtools\/browser\//.test(version.webSocketDebuggerUrl || '')) throw new Error('Browser socket unavailable');
       return openSocket(version.webSocketDebuggerUrl, 'Dia browser diagnostics', 2000);

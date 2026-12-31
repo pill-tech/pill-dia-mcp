@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { getSystemProcessInfo, socketTransport } from '../src/cdp.js';
+import { getSystemProcessInfo, socketTransport, withBrowserDiagnostics } from '../src/cdp.js';
 import { inventoryCall } from '../src/inventory-context.js';
 
 function fixture(t, mode = 'success') {
@@ -54,4 +54,16 @@ for (const mode of ['body-hang', 'socket-hang', 'command-hang']) test(`one deadl
 test('already aborted diagnostics never open a socket', async t => {
   const f = fixture(t), controller = new AbortController(); controller.abort(new Error('stopped'));
   await assert.rejects(getSystemProcessInfo({ signal: controller.signal }), /stopped/); assert.equal(f.sockets.length, 0);
+});
+test('a version answer that is no JSON is never quoted by a diagnostic read', async t => {
+  const f = fixture(t); let body = 'S3CR3T:x@h';
+  globalThis.fetch = async () => new Response(body);
+  for (const read of [() => getSystemProcessInfo(), () => withBrowserDiagnostics(async () => {})]) {
+    await assert.rejects(read(), error => { assert.match(error.message, /^CDP returned invalid JSON from http:\/\/[^ ]+\/json\/version$/); return true; });
+  }
+  assert.equal(f.sockets.length, 0);
+  // Any other failure of the body is passed on as it is.
+  const broken = new TypeError('terminated');
+  globalThis.fetch = async () => ({ ok: true, json: async () => { throw broken; } });
+  await assert.rejects(getSystemProcessInfo(), error => error === broken);
 });

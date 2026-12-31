@@ -97,6 +97,33 @@ test('a window named after its active tab loses what the title loses', async t =
     { url: 'https://h.test/issues?state=open', title: 'h.test/issues?state=open', name: 'h.test/issues?state=open' });
 });
 
+const HUB = 'a2'.repeat(16);
+test('a window name is read next to its tabs before a download link in it is cut', async t => {
+  const title = `app.test/d/${HUB}/S3CR3TS3CR3TS3CR3T?state=S3CR3T`, cut = `app.test/d/${HUB}/[redacted]?state=[redacted]`;
+  const url = `https://app.test/d/${HUB}/S3CR3TS3CR3TS3CR3T`;
+  for (const activeTabId of ['x', undefined, 'other']) assert.deepEqual(await stored(t, { url, title, activeTabId }), { url: `https://app.test/d/${HUB}/[redacted]`, title: cut, name: cut });
+  // A second tab of the same title, whose address tells nothing.
+  const named = [{ id: 'y', title, url: 'https://elsewhere.test/', loading: false }], row = { id: 'w', name: title, activeTabId: 'y', profiles: [{ name: 'Alpha', index: 1, tabs: [...named, { id: 'x', title, url, loading: false }] }] };
+  const f = fixture(t); await saveInventorySnapshot(inventorySnapshot([row], 10000), f.file, () => 10000);
+  assert.equal(loadInventorySnapshot(f.file).inventory[0].name, cut);
+});
+
+test('a window name that no tab explains loses what may be a secret', async t => {
+  for (const [name, cut] of [['app.test/login?state=S3CR3T', 'app.test/login?state=[redacted]'], [`app.test/d/${HUB}/S3CR3TS3CR3TS3CR3T?state=S3CR3T`, `app.test/d/${HUB}/[redacted]?state=[redacted]`],
+    ['data:text/html,<p>S3CR3T</p>', 'data:[redacted]'], ['javascript:"S3CR3T"', 'javascript:[redacted]'], ['Inbox (3)', 'Inbox (3)'], ['', '']]) {
+    for (const activeTabId of ['x', undefined, 'gone']) assert.equal((await stored(t, { url: 'https://moved.test/', title: 'Moved on', name, activeTabId })).name, cut);
+  }
+  // With no tabs at all, too.
+  const f = fixture(t); await saveInventorySnapshot(inventorySnapshot([{ id: 'w', name: 'data:,S3CR3T', profiles: [] }], 10000), f.file, () => 10000);
+  assert.equal(loadInventorySnapshot(f.file).inventory[0].name, 'data:[redacted]');
+});
+
+test('card details in a title are masked on disk, and numbers in an address are kept', async t => {
+  assert.deepEqual(await stored(t, { url: 'https://h.test/orders/4111111111111111', title: 'Card 4111 1111 1111 1111, CVC 123' }),
+    { url: 'https://h.test/orders/4111111111111111', title: 'Card •••• 1111, CVC •••', name: 'Card •••• 1111, CVC •••' });
+  assert.equal((await stored(t, { url: 'https://h.test/', title: 'Paid', name: 'Card 4111 1111 1111 1111' })).name, 'Card •••• 1111');
+});
+
 test('what a sighting leaves out of an address is cut from the shared file too', async t => {
   for (const [url, cut] of [
     ['https://maps.test/js?key=AIzaS3CR3T&v=3', 'https://maps.test/js?key=[redacted]&v=3'], ['https://h.test/?a=1&Session=S3CR3T,S3CR3T', 'https://h.test/?a=1&Session=[redacted]'],
@@ -236,10 +263,11 @@ test('per-process write throttling keeps memory fresh and admits writes at 5s', 
 });
 
 test('independent readers in one process share the write limiter', async t => {
-  const f = fixture(t); await f.reader()();
+  // No read guard, as above: the next reader could queue behind the last one's, and so lift the throttle.
+  const f = fixture(t), reader = () => f.reader({ readGuardFile: null }); await reader()();
   // Even if the file is removed, a second reader must not produce a write burst.
-  fs.unlinkSync(f.file); f.at(14999); await f.reader()(); assert.ok(!fs.existsSync(f.file));
-  f.at(15000); await f.reader()(); assert.ok(fs.existsSync(f.file));
+  fs.unlinkSync(f.file); f.at(14999); await reader()(); assert.ok(!fs.existsSync(f.file));
+  f.at(15000); await reader()(); assert.ok(fs.existsSync(f.file));
   assert.equal(loadInventorySnapshot(f.file).readAt, 15000);
   assert.deepEqual(loadInventorySnapshot(f.file).inventory, inventory);
 });

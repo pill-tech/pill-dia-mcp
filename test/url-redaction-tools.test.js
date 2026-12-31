@@ -250,3 +250,35 @@ test("a tab whose own address holds the text can still be recreated", async t =>
   assert.equal((await f.run("dia_tab_recreate", { targetId, closeOld: true })).error, undefined);
   assert.equal(f.navigated.at(-1), own);
 });
+
+test("an address whose number a reply showed as a card is refused, and the real one is opened", async t => {
+  const f = fixture(t), { targetId } = await f.open(), opened = f.navigated.length, real = "https://h.test/orders/1700000000004";
+  f.evaluated = real;
+  const shown = (await f.run("dia_evaluate", { profileName: "Charlie", targetId, expression: "location.href" })).result;
+  assert.equal(shown, "https://h.test/orders/•••• 0004");
+  for (const [tool, args] of [["dia_window_create", { keepOpen: false }], ["dia_tab_create", { target: "agent" }], ["dia_navigate", { targetId }], ["dia_cdp", { targetId, method: "Page.navigate", params: { url: shown } }]]) {
+    const { error } = await f.run(tool, { profileName: "Charlie", url: shown, ...args });
+    assert.match(error ?? "", new RegExp(`^${tool} refuses this address: it holds ••••, which replaced a number.*%E2%80%A2`), tool);
+    assert.ok(!error.includes("h.test"), "the address is not quoted");
+  }
+  assert.equal(f.navigated.length, opened);
+  for (const url of [real, "https://h.test/?q=%E2%80%A2%E2%80%A2%E2%80%A2%E2%80%A2"]) {
+    assert.equal((await f.run("dia_navigate", { profileName: "Charlie", targetId, url })).error, undefined, url);
+    assert.equal(f.navigated.at(-1), url);
+  }
+});
+
+test("a page's text is redacted before it is cut to 20,000 characters", async t => {
+  const f = fixture(t), { targetId } = await f.open(), page = { url: "https://h.test/", title: "Page", readyState: "complete" };
+  const read = async () => (await f.run("dia_page_state", { profileName: "Charlie", targetId })).result;
+  // f.run fails on any reply that holds S3CR3T. The page sends up to 30,000 characters, and either end may fall in a secret.
+  for (const end of [20_000, 30_000]) for (const into of [9, 12, 16, 20, 25]) {
+    const text = `${"-".repeat(end - into - 1)} https://user:S3CR3Tpass@h.test/ ${"+".repeat(15_000)}`.slice(0, 30_000);
+    f.evaluated = { ...page, text };
+    const shown = (await read()).text;
+    assert.ok(shown.length >= 19_900 && shown.length <= 20_010, `${end} ${into}: ${shown.length}`);
+    assert.ok(!shown.includes("user:"), `${end} ${into}`);
+  }
+  f.evaluated = { ...page, text: "short https://user:S3CR3Tpass@h.test/" }; assert.equal((await read()).text, "short https://[redacted]@h.test/");
+  f.evaluated = { ...page, text: "" }; assert.deepEqual(await read(), { ...page, text: "" });
+});

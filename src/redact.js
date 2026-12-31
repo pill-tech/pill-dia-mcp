@@ -95,13 +95,20 @@ function maskGroups(run) {
 // Text is read one logical character at a time, so a parameter is found however it is escaped (`%26`, `%2526`,
 // `\u0026`, `&amp;`), and each character is read a fixed number of times, whatever the input.
 export const HIDDEN = "[redacted]";
+// What the rules above and below leave where they cut something: that text, a card's bullets, a CVC's and an expiry's.
+const MASK = /\[redacted\]|•{3,4}|••\/••/;
+// The first mask `text` holds, or null. Text with one came from a reply, and is not what the page or cookie holds.
+export const heldMask = text => MASK.exec(text)?.[0] ?? null;
 const PREVIEW_PARAM = /(?:^|[^a-z0-9])_token$/;
+// new_password, confirmPassword, password_confirmation, password2, and a form's password[new] read as password_new.
+const PASSWORD = "(?:[a-z0-9_-]*[_-]|new|old|current|confirm|repeat|retype|verify|user|login)?(?:password|passwd|pwd)" +
+  "(?:[_-]?(?:new|old|current|confirm|confirmation|repeat|retype|verify|again|first|second|[0-9]))?";
 // Named prefixes only, so pageToken and nextToken stay.
-const SECRET_PARAM = /^(?:token|[a-z0-9_-]*[_-]token|(?:access|auth|id|refresh|session|csrf|api|bearer|preview|download|invite|reset|verify|pair|pairing|oauth)token|api[_-]?key|x[_-]api[_-]key|private[_-]?key|access[_-]?key|secret[_-]?key|client[_-]?secret|api[_-]?secret|oauth[_-]?token[_-]?secret|secret|password|passwd|pwd|auth|authorization|sig|signature|x[_-](?:amz|goog)[_-](?:signature|credential))$/;
+const SECRET_PARAM = new RegExp(`^(?:${PASSWORD}|token|[a-z0-9_-]*[_-]token|(?:access|auth|id|refresh|session|csrf|api|bearer|preview|download|invite|reset|verify|pair|pairing|oauth)token|api[_-]?key|x[_-]api[_-]key|private[_-]?key|access[_-]?key|secret[_-]?key|client[_-]?secret|api[_-]?secret|oauth[_-]?token[_-]?secret|secret|auth|authorization|sig|signature|x[_-](?:amz|goog)[_-](?:signature|credential))$`);
 const ASSIGNMENT = /=|%(?:25)*3d|\\(?:u00|x)3d/i;
 // Typed by a person, so it may hold a comma or a bracket. Every other secret is machine-made and may only hold a |, as
 // `id|secret` keys do.
-const TYPED_PARAM = /^(?:password|passwd|pwd|secret|auth|authorization)$/;
+const TYPED_PARAM = new RegExp(`^(?:${PASSWORD}|secret|auth|authorization)$`);
 const AMP_ENTITY = /^(?:amp|#0*38|#x0*26);$/i;
 const COLOUR_CODE = /\[[\d;:]*m/y;
 // What stands for a preview key instead of being one: $TOKEN, ${T}, {token}, (\w+), ***, %s, [^&]*.
@@ -286,7 +293,7 @@ function ampersandEnd(text, at) {
 
 // Cuts the spans `spanAt(text, at, name, inQuery, level)` picks from the values of the parameters in `text`. With
 // `nested`, a query name with brackets, as forms write one (`user[password]=`, `user%5Bpassword%5D=`, `token[]=`), goes
-// by its last part that is neither empty nor a number.
+// by its last part that is neither empty nor a number, or by its last two when only they name a secret (`password[new]=`).
 function cutParams(text, spanAt, nested = false) {
   if (!ASSIGNMENT.test(text)) return text;
   let out = "", kept = 0, nameAt = 0, escaped = false, inQuery = false, inRoute = false, depth = 0;
@@ -300,7 +307,7 @@ function cutParams(text, spanAt, nested = false) {
     const code = unitCode, own = unitDepth;
     const closed = group && !group.open && nameAt === at ? group : null; // Right behind a `]`.
     if (code === 61 && (nameAt < at || closed)) {
-      const name = closed ? closed.name : escaped ? decode(text, nameAt, at) : text.slice(nameAt, at);
+      const name = closed ? partsName(closed.before, closed.name) : escaped ? decode(text, nameAt, at) : text.slice(nameAt, at);
       const span = spanAt(text, next, name, inQuery || Boolean(closed), Math.max(closed ? closed.depth : depth, own));
       if (span) {
         out += text.slice(kept, span[0]) + HIDDEN;
@@ -312,11 +319,11 @@ function cutParams(text, spanAt, nested = false) {
       if (COLOUR_CODE.test(text)) next = COLOUR_CODE.lastIndex;
     }
     if (nested && code === 91 && (closed || (inQuery && nameAt < at))) { // [
-      group = closed || { name: decode(text, nameAt, at), depth };
+      group = closed || { before: "", name: decode(text, nameAt, at), depth };
       group.open = true;
     } else if (code === 93 && group?.open) { // ]
       const part = decode(text, nameAt, at);
-      if (/\D/.test(part)) group.name = part;
+      if (/\D/.test(part)) { group.before = group.name; group.name = part; }
       group.open = false;
     } else group = null;
     // A hash router's `#/`, `#!` and `#!/` start a fragment's parameters as `#` does.
@@ -456,8 +463,11 @@ export const redactTargetAddress = redactHistoryEntry;
 // Everyday names that a reply keeps (?key=PROJ-1) but that hold a credential too often to be written to disk. With those
 // always cut (token, secret, password, auth), they are the names reopenTabs in gone-windows.js drops a query for.
 const UNSTORED_PARAM = /^(?:code|key|session)$/;
-const cutUnstored = text => redactUrlSecrets(cutParams(text, (from, at, name, inQuery, level) =>
-  inQuery && UNSTORED_PARAM.test(name.toLowerCase()) ? serverValue(from, at, level).span : null));
+const cutUnstored = text => cutParams(text, (from, at, name, inQuery, level) =>
+  inQuery && UNSTORED_PARAM.test(name.toLowerCase()) ? serverValue(from, at, level).span : null);
+// A title is a page's text, so the card rules hold too. An address keeps its numbers, which are ids far more often.
+const cutStoredUrl = url => redactUrlSecrets(cutUnstored(url));
+const cutStoredTitle = title => redactText(cutUnstored(title));
 // An address that is itself the page, or a script.
 const EMBEDDED = /^\s*(?:view-source:\s*)*(?:data|javascript):/i;
 const cutEmbedded = text => EMBEDDED.exec(text)[0] + HIDDEN;
@@ -466,9 +476,20 @@ const cutEmbedded = text => EMBEDDED.exec(text)[0] + HIDDEN;
 // them. A title is read next to its address, which can show that a parameter in it is a sign-in's.
 export function redactStoredAddress({ url, title }) {
   const cut = redactHistoryEntry({ url, title }), embedded = EMBEDDED.test(url);
-  return { url: embedded ? cutEmbedded(url) : cutUnstored(cut.url),
+  return { url: embedded ? cutEmbedded(url) : cutStoredUrl(cut.url),
     // The title of an untitled page is its address.
-    title: embedded && EMBEDDED.test(title) ? cutEmbedded(title) : cutUnstored(cut.title) };
+    title: embedded && EMBEDDED.test(title) ? cutEmbedded(title) : cutStoredTitle(cut.title) };
+}
+
+// The name of a window as it may be written to disk. Dia names a window after its active tab, so the name is read next
+// to the addresses of `tabs`, those that may have given it, as each one's title is. That comes before anything else is
+// cut, as a download link's key is part of the path the two are matched by. When no tab has the name as its title, the
+// page has moved on and nothing shows what the name held: then what may be a sign-in's or a page's own text goes too.
+export function redactStoredName(name, tabs) {
+  const known = tabs.some(tab => tab.title === name);
+  if (EMBEDDED.test(name) && (!known || tabs.some(tab => EMBEDDED.test(tab.url)))) return cutEmbedded(name);
+  const cut = known ? tabs.reduce((title, { url }) => redactHistoryEntry({ url, title }).title, name) : cutCallbackParams(name).cut;
+  return cutStoredTitle(cut);
 }
 
 // A copy of a Page.getNavigationHistory result with the OAuth callback parameters in its entries cut.
@@ -479,6 +500,13 @@ export function redactNavigationHistory(result) {
 
 export const isSecretParam = name => PREVIEW_PARAM.test(name.toLowerCase()) || SECRET_PARAM.test(name.toLowerCase());
 
+// The name a field goes by, given its last two parts: the last, unless only both together name a secret, as in
+// `password[new]`. `auth[user]` and `token[type]` name none.
+function partsName(before, last) {
+  const both = `${before}_${last}`;
+  return before && !isSecretParam(last) && isSecretParam(both) ? both : last;
+}
+
 // One card pass only: a second pass could read a mask's last4 plus the digits after it as a new card.
 export function redactText(text) {
   if (typeof text !== "string") return text;
@@ -488,15 +516,34 @@ export function redactText(text) {
     .replace(EXP_LABEL, (_, label, gap) => `${label}${gap}••/••`);
 }
 
+// The first `limit` characters of a long `text`, redacted before it is cut, as a secret cut in half may no longer be
+// recognised. A reader that cannot send all of its text sends up to `limit + spare` characters. Text that long may itself
+// end inside a secret, so as much as `spare` is left off its end.
+export function redactStart(text, limit, spare) {
+  const cut = redactText(text);
+  return cut.slice(0, text.length < limit + spare ? limit : Math.max(0, Math.min(limit, cut.length - spare)));
+}
+
 function isSensitiveField(values) {
   return values.some(v => typeof v === "string" && SENSITIVE_FIELD.test(v));
 }
 
-// Whether a field's own name, as in `{name: "_token", value}` or `user[password]`, is one whose value a URL would have cut.
-// Only the attributes a form sends or finds a field by: a label is prose.
-const SECRET_NAME_ATTRS = new Set(["name", "id"]);
-const isSecretField = names => names.some(name => typeof name === "string" && name.length <= 200 &&
-  isSecretParam(name.split(/[[\]]+/).filter(part => /\D/.test(part)).at(-1) ?? ""));
+// Whether a field's own name, as in `{name: "_token", value}`, is one whose value a URL would have cut. A name goes by its
+// last part, whatever its framework joins them with: `user[password]`, `Input.Password`, `next-auth.session-token`.
+function isSecretName(name) {
+  if (typeof name !== "string" || name.length > 200) return false;
+  const parts = name.split(/[[\].:$]+/).filter(part => /\D/.test(part));
+  return isSecretParam(partsName(parts.at(-2) ?? "", parts.at(-1) ?? ""));
+}
+// Which of a field's own values are secret, by its attributes. Only those a form sends or finds a field by count: a label
+// is prose. A password input needs no name. A `<meta name="csrf-token">` has its value in `content`; so has a section of
+// a page or a file named `auth`, but as prose, which has spaces.
+function secretKeys({ name, id, type }) {
+  const named = isSecretName(name);
+  return { value: named || isSecretName(id) || (typeof type === "string" && /^password$/i.test(type)), content: named };
+}
+const holdsFieldSecret = (secret, key, item) => key === "value" ? secret.value :
+  key === "content" && secret.content && typeof item === "string" && !/\s/.test(item.trim());
 // An empty field, a flag and a missing value hold no secret, and whether a field is filled in is worth knowing.
 // A CDP handle (`<isolate>.<context>.<n>`) names a value without holding it, and the next command needs it.
 const OBJECT_HANDLE = /^-?\d{1,20}\.\d{1,20}\.\d{1,20}$/;
@@ -542,10 +589,12 @@ function redactArray(arr) {
   const isPairs = arr.length >= 2 && arr.length % 2 === 0 && arr.every(x => typeof x === "string");
   if (!isPairs) return arr.map(redactValue);
   const sensitive = isSensitiveField(arr.filter((_, i) => i % 2 === 1 && FIELD_ATTRS.has(arr[i - 1])));
-  const secret = isSecretField(arr.filter((_, i) => i % 2 === 1 && SECRET_NAME_ATTRS.has(arr[i - 1])));
+  const attributes = new Map(arr.flatMap((key, i) => i % 2 ? [] : [[key, arr[i + 1]]]));
+  const secret = secretKeys({ name: attributes.get("name"), id: attributes.get("id"), type: attributes.get("type") });
   return arr.map((item, i) => {
-    if (i % 2 === 0 || arr[i - 1] !== "value") return redactValue(item);
-    return sensitive ? maskSecret(item) : secret ? maskFilled(item) : redactValue(item);
+    if (i % 2 === 0) return redactValue(item);
+    if (sensitive && arr[i - 1] === "value") return maskSecret(item);
+    return holdsFieldSecret(secret, arr[i - 1], item) ? maskFilled(item) : redactValue(item);
   });
 }
 
@@ -554,14 +603,14 @@ export function redactValue(value) {
   if (Array.isArray(value)) return redactArray(value);
   if (value && typeof value === "object") {
     const sensitive = isSensitiveField(Object.entries(value).filter(([k]) => FIELD_ATTRS.has(k)).map(([, v]) => v));
-    const secret = isSecretField([value.name, value.id]);
+    const secret = secretKeys(value);
     const out = {}, keyFor = cutKeys(value, out);
     for (const [key, item] of Object.entries(value)) {
       const name = keyFor(key);
       if (SECRET_KEY.test(key)) out[name] = maskSecret(item);
       else if (EXP_KEY.test(key) && typeof item === "string" && EXP_VALUE.test(item)) out[name] = "[redacted]";
       else if (sensitive && key === "value") out[name] = maskSecret(item);
-      else if (secret && key === "value") out[name] = maskFilled(item);
+      else if (holdsFieldSecret(secret, key, item)) out[name] = maskFilled(item);
       else out[name] = redactValue(item);
     }
     return out;

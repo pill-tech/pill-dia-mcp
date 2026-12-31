@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { redactNavigationHistory, redactText, redactUrlSecrets, redactValue, safeErrorMessage } from "../src/redact.js";
+import { heldMask, redactNavigationHistory, redactStart, redactText, redactUrlSecrets, redactValue, safeErrorMessage } from "../src/redact.js";
 
 function oldRedactCards(text) {
   return text.replace(/(?<!\d)\d(?:[ -]*\d){12,18}(?!\d)/g, (match) => {
@@ -592,6 +592,66 @@ test("a form's bracketed name is read by its last part", () => {
   assert.deepEqual(redactNavigationHistory({ currentIndex: 0, entries: [filtered] }).entries, [filtered]);
 });
 
+test("password fields are known by any of their usual names, in an address and in a form", () => {
+  for (const name of ["new_password", "user_password", "confirm-password", "newPassword", "confirmPassword", "password_confirmation", "passwordConfirm", "password2", "user_passwd", "j_pwd",
+    "password[new]", "user[password][first]", "user[password_confirmation]", "api[key]"]) {
+    assertCut([[`https://h.test/?a=1&${name}=S3CR3T&x=1`, `https://h.test/?a=1&${name}=[redacted]&x=1`]]);
+    assert.deepEqual(redactValue({ name, value: "S3CR3T" }), { name, value: "[redacted]" });
+  }
+  // Typed by a person, so it may hold a comma.
+  assertCut([["https://h.test/?new_password=a,b;c)d&x=1", "https://h.test/?new_password=[redacted]&x=1"], ["https://h.test/?password%5Bnew%5D=a,b&x=1", "https://h.test/?password%5Bnew%5D=[redacted]&x=1"]]);
+  assertKept(["https://h.test/?password_hint=dog&password-reset=1&passwordless=1&compassword=1", "https://h.test/?password[length]=12&new[user]=bob&key[id]=1"]);
+  for (const name of ["password_hint", "password[length]", "new[user]", "auth.user", "token.type", "Reset: your password"]) assert.deepEqual(redactValue({ name, value: "abc" }), { name, value: "abc" });
+});
+
+test("a field or cookie name with dots goes by its last part", () => {
+  for (const name of ["Input.Password", "user.profile[password]", "form:password", "ctl00$Main$Password", "__Secure-next-auth.session-token", "__Secure-next-auth.session-token.0", "__Host-next-auth.csrf-token", "sb-ref-auth-token.1"]) {
+    assert.deepEqual(redactValue({ name, value: "S3CR3T", domain: "h.test" }), { name, value: "[redacted]", domain: "h.test" });
+    assert.deepEqual(redactValue(["name", name, "value", "S3CR3T"]), ["name", name, "value", "[redacted]"]);
+  }
+});
+
+test("a password input needs no name", () => {
+  for (const type of ["password", "PASSWORD"]) {
+    assert.deepEqual(redactValue({ type, value: "S3CR3T" }), { type, value: "[redacted]" });
+    assert.deepEqual(redactValue(["type", type, "class", "x", "value", "S3CR3T"]), ["type", type, "class", "x", "value", "[redacted]"]);
+    assert.deepEqual(redactValue({ type, value: "" }), { type, value: "" });
+  }
+  // The word as a value, or as the first of a list, names no field.
+  for (const kept of [["type", "text", "value", "abc"], ["password", "x", "value", "abc"], ["class", "password", "value", "abc"], { type: "text", value: "password" }]) assert.deepEqual(redactValue(kept), kept);
+});
+
+test("a meta tag named like a secret has its content masked, and prose is kept", () => {
+  for (const name of ["csrf-token", "_token"]) {
+    assert.deepEqual(redactValue({ name, content: "S3CR3T" }), { name, content: "[redacted]" });
+    assert.deepEqual(redactValue(["name", name, "content", "S3CR3T"]), ["name", name, "content", "[redacted]"]);
+  }
+  for (const kept of [{ name: "description", content: "abc" }, { name: "auth", content: "How to sign in" }, { id: "auth", content: "Overview" }, { name: "csrf-token", content: "" }, { name: "token", content: { a: 1 } }]) assert.deepEqual(redactValue(kept), kept);
+});
+
+test("text is redacted before it is cut, wherever the cut falls", () => {
+  const limit = 100, spare = 60;
+  for (const [secret, cut] of [["https://user:S3CR3Tpass@h.test/", "https://[redacted]@h.test/"], ["4111 1111 1111 1111", "•••• 1111"], [`_token="S3CR3TS3CR3T"`, `_token="[redacted]"`]]) {
+    for (let before = 0; before <= limit + spare; before++) for (const after of [0, 5, 300]) {
+      const start = `${"-".repeat(Math.max(0, before - 1))} `, whole = `${start}${secret} ${"+".repeat(after)}`;
+      // All that a page sends, which may itself end inside the secret.
+      const shown = redactStart(whole.slice(0, limit + spare), limit, spare);
+      assert.ok(!/S3C|user:|4111/.test(shown), `${before} ${after}: ${shown}`);
+      assert.ok(`${start}${cut} ${"+".repeat(after)}`.startsWith(shown), `${before} ${after}: ${shown}`);
+      assert.ok(shown.length <= limit);
+    }
+  }
+  assert.equal(redactStart("x".repeat(1000).slice(0, 160), limit, spare), "x".repeat(100));
+  assert.equal(redactStart("short", limit, spare), "short"); assert.equal(redactStart("", limit, spare), "");
+});
+
+test("a mask is found in what a reply showed, and nowhere else", () => {
+  for (const [text, mask] of [[`?_token=${"abc12345"}`, "[redacted]"], ["fb.1.1700000000004.5", "••••"], ["?cvc=123", "•••"], ["?exp=12/29", "••/••"]]) {
+    assert.equal(heldMask(text), null); assert.equal(heldMask(redactText(text)), mask, text);
+  }
+  for (const text of ["", "a • b", "••", "[REDACTED]", "%5Bredacted%5D"]) assert.equal(heldMask(text), null);
+});
+
 test("a form field named like a secret parameter has its value masked, filled in or not", () => {
   for (const name of ["_token", "csrf_token", "password", "user[password]", "user[tokens][0][api_key]", "Authorization"]) {
     assert.deepEqual(redactValue({ name, type: "hidden", value: "S3CR3T" }), { name, type: "hidden", value: "[redacted]" });
@@ -623,7 +683,7 @@ test("cutting URL secrets twice changes nothing, over any mix of the pieces it r
     "https://", "https%3A%2F%2F", "@", "%40", ":", "/", "?", "#", "=", "é", "%3f", "%41", "\\u0026", "\\u0041", "\\n", "MAX", "-", "==", "/d/", "%2Fd%2F", hub, linkToken,
     `/d/${hub}/${linkToken}`, "d", "_", "token=", "&password=", "?sig%3D", "#t=pd_abc", "t=", "pd_", "&amp;", "%2526", "%253D", "\\/", "\\\\u0026", '_token="abcdefgh"',
     '?token="', "?password='", '?token=\\"', "?pwd=$'", "%22", "%2522", "\\u0022", "+", "+key+", "${", "${t}", "$VAR", "(", ".concat(", "#/", "#!", "amp;", "%3B", "#38;", "\u001b[1m", "accessToken=",
-    "[", "]", "%5B", "%5D", "%255B", "?user[password]=", "&user%5Bpassword%5D=", "?u%255Btoken%255D%253D", "[token]=", "?token[]=", "user", "[0]"];
+    "[", "]", "%5B", "%5D", "%255B", "?password[new]=", "&api[", "key]=", "password", "?new_password=", "?user[password]=", "&user%5Bpassword%5D=", "?u%255Btoken%255D%253D", "[token]=", "?token[]=", "user", "[0]"];
   let seed = 0x5eed1234;
   const next = () => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) >>> 8;
   for (let i = 0; i < 60_000; i++) {
@@ -638,7 +698,7 @@ test("adversarial text is cut in linear time", () => {
   const pieces = ["%25", "%", "\\", "?token=", "?token=,", ",", "?token=%", '_token="', "_token='a_token=", "_token==", "https://", "https%3a%2f%2f", "https%253a%252f%252f",
     "https://a@", "https:/", "https://https%3a%2f%2f", "&", "&amp;", "=", "%3d", "?token", "/d/", `/d/${hub}/`, "?password=)", "?t=p", "?token=[redacted]", "\\u0026token=",
     '?token="', '?token="+', "?token='a?token=\"", '?token=\\"', "?password=a,", "?password=a,b", "?token=${", "&amp", "&#0", "%26amp%3B", "#/", "#!", "\u001b[", "\u001b[1m",
-    "?a[", "[", "]", "?a[b]", "[0]", "?a[password]=", "?a%5Bpassword%5D=", "?a[password]"];
+    "?a[", "[", "]", "?a[b]", "[0]", "?a[password]=", "?a%5Bpassword%5D=", "?a[password]", "?password[new]=", "[password", "?password-", "?_password"];
   const time = (piece, length) => {
     const text = piece.repeat(Math.ceil(length / piece.length));
     const started = performance.now();
