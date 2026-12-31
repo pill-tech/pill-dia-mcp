@@ -518,10 +518,15 @@ export function redactText(text) {
 
 // The first `limit` characters of a long `text`, redacted before it is cut, as a secret cut in half may no longer be
 // recognised. A reader that cannot send all of its text sends up to `limit + spare` characters. Text that long may itself
-// end inside a secret, so as much as `spare` is left off its end.
+// end inside a secret, so only the start that reads the same without its last `spare` characters is shown. They are left
+// off before redaction, which can shorten a text full of secrets by more than `spare`.
 export function redactStart(text, limit, spare) {
-  const cut = redactText(text);
-  return cut.slice(0, text.length < limit + spare ? limit : Math.max(0, Math.min(limit, cut.length - spare)));
+  const cut = redactText(text).slice(0, limit);
+  if (text.length < limit + spare) return cut;
+  const sooner = redactText(text.slice(0, -spare));
+  let same = 0;
+  while (same < cut.length && cut[same] === sooner[same]) same++;
+  return cut.slice(0, same);
 }
 
 function isSensitiveField(values) {
@@ -537,10 +542,11 @@ function isSecretName(name) {
 }
 // Which of a field's own values are secret, by its attributes. Only those a form sends or finds a field by count: a label
 // is prose. A password input needs no name. A `<meta name="csrf-token">` has its value in `content`; so has a section of
-// a page or a file named `auth`, but as prose, which has spaces.
-function secretKeys({ name, id, type }) {
-  const named = isSecretName(name);
-  return { value: named || isSecretName(id) || (typeof type === "string" && /^password$/i.test(type)), content: named };
+// a page or a file named `auth`, but as prose, which has spaces. A flat list may hold several fields, so each attribute
+// is given as all of its values, and one that is secret hides them all.
+function secretKeys(names, ids, types) {
+  const named = names.some(isSecretName);
+  return { value: named || ids.some(isSecretName) || types.some(type => typeof type === "string" && /^password$/i.test(type)), content: named };
 }
 const holdsFieldSecret = (secret, key, item) => key === "value" ? secret.value :
   key === "content" && secret.content && typeof item === "string" && !/\s/.test(item.trim());
@@ -589,8 +595,8 @@ function redactArray(arr) {
   const isPairs = arr.length >= 2 && arr.length % 2 === 0 && arr.every(x => typeof x === "string");
   if (!isPairs) return arr.map(redactValue);
   const sensitive = isSensitiveField(arr.filter((_, i) => i % 2 === 1 && FIELD_ATTRS.has(arr[i - 1])));
-  const attributes = new Map(arr.flatMap((key, i) => i % 2 ? [] : [[key, arr[i + 1]]]));
-  const secret = secretKeys({ name: attributes.get("name"), id: attributes.get("id"), type: attributes.get("type") });
+  const valuesOf = key => arr.filter((_, i) => i % 2 === 1 && arr[i - 1] === key);
+  const secret = secretKeys(valuesOf("name"), valuesOf("id"), valuesOf("type"));
   return arr.map((item, i) => {
     if (i % 2 === 0) return redactValue(item);
     if (sensitive && arr[i - 1] === "value") return maskSecret(item);
@@ -603,7 +609,7 @@ export function redactValue(value) {
   if (Array.isArray(value)) return redactArray(value);
   if (value && typeof value === "object") {
     const sensitive = isSensitiveField(Object.entries(value).filter(([k]) => FIELD_ATTRS.has(k)).map(([, v]) => v));
-    const secret = secretKeys(value);
+    const secret = secretKeys([value.name], [value.id], [value.type]);
     const out = {}, keyFor = cutKeys(value, out);
     for (const [key, item] of Object.entries(value)) {
       const name = keyFor(key);

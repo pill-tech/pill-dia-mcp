@@ -268,6 +268,13 @@ test("an address whose number a reply showed as a card is refused, and the real 
   }
 });
 
+test("a script's flat list of several fields hides a password that is not the last of them", async t => {
+  const f = fixture(t), { targetId } = await f.open();
+  f.evaluated = ["name", "password", "value", "S3CR3T", "name", "email", "value", "bob"];
+  assert.deepEqual((await f.run("dia_evaluate", { profileName: "Charlie", targetId, expression: "fields" })).result.result.value,
+    ["name", "password", "value", "[redacted]", "name", "email", "value", "[redacted]"]);
+});
+
 test("a page's text is redacted before it is cut to 20,000 characters", async t => {
   const f = fixture(t), { targetId } = await f.open(), page = { url: "https://h.test/", title: "Page", readyState: "complete" };
   const read = async () => (await f.run("dia_page_state", { profileName: "Charlie", targetId })).result;
@@ -279,6 +286,11 @@ test("a page's text is redacted before it is cut to 20,000 characters", async t 
     assert.ok(shown.length >= 19_900 && shown.length <= 20_010, `${end} ${into}: ${shown.length}`);
     assert.ok(!shown.includes("user:"), `${end} ${into}`);
   }
+  // Links whose tokens are most of the page: what is left once they are cut is far shorter, and is still shown.
+  const link = `{"url":"https://h.test/a?X-Amz-Security-Token=${"S3CR3T".repeat(150)}&x=1"},\n`, cut = `{"url":"https://h.test/a?X-Amz-Security-Token=[redacted]&x=1"},\n`;
+  f.evaluated = { ...page, text: link.repeat(40).slice(0, 30_000) };
+  const links = (await read()).text, whole = Math.floor(20_000 / link.length);
+  assert.ok(links.startsWith(cut.repeat(whole)) && cut.repeat(whole + 1).startsWith(links), links);
   f.evaluated = { ...page, text: "short https://user:S3CR3Tpass@h.test/" }; assert.equal((await read()).text, "short https://[redacted]@h.test/");
   f.evaluated = { ...page, text: "" }; assert.deepEqual(await read(), { ...page, text: "" });
 });

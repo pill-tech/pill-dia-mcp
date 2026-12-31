@@ -621,6 +621,19 @@ test("a password input needs no name", () => {
   for (const kept of [["type", "text", "value", "abc"], ["password", "x", "value", "abc"], ["class", "password", "value", "abc"], { type: "text", value: "password" }]) assert.deepEqual(redactValue(kept), kept);
 });
 
+test("a flat list of several fields is masked when any of them is secret, wherever it stands", () => {
+  const bob = ["name", "email", "value", "bob"], hidden = ["name", "email", "value", "[redacted]"];
+  for (const field of [["name", "password"], ["id", "password"], ["type", "password"], ["name", "_token"]]) {
+    const own = [...field, "value", "S3CR3T"], cut = [...field, "value", "[redacted]"];
+    assert.deepEqual(redactValue([...own, ...bob]), [...cut, ...hidden]);
+    assert.deepEqual(redactValue([...bob, ...own]), [...hidden, ...cut]);
+    // A later field of the same kind does not take its place.
+    assert.deepEqual(redactValue([...own, field[0], "email", "value", "bob"]), [...cut, field[0], "email", "value", "[redacted]"]);
+  }
+  assert.deepEqual(redactValue(["name", "csrf-token", "content", "S3CR3T", "name", "author", "content", "bob"]), ["name", "csrf-token", "content", "[redacted]", "name", "author", "content", "[redacted]"]);
+  assert.deepEqual(redactValue([...bob, "name", "city", "value", "x"]), [...bob, "name", "city", "value", "x"]);
+});
+
 test("a meta tag named like a secret has its content masked, and prose is kept", () => {
   for (const name of ["csrf-token", "_token"]) {
     assert.deepEqual(redactValue({ name, content: "S3CR3T" }), { name, content: "[redacted]" });
@@ -643,6 +656,20 @@ test("text is redacted before it is cut, wherever the cut falls", () => {
   }
   assert.equal(redactStart("x".repeat(1000).slice(0, 160), limit, spare), "x".repeat(100));
   assert.equal(redactStart("short", limit, spare), "short"); assert.equal(redactStart("", limit, spare), "");
+});
+
+test("a text that redaction shortens a lot still shows its start", () => {
+  const limit = 2000, spare = 1000, token = "S3CR3T".repeat(50);
+  for (const [line, cut] of [[`GET /a?access_token=${token}&x=1\n`, "GET /a?access_token=[redacted]&x=1\n"],
+    [`{"url":"https://h.test/a?X-Amz-Security-Token=${token}&x=1"},\n`, `{"url":"https://h.test/a?X-Amz-Security-Token=[redacted]&x=1"},\n`]]) {
+    // Every place in a line that the text sent, or the text less its spare end, can stop.
+    for (let before = 0; before <= line.length; before++) {
+      const start = "-".repeat(before) + "\n", shown = redactStart((start + line.repeat(20)).slice(0, limit + spare), limit, spare);
+      const whole = Math.floor((limit - start.length) / line.length);
+      assert.ok((start + cut.repeat(20)).startsWith(shown), `${before}: ${shown}`);
+      assert.ok(shown.startsWith(start + cut.repeat(whole)), `${before}: ${shown}`);
+    }
+  }
 });
 
 test("a mask is found in what a reply showed, and nowhere else", () => {
