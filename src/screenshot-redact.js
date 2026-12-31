@@ -24,7 +24,7 @@ export function isPaymentHost(url) {
 
 // Runs in the page, in an isolated world, from its own source text: it can use nothing outside itself. It answers with
 // counts only, as a field's value must never leave the page.
-export function fieldMask(action, { token, fieldNames, hideNested = false, restoreMs, paintMs, whetherShown = false, beyondViewport = false }) {
+export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, whetherShown = false, beyondViewport = false }) {
   const MASKED = 'data-pill-screenshot-masked', OPAQUE = 'data-pill-screenshot-masked-opaque', HIDDEN = 'data-pill-screenshot-hidden';
   const masks = globalThis.__pillScreenshotMasks ||= new Map();
   // Repeated ids that no element has: more specific than a page's own !important rule.
@@ -134,15 +134,41 @@ export function fieldMask(action, { token, fieldNames, hideNested = false, resto
     return undefined;
   };
 
-  // The second frame starts once the first, which has the mask, was drawn. A page that is not shown draws none. Asking it
-  // for one anyway can leave Chromium unable to finish its capture, or the ones after it, so this waits until it is shown.
+  // Whether what is covered now was drawn. An animation frame only says that Chromium began to: one that is slow to draw,
+  // as after a tab in the background is woken, is captured as it was before. Chromium names an element it was asked to time
+  // only after it handed on the frame that first shows it, so a mark is put in the page, too faint to change a pixel. It
+  // keeps changing, as Chromium may tell of a frame only with a later one. A page that is not shown draws nothing. Asking it
+  // for a frame anyway can leave Chromium unable to finish its capture, or the ones after it, so this waits until it is shown.
   if (action === 'drawn') return new Promise(resolve => {
+    const mark = document.createElementNS('http://www.w3.org/1999/xhtml', 'span');
+    let ended = false;
+    const end = painted => {
+      if (ended) return;
+      ended = true;
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', start);
+      observer.disconnect();
+      mark.remove();
+      resolve({ uncovered: 0, painted });
+    };
+    const observer = new PerformanceObserver(list => { if (list.getEntries().some(({ element }) => element === mark)) end(true); });
+    const change = faint => {
+      if (ended) return;
+      mark.style.setProperty('opacity', faint ? '0.0005' : '0.0015', 'important');
+      requestAnimationFrame(() => change(!faint));
+    };
     const start = () => {
       if (document.visibilityState === 'hidden') return;
       document.removeEventListener('visibilitychange', start);
-      requestAnimationFrame(() => requestAnimationFrame(() => resolve({ uncovered: 0, painted: true })));
+      observer.observe({ type: 'element' });
+      mark.setAttribute('elementtiming', 'pill-screenshot');
+      mark.setAttribute('aria-hidden', 'true');
+      mark.textContent = '.';
+      mark.style.cssText = 'all: initial !important; position: fixed !important; inset: 0 auto auto 0 !important; font: 16px monospace !important; color: #000 !important; pointer-events: none !important; z-index: 2147483647 !important;';
+      change(true);
+      document.documentElement.append(mark);
     };
-    setTimeout(() => { document.removeEventListener('visibilitychange', start); resolve({ uncovered: 0, painted: false }); }, paintMs);
+    const timer = setTimeout(end, paintMs, false);
     document.addEventListener('visibilitychange', start);
     start();
   });
@@ -156,12 +182,15 @@ export function fieldMask(action, { token, fieldNames, hideNested = false, resto
   if (action === 'hide') {
     if (!this.isConnected) return { covered: 0, uncovered: 0, shown: false };
     if (this.ownerDocument !== document) return { wrongDocument: true, uncovered: 0 }; // its own document must hide it
+    // As the page has it, so before it is hidden here. Another server's capture may have hidden it.
+    const isVisible = this.hasAttribute(HIDDEN) || this.checkVisibility({ opacityProperty: true, visibilityProperty: true });
     const state = { covered: 1, uncovered: masks.has(token) && hide(masks.get(token), this) ? 0 : 1 };
     if (!whetherShown) return state;
-    // Whether the image would have had it: not when it is scrolled away, or in a closed part of the page.
+    if (!isVisible) return { ...state, shown: false };
+    // Whether the image would have had it: not when it is scrolled away, has no size, or is in a closed part of the page.
     return new Promise(resolve => {
       const answer = shown => { observer.disconnect(); resolve({ ...state, shown }); };
-      const observer = new IntersectionObserver(entries => answer(entries.at(-1).isIntersecting), beyondViewport ? { rootMargin: '1000000px' } : {});
+      const observer = new IntersectionObserver(entries => { const { width, height } = entries.at(-1).intersectionRect; answer(width > 0 && height > 0); }, beyondViewport ? { rootMargin: '1000000px' } : {});
       setTimeout(answer, paintMs, true);
       observer.observe(this);
     });
@@ -202,16 +231,16 @@ export function fieldMask(action, { token, fieldNames, hideNested = false, resto
     }
     for (const frame of root.querySelectorAll(FRAMES)) {
       mask.known.add(frame);
-      // Those of another origin. A fenced frame is never named to the caller, so it is hidden at any depth.
-      if ((hideNested || frame.localName === 'fencedframe') && !frame.contentDocument && !hide(mask, frame)) uncovered++;
+      // It is never named to the caller, who hides or covers the others.
+      if (frame.localName === 'fencedframe' && !hide(mask, frame)) uncovered++;
     }
   }
   return { covered: mask.fields.size + mask.frames.size, uncovered, asleep: document.visibilityState === 'hidden' };
 }
 
 // Never quotes the page. Its words must not read as a lost connection either (see isStaleCdpError and errorTag).
-function unmaskedError(where, cause) {
-  return Object.assign(new Error(`No screenshot was taken: the card and password fields in ${where} could not be hidden first, so the image could have shown them. Wait for the page to finish loading and try again, or read it with dia_page_state.`, cause && { cause }),
+function unmaskedError(where, cause, advice = 'Wait for the page to finish loading and try again') {
+  return Object.assign(new Error(`No screenshot was taken: the card and password fields in ${where} could not be hidden first, so the image could have shown them. ${advice}, or read it with dia_page_state.`, cause && { cause }),
     { unmasked: true });
 }
 const isGone = error => error?.cdpProtocolError === true && /No frame (?:for|with) given id|Frame with the given id (?:was not|does not)|Session with given id not found/i.test(error.message);
@@ -228,10 +257,10 @@ async function settleAll(promises) {
 const framesOf = (tree, parentId) => tree?.frame?.id
   ? [{ id: tree.frame.id, loaderId: tree.frame.loaderId, url: tree.frame.url, parentId }, ...(tree.childFrames || []).flatMap(child => framesOf(child, tree.frame.id))] : [];
 
-function createMask({ send, onEvent, timeoutMs, beyondViewport = false }) {
+function createMask({ send, onEvent, timeoutMs, holdUntilRun, beyondViewport = false, focusEmulated = false }) {
   const token = randomUUID();
   let deadline; // for all iframe sessions together, from when the page itself is covered
-  let asleep = false, awake = false;
+  let asleep = false, awake = false, filmed; // whether this mask started a screencast, once it tried to
   // A session's `frames` are the documents its process holds, `hidden` the ids of those its page hides.
   const top = { id: undefined, depth: 0, frames: [], hidden: new Set(), parent: null, gone: false, out: false };
   const children = new Map();
@@ -275,7 +304,7 @@ function createMask({ send, onEvent, timeoutMs, beyondViewport = false }) {
         if (!Number.isInteger(executionContextId)) throw unmaskedError('the page');
         const frame = { id, loaderId, url, parentId, executionContextId, covered: false, undrawn: false };
         session.frames.push(frame); // before it runs: one that is given up on may still have covered fields
-        const state = await run(session, 'mask', { executionContextId }, { restoreMs: RESTORE_MS, hideNested: session.depth === MAX_DEPTH });
+        const state = await run(session, 'mask', { executionContextId }, { restoreMs: RESTORE_MS });
         frame.covered = true;
         frame.undrawn = state.covered > 0;
         if (session === top && state.asleep) asleep = true;
@@ -316,7 +345,8 @@ function createMask({ send, onEvent, timeoutMs, beyondViewport = false }) {
       if (!payment) throw unmaskedError('a frame of the page', failure);
       shown = true;
     }
-    if (payment && shown) throw unmaskedError(`the payment frame of ${new URL(url).hostname}`, error);
+    // Chromium does not draw one that is scrolled away, however long the caller waits.
+    if (payment && shown) throw unmaskedError(`the payment frame of ${new URL(url).hostname}`, error, beyondViewport ? 'Scroll that frame into view and try again' : undefined);
   }
 
   async function maskSession(session) {
@@ -324,12 +354,8 @@ function createMask({ send, onEvent, timeoutMs, beyondViewport = false }) {
     if (!main) throw unmaskedError('the page');
     session.url = main.url || session.url;
     session.main = main.id;
-    const watch = async () => {
-      if (session.depth === MAX_DEPTH) return;
-      // Off first: Chromium does not name again the iframes a mask that was cut short left attached.
-      await settleAll([attach(session, false), attach(session, true)]);
-    };
-    await settleAll([maskFrame(session, main), watch()]);
+    // Off first: Chromium does not name again the iframes a mask that was cut short left attached.
+    await settleAll([maskFrame(session, main), attach(session, false), attach(session, true)]);
     // A document before those in it, as it is the one that can hide them.
     for (let within = [main.id], left = nested; left.length;) {
       const next = left.filter(({ parentId }) => within.includes(parentId));
@@ -352,7 +378,8 @@ function createMask({ send, onEvent, timeoutMs, beyondViewport = false }) {
   async function maskChild(child) {
     if (child.gone || isOut(child)) return;
     try {
-      if (++started > MAX_CHILD_SESSIONS) throw unmaskedError('a frame');
+      // Those nested too deep are only attached to be told of, also ones that load late or that no script can find.
+      if (child.depth > MAX_DEPTH || ++started > MAX_CHILD_SESSIONS) throw unmaskedError('a frame');
       await maskSession(child);
     } catch (error) { await hideChild(child, error); }
   }
@@ -372,6 +399,17 @@ function createMask({ send, onEvent, timeoutMs, beyondViewport = false }) {
     awake = true;
     try { await command(top, 'Emulation.setFocusEmulationEnabled', { enabled: true }); }
     catch (error) { if (!isFrameProblem(error)) throw error; } // so nothing will be drawn
+  }
+  // For a tab in the background, Chromium does not tell what was drawn, or hands it on only once a second, unless something
+  // films it. Of so many frames it sends none, so no pixel of the page leaves it. A caller's own screencast does as well.
+  async function film() {
+    if (filmed !== undefined) return;
+    filmed = true; // before it is known, so that clear() ends one that is given up on
+    try { await command(top, 'Page.startScreencast', { format: 'jpeg', maxWidth: 64, maxHeight: 64, everyNthFrame: 0x7fffffff }, { ms: CLEAR_STEP_MS }); }
+    catch (error) {
+      if (!isFrameProblem(error)) throw error;
+      if (error.cdpProtocolError) filmed = false;
+    }
   }
   // Chromium captures what a document drew last, and a busy one may not have drawn since it was covered.
   async function drawFrame(session, frame) {
@@ -437,9 +475,10 @@ function createMask({ send, onEvent, timeoutMs, beyondViewport = false }) {
           const undrawn = [top, ...children.values()].filter(session => !session.gone).flatMap(session => session.frames.filter(frame => frame.undrawn && !isFrameOut(session, frame.id)).map(frame => [session, frame]));
           if (!undrawn.length) break;
           await wake();
+          await film();
           await settleAll(undrawn.map(([session, frame]) => drawFrame(session, frame)));
         }
-        if (asleep) await keepDrawing();
+        if (asleep || focusEmulated) await keepDrawing(); // one the caller had told that it is in front may be in the background
       } catch (error) { throw error?.cdpProtocolError === true ? unmaskedError('the page', error) : error; }
     },
     // Whether every field stayed covered until now. Runs whatever became of the capture, or of the call it was for.
@@ -449,7 +488,13 @@ function createMask({ send, onEvent, timeoutMs, beyondViewport = false }) {
       try { covered = await verify(always); } catch { /* Not known to be covered. */ }
       const undo = async (method, params) => { try { await send(method, params, always); } catch { clean = false; } };
       if (awake) await undo('Emulation.setFocusEmulationEnabled', { enabled: false });
-      await undo('Target.setAutoAttach', { autoAttach: false, waitForDebuggerOnStart: false, flatten: true });
+      // While a dialog holds the page, it is not uncovered yet, and the image that was given up on still has to be drawn.
+      const finish = async () => {
+        if (filmed) await undo('Page.stopScreencast', {});
+        await undo('Target.setAutoAttach', { autoAttach: false, waitForDebuggerOnStart: false, flatten: true });
+      };
+      if (holdUntilRun?.(finish)) clean = false;
+      else await finish();
       stopEvents();
       // One that came up to now may have been in the image, and was not covered.
       if ([...children.values()].some(child => !child.started && !isOut(child))) covered = false;
@@ -460,9 +505,11 @@ function createMask({ send, onEvent, timeoutMs, beyondViewport = false }) {
 
 // Runs `capture` with the page's card and password fields covered, and gives its result only if they stayed so.
 // `page.send(method, params, { sessionId, timeoutMs, always })` sends one command on the capture's own connection
-// (`always`: also once the call was cancelled), `page.onEvent(listener)` hands on its events until the function it
-// returns is called, `page.beyondViewport` says that the image may hold more than the tab shows, `page.onDetach()` hears
-// that sessions of its iframes ended, and `page.onUnclean()` that the connection was not left as it was.
+// (`always`: also once the call was cancelled, or while a dialog holds the page), `page.onEvent(listener)` hands on its
+// events until the function it returns is called, `page.beyondViewport` says that the image may hold more than the tab
+// shows, `page.focusEmulated` that the caller had the page believe that it is in front, `page.holdUntilRun(finish)` runs
+// `finish` once a dialog that holds the page is answered, or gives false when there is none, `page.onDetach()` hears that
+// sessions of its iframes ended, and `page.onUnclean()` that the connection was not left as it was.
 export async function captureMasked(page, capture) {
   for (let attempt = 1; ; attempt++) {
     const mask = createMask(page);

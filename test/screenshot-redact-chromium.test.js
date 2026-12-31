@@ -9,6 +9,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fieldMask } from '../src/screenshot-redact.js';
 import { SCREENSHOT_FIELD } from '../src/redact.js';
+import { ownerContext } from '../src/session-owner.js';
 
 function findChromium() {
   if (process.env.PILL_TEST_CHROMIUM) return process.env.PILL_TEST_CHROMIUM;
@@ -22,6 +23,7 @@ const hanging = { ...options, timeout: 240_000 }; // see settled
 
 const FIRST = { card: '4111 1111 1111 1111', cvc: '123', month: '2031-04' }, SECOND = { card: '5555 5555 5555 4444', cvc: '987', month: '2038-11' };
 const setter = `addEventListener('message', ({ data }) => { if (data === 'stuck') globalThis.stuck = true; if (data.card) { fill(data); for (const frame of document.querySelectorAll('iframe')) frame.contentWindow.postMessage(data, '*'); } });`;
+const three = place => `<!doctype html><p></p><script nonce="n">const frame = document.createElement('iframe'); addEventListener('message', ({ data }) => { ${place} });</script>`;
 const PAGES = {
   '/checkout': `<!doctype html><title>Checkout</title><style nonce="n">
       input, select { font: 20px monospace; display: block; color: black; transition: color 2s, -webkit-text-fill-color 2s; }
@@ -54,10 +56,21 @@ const PAGES = {
   '/filled': `<!doctype html><input name="cvc"><script nonce="n">document.querySelector('input').value = '${FIRST.card}';</script>`,
   // An iframe of another origin in a frame of the page's own, that stops answering when told to.
   '/outer': `<!doctype html>Order<iframe src="/holder" width="500" height="200"></iframe><script nonce="n">function fill() {} ${setter}</script>`,
-  '/holder': `<!doctype html>Pay<iframe src="http://pay.test:PORT/stuck" width="400" height="100"></iframe><script nonce="n">function fill() {} ${setter}</script>`,
+  '/holder': `<!doctype html><iframe src="http://pay.test:PORT/stuck" width="400" height="100"></iframe><script nonce="n">function fill() {} ${setter}</script>`,
   '/stuck': `<!doctype html><input name="cvc" style="font-size:20px"><script nonce="n">function fill(d) { document.querySelector('input').value = d.card; if (d.stuck) { top.postMessage('stuck', '*'); setTimeout(() => { for (;;); }, 200); } } ${setter}</script>`,
   // A payment provider's iframe, further down than the tab shows.
   '/below': `<!doctype html>Order<p></p><iframe src="http://live.adyen.com:PORT/stuck" width="400" height="100"></iframe><script nonce="n">document.querySelector('p').style.height = '3000px'; function fill() {} ${setter}</script>`,
+  // Slow to draw, each time it is shown again: the blurs are drawn anew.
+  '/slow': `<!doctype html><iframe src="http://pay.test:PORT/slowcard" width="860" height="700"></iframe><script nonce="n">function fill() {} ${setter}</script>`,
+  '/slowcard': `<!doctype html><style nonce="n">div { position: absolute; inset: 0; filter: blur(24px); background: repeating-conic-gradient(#fee 0 3deg, #eef 0 7deg); } input { position: relative; z-index: 9; background: #fff; font-size: 20px; }</style>
+    <input name="cvc">${'<div></div>'.repeat(30)}<script nonce="n">function fill(d) { document.querySelector('input').value = d.card; } ${setter}</script>`,
+  // Four sites, each in the one before. The third puts the last where no script finds it, or only once it is told to.
+  ...Object.fromEntries(['closed', 'late', 'payment'].flatMap(kind => [[`/deep-${kind}`, 'http://pay.test:PORT/one'], [`/one-${kind}`, 'http://bank.test:PORT/two'], [`/two-${kind}`, 'http://third.test:PORT/three']]
+    .map(([path, next]) => [path, `<!doctype html><iframe src="${next}-${kind}" width="500" height="300"></iframe><script nonce="n">addEventListener('message', ({ data }) => frames[0].postMessage(data, '*'));</script>`]))),
+  '/three-closed': three("document.querySelector('p').attachShadow({ mode: 'closed' }).append(frame); frame.src = data;"),
+  '/three-late': three("if (frame.isConnected) frame.src = data; else document.body.append(frame);"),
+  '/three-payment': three("document.body.append(frame); frame.src = data;"),
+  '/other': `<!doctype html><input name="cvc"><script nonce="n">document.querySelector('input').value = '${SECOND.card}';</script>`,
   '/blank': '<!doctype html><title>Other tab</title>'
 };
 
@@ -97,7 +110,7 @@ const closeAll = async () => { for (const id of opened.splice(0)) await fetch(`h
 };
 afterEach(closeAll);
 async function open(path) {
-  const expected = await iframes() + ({ '/checkout': 2, '/framed': 2, '/busy': 1, '/outer': 1, '/below': 1 }[path] || 0); // those of another origin
+  const expected = await iframes() + ({ '/checkout': 2, '/framed': 2, '/busy': 1, '/outer': 1, '/below': 1, '/slow': 1, '/deep-closed': 3, '/deep-late': 3, '/deep-payment': 3 }[path] || 0); // those of another origin
   const { id } = await (await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(base + path)}`, { method: 'PUT' })).json();
   for (let i = 0; i < 50 && await iframes() < expected; i++) await sleep(100);
   assert.ok(await iframes() >= expected, 'its iframes loaded');
@@ -196,7 +209,7 @@ test('a page is asked for a frame only while it is shown', options, async () => 
     document.body.innerHTML = '<input name="cvc" value="123">';
     const { covered, uncovered, asleep } = fieldMask('mask', options), { painted } = await fieldMask('drawn', options);
     return [asleep, asked, covered, uncovered, painted, fieldMask('unmask', options).uncovered].join();`);
-  assert.equal(await evaluate(page, mask), 'false,1,1,0,false,0');
+  assert.equal(await evaluate(page, mask), 'false,1,1,0,true,0');
   await open('/blank');
   assert.equal(await evaluate(page, mask), 'true,0,1,0,false,0');
   // Its image is taken as if it was shown, and it is in the background again after.
@@ -344,4 +357,127 @@ for (const background of [false, true]) test(`an iframe last drawn with its digi
   assert.ok(raws.size >= 2, 'the digits show without the mask');
   assert.equal(masked.size, 1, 'other digits, same image');
   assert.ok(!raws.has([...masked][0]));
+});
+
+for (const [what, path, script] of [['an iframe', '/slow', ''], ['a page', '/slowcard', '']]) {
+  test(`${what} that is slow to draw does not show its digits in the first image after its tab went to the background`, hanging, async t => {
+    const front = await open(path), seen = [], known = {};
+    await fill(front, FIRST); known[await rawCapture(front)] = 'DIGITS'; known[await cdp.screenshotTarget(front)] = 'dots';
+    await fill(front, SECOND); known[await rawCapture(front)] = 'DIGITS';
+    assert.equal(Object.keys(known).length, 3, 'the digits show without the mask');
+    if (path === '/slow') { await evaluate(front, `document.querySelector('iframe').style.visibility = 'hidden'`); await sleep(500); known[await rawCapture(front)] = 'left out'; }
+    await closeAll();
+    for (let round = 0; round < 12; round++) {
+      const page = await open(path);
+      await fill(page, round % 2 ? SECOND : FIRST);
+      await rawCapture(page); // so that it was drawn with the digits showing
+      await open('/blank');
+      assert.equal(await evaluate(page, 'document.visibilityState'), 'hidden');
+      try { seen.push(known[await cdp.screenshotTarget(page)] || 'other'); }
+      catch (error) { seen.push(/Timed out/.test(error.message) ? 'hung' : /^No screenshot was taken/.test(error.message) ? 'refused' : error.message); }
+      await closeAll();
+    }
+    t.diagnostic(seen.join());
+    assert.deepEqual(seen.filter(what => !['dots', 'left out', 'hung', 'refused'].includes(what)), []);
+    assert.ok(seen.filter(what => what === 'dots').length > 6, 'and mostly it is captured');
+  });
+}
+
+for (const kind of ['closed', 'late']) test(`an iframe of a fourth site is left out ${kind === 'late' ? 'when it loads while the image is taken' : 'where no script can find it'}`, options, async () => {
+  const raws = [], images = [];
+  for (const path of ['/filled', '/other']) {
+    const page = await open(`/deep-${kind}`), load = () => evaluate(page, `postMessage('http://fourth.test:${base.split(':').at(-1)}${path}', '*')`).then(() => sleep(800));
+    await load();
+    if (kind === 'late') { // it is in the page now, and still empty
+      const { image, images: taken } = await during(async n => { if (n === 1) await load(); }, () => cdp.screenshotTarget(page));
+      assert.equal(taken, 2);
+      images.push(image);
+    } else images.push(await cdp.screenshotTarget(page));
+    raws.push(await rawCapture(page));
+    await closeAll();
+  }
+  assert.notEqual(raws[0], raws[1], 'the digits show without the mask');
+  assert.ok(images[0] === images[1] && !raws.includes(images[0]), 'other digits, same image');
+});
+
+test('a payment provider\'s iframe within four sites is refused, not left out', options, async () => {
+  const page = await open('/deep-payment');
+  await evaluate(page, `postMessage('http://live.adyen.com:${base.split(':').at(-1)}/filled', '*')`);
+  await sleep(800);
+  await assert.rejects(cdp.screenshotTarget(page), /^Error: No screenshot was taken: .*the payment frame of live\.adyen\.com/);
+});
+
+for (const kept of [true, false]) test(`a dialog that opens while the image is taken does not leave the page covered or in front, ${kept ? 'on a kept session' : 'on a connection of its own'}`, hanging, async t => {
+  const page = await open('/framed'), call = (method, params, options = { persistSession: true }) => ownerContext.run({ sessionId: `dialog-${kept}` }, () => cdp.callTarget(page, method, params, undefined, options));
+  await evaluate(page, `{ const own = document.createElement('input'); own.name = 'cvc'; own.value = '123'; document.body.append(own); 1 }`);
+  await fill(page, FIRST);
+  const inCard = async expression => {
+    const card = (await list()).find(({ type, url }) => type === 'iframe' && url.endsWith('/card')), socket = cdp.socketTransport.create(card.webSocketDebuggerUrl);
+    await new Promise(resolve => socket.addEventListener('open', resolve));
+    try { return (await cdp.cdpCall(socket, 'Runtime.evaluate', { expression, returnByValue: true })).result.value; } finally { socket.terminate(); }
+  };
+  const covered = `document.querySelectorAll('[data-pill-screenshot-masked]').length + document.adoptedStyleSheets.length`;
+  const isDark = `matchMedia('(prefers-color-scheme: dark)').matches`;
+  const dots = await cdp.screenshotTarget(page);
+  await open('/blank');
+  const session = kept ? { useOwnerSession: true } : {};
+  const alerted = await during(async n => { if (n === 1) { await evaluate(page, `setTimeout(() => alert('Session expired'), 0); 1`); await sleep(300); } },
+    async () => { // the kept session starts in here, or during() would not see what is sent on it
+      await call('Page.enable', {}); // told of dialogs, or Chromium answers them itself
+      // An override of the caller's on its own session, which the end of any other session of the page undoes.
+      await call('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
+      assert.equal(await evaluate(page, isDark), true);
+      return call('Page.captureScreenshot', { format: 'png' }, session);
+    });
+  assert.equal(alerted.images, 1, 'the dialog opened as the image was taken');
+  assert.equal(alerted.image.tag, 'modal_dialog', String(alerted.image.message || 'an image'));
+  await sleep(3000); // read, then answered
+  await call('Page.handleJavaScriptDialog', { accept: true }, {});
+  await sleep(500);
+  const state = await evaluate(page, `[document.visibilityState, document.hasFocus(), ${covered}].join()`);
+  t.diagnostic(`${state} ${await inCard(covered)}`);
+  assert.equal(state, 'hidden,false,0');
+  assert.equal(await inCard(covered), 0);
+  assert.equal(await evaluate(page, isDark), true, 'the override is back');
+  const { data } = await call('Page.captureScreenshot', { format: 'png' }, session);
+  assert.ok(data === dots);
+});
+
+test('a page in the background that the caller had told that it is in front keeps drawing, and still believes it after', hanging, async t => {
+  await ownerContext.run({ sessionId: 'focus' }, async () => {
+    const page = await open('/framed'), call = (method, params, options) => cdp.callTarget(page, method, params, undefined, options);
+    await fill(page, FIRST);
+    const dots = await cdp.screenshotTarget(page);
+    await open('/blank');
+    await call('Emulation.setFocusEmulationEnabled', { enabled: true }, { persistSession: true });
+    assert.equal(await evaluate(page, 'document.visibilityState'), 'visible');
+    for (let round = 0; round < 6; round++) {
+      await fill(page, round % 2 ? SECOND : FIRST);
+      assert.ok(await settled(() => cdp.screenshotTarget(page), 'masked') === dots);
+    }
+    assert.equal(await evaluate(page, 'document.visibilityState + document.adoptedStyleSheets.length'), 'visible0');
+  });
+});
+
+test('an iframe that its page does not show can be of a payment provider', options, async () => {
+  const page = await open('/below');
+  await evaluate(page, `document.querySelector('p').style.height = ''; 1`);
+  await fill(page, FIRST);
+  for (const style of ['visibility: hidden', 'opacity: 0', 'display: none', 'width: 0; height: 0; border: 0']) {
+    await evaluate(page, `document.querySelector('iframe').style.cssText = '${style}'; 1`);
+    await sleep(300);
+    assert.ok(await cdp.screenshotTarget(page).catch(error => { throw new Error(`${style}: ${error.message}`); }) === await rawCapture(page), style);
+  }
+});
+
+test('a payment iframe further down than the tab shows is not in a full-page image until it is scrolled to, as the error says', options, async () => {
+  const page = await open('/below'), whole = () => cdp.callTarget(page, 'Page.captureScreenshot', { format: 'png', captureBeyondViewport: true });
+  await fill(page, FIRST);
+  await assert.rejects(whole(), /the payment frame of live\.adyen\.com .* Scroll that frame into view and try again, or read it with dia_page_state\.$/);
+  await evaluate(page, 'scrollTo(0, 9999)');
+  await sleep(400);
+  await whole(); // Chromium leaves out the scroll bar's place in the first one only
+  const { data } = await whole();
+  await fill(page, SECOND);
+  assert.ok((await whole()).data === data, 'other digits, same image');
 });

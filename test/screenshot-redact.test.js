@@ -274,6 +274,11 @@ test('a frame that is not known to have drawn its cover is hidden, and one that 
     assert.ok(f.actions('unmask').includes('MAIN'), name);
     reset(t);
   }
+  // Waiting does not help where the image holds more than the tab shows.
+  const below = browser(t, { frames: [STRIPE], on: undrawn('CARD') });
+  await assert.rejects(callTarget(target, 'Page.captureScreenshot', { captureBeyondViewport: true }), /Scroll that frame into view and try again/);
+  assert.equal(below.captured(), 0);
+  reset(t);
   // Chromium does not draw an iframe that is scrolled away, and it is not in the image either.
   const f = browser(t, { frames: [STRIPE], on: request => undrawn('CARD')(request) || answers('hide', 'iframe-element', { uncovered: 0, shown: false })(request) });
   assert.equal(await callTarget(target, 'Page.captureScreenshot', { captureBeyondViewport: true }).then(({ data }) => data), IMAGE);
@@ -342,13 +347,103 @@ test('at most 16 iframes are covered, payment ones first, and the rest are hidde
   assert.equal(f.actions('hide').length, 5);
 });
 
-test('iframes nested deeper than three processes are hidden by the last one covered', async t => {
-  const chain = [1, 2, 3].map(level => ({ id: `L${level}`, url: `https://l${level}.test/`, session: `S${level}`, parentSession: level > 1 ? `S${level - 1}` : undefined }));
+test('iframes nested deeper than three processes are hidden by the last one covered, also ones that come late', async t => {
+  const chain = [1, 2, 3, 4, 5].map(level => ({ id: `L${level}`, url: `https://l${level}.test/`, session: `S${level}`, parentSession: level > 1 ? `S${level - 1}` : undefined }));
+  const [, , , fourth] = chain, hides = f => f.sent.filter(({ action }) => action === 'hide').map(({ sessionId }) => sessionId);
   const f = browser(t, { frames: chain });
+  assert.equal(await screenshotTarget(target), IMAGE);
+  assert.deepEqual(f.actions('mask'), ['MAIN', 'L1', 'L2', 'L3']);
+  assert.deepEqual(hides(f), ['S3'], 'by the frame that holds it');
+  assert.equal(f.sent.some(({ sessionId }) => sessionId === 'S4'), false, 'nothing is asked of it');
+  assert.ok(f.sent.findLastIndex(({ action, frame }) => action === 'drawn' && frame === 'L3') > f.at(({ action }) => action === 'hide'), 'drawn without it');
+  reset(t);
+  let came = false;
+  const late = browser(t, { frames: chain.slice(0, 3), on: ({ method }) => { if (method === 'Page.captureScreenshot' && !came) { came = true; late.add(fourth); } } });
+  assert.equal(await screenshotTarget(target), IMAGE);
+  assert.equal(late.captured(), 2); assert.deepEqual(hides(late), ['S3']);
+  reset(t);
+  const paid = browser(t, { frames: [...chain.slice(0, 3), { ...fourth, url: STRIPE.url }] });
+  await assert.rejects(screenshotTarget(target), /the payment frame of js\.stripe\.com/);
+  assert.equal(paid.captured(), 0);
+});
+
+test('a page that a dialog holds is still told to go back to how it was', async t => {
+  const f = browser(t, { frames: [STRIPE], on: ({ method, action, socket }) => {
+    if (action === 'mask') return { result: { result: { value: { covered: 1, uncovered: 0, asleep: true } } } };
+    if (method === 'Page.captureScreenshot') { opened = true; socket.emit({ method: 'Page.javascriptDialogOpening', params: { type: 'alert', message: 'Hello', url: target.url } }); return 'hang'; }
+    if (method === 'Page.handleJavaScriptDialog') { opened = false; socket.emit({ method: 'Page.javascriptDialogClosed', params: {} }); return undefined; }
+    return opened ? 'hang' : undefined;
+  } });
+  let opened = false;
+  await ownerContext.run({ sessionId: 'dialog' }, async () => {
+    await callTarget(target, 'Page.enable', {}, undefined, { persistSession: true });
+    const started = performance.now();
+    await assert.rejects(callTarget(target, 'Page.captureScreenshot', {}, undefined, { useOwnerSession: true }), { tag: 'modal_dialog' });
+    assert.ok(performance.now() - started < 2000, 'and not waited for');
+    const capture = f.at(({ method }) => method === 'Page.captureScreenshot'), after = f.sent.slice(capture);
+    assert.deepEqual(after.filter(({ action }) => action === 'unmask').map(({ frame }) => frame).sort(), ['CARD', 'MAIN']);
+    assert.deepEqual(after.filter(({ method }) => method === 'Emulation.setFocusEmulationEnabled').map(({ params }) => params.enabled), [false]);
+    assert.ok(after.every(({ socket }) => socket === f.sent[capture].socket && socket.readyState === 1));
+    // Any other command is still refused before it is sent.
+    await assert.rejects(callTarget(target, 'Page.captureScreenshot', {}, undefined, { useOwnerSession: true }), /was not sent/);
+    assert.equal(f.captured(), 1);
+    // What ends the sessions of its iframes, and lets the page rest, waits until they were uncovered.
+    const ends = () => f.sent.slice(capture).filter(({ method, params }) => method === 'Page.stopScreencast' || (method === 'Target.setAutoAttach' && !params.autoAttach)).map(({ method }) => method);
+    assert.deepEqual(ends(), []);
+    await callTarget(target, 'Page.handleJavaScriptDialog', { accept: true });
+    for (let i = 0; i < 40 && ends().length < 2; i++) await new Promise(resolve => setTimeout(resolve, 100));
+    assert.deepEqual(ends(), ['Page.stopScreencast', 'Target.setAutoAttach']);
+  });
+});
+
+test('after a dialog that opens before the image is asked for, the next capture waits until the page was uncovered', async t => {
+  let opened = false, once = true;
+  const f = browser(t, { on: ({ method, action, socket }) => {
+    if (action === 'drawn' && once) { once = false; opened = true; socket.emit({ method: 'Page.javascriptDialogOpening', params: { type: 'alert', message: 'Hello', url: target.url } }); return 'hang'; }
+    if (method === 'Page.handleJavaScriptDialog') { opened = false; socket.emit({ method: 'Page.javascriptDialogClosed', params: {} }); }
+    return opened ? 'hang' : undefined;
+  } });
+  await ownerContext.run({ sessionId: 'early' }, async () => {
+    await callTarget(target, 'Page.enable', {}, undefined, { persistSession: true });
+    const capture = () => callTarget(target, 'Page.captureScreenshot', {}, undefined, { useOwnerSession: true });
+    await assert.rejects(capture(), { tag: 'modal_dialog' });
+    assert.equal(f.captured(), 0);
+    await callTarget(target, 'Page.handleJavaScriptDialog', { accept: true });
+    assert.equal((await capture()).data, IMAGE);
+    const stop = f.at(({ method }) => method === 'Page.stopScreencast');
+    assert.ok(stop > 0 && stop < f.sent.findLastIndex(({ action }) => action === 'mask'));
+  });
+});
+
+test('a tab is filmed while its cover is drawn and its image is taken, and no frame of that is ever sent', async t => {
+  const film = f => f.sent.filter(({ method }) => /Page\.(?:start|stop)Screencast|captureScreenshot/.test(method)).map(({ method }) => method);
+  const f = browser(t, { frames: [STRIPE] });
+  assert.equal(await screenshotTarget(target), IMAGE);
+  assert.deepEqual(film(f), ['Page.startScreencast', 'Page.captureScreenshot', 'Page.stopScreencast']);
+  const start = f.at(({ method }) => method === 'Page.startScreencast');
+  assert.ok(start > f.sent.findLastIndex(({ action }) => action === 'mask') && start < f.at(({ action }) => action === 'drawn'));
+  assert.equal(f.sent[start].params.everyNthFrame, 2 ** 31 - 1);
+  reset(t);
+  const nothing = browser(t, { on: answers('mask', 'MAIN', { covered: 0, uncovered: 0 }) });
   await screenshotTarget(target);
-  const nested = f.sent.filter(({ action }) => action === 'mask').map(({ frame, params }) => [frame, params.arguments[1].value.hideNested]);
-  assert.deepEqual(nested, [['MAIN', false], ['L1', false], ['L2', false], ['L3', true]]);
-  assert.equal(f.sent.some(({ method, sessionId }) => method === 'Target.setAutoAttach' && sessionId === 'S3'), false);
+  assert.deepEqual(film(nothing), ['Page.captureScreenshot'], 'not without a field to cover');
+  reset(t);
+  // The caller's own, which has the tab drawn as well, goes on.
+  const own = browser(t, { on: ({ method }) => method === 'Page.startScreencast' ? protocolError('Screencast is already active') : undefined });
+  assert.equal(await screenshotTarget(target), IMAGE);
+  assert.deepEqual(film(own), ['Page.startScreencast', 'Page.captureScreenshot']);
+});
+
+test('a page that the caller had told that it is in front is kept drawing, and not told otherwise', async t => {
+  const f = browser(t), call = (method, params, options) => callTarget(target, method, params, undefined, options);
+  await ownerContext.run({ sessionId: 'focus' }, async () => {
+    for (const enabled of [true, false]) {
+      await call('Emulation.setFocusEmulationEnabled', { enabled }, { persistSession: true });
+      assert.equal((await call('Page.captureScreenshot', {}, { useOwnerSession: true })).data, IMAGE);
+      assert.deepEqual(f.actions('pulse'), ['MAIN'], 'only while it is told so');
+    }
+  });
+  assert.deepEqual(f.sent.filter(({ method }) => method === 'Emulation.setFocusEmulationEnabled').map(({ params }) => params.enabled), [true, false]);
 });
 
 test('the names of card and password fields', () => {
@@ -367,5 +462,5 @@ test('the page script stands alone, and has no way to answer with a value', () =
   const source = fieldMask.toString();
   assert.doesNotThrow(() => new Function(`return (${source})`)());
   assert.equal(/data-pill-vault-mask(?!ed)/.test(source), false);
-  assert.deepEqual([...source.matchAll(/(?:setAttribute|removeAttribute)\(([^,)]+)/g)].map(match => match[1]).sort(), ['HIDDEN', 'MASKED', 'OPAQUE', 'name'], "never the vault's own mark");
+  assert.deepEqual([...source.matchAll(/(?:setAttribute|removeAttribute)\(([^,)]+)/g)].map(match => match[1]).sort(), ["'aria-hidden'", "'elementtiming'", 'HIDDEN', 'MASKED', 'OPAQUE', 'name'], "never the vault's own mark");
 });

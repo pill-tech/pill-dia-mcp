@@ -578,7 +578,8 @@ const VOLATILE_REAPPLY_TIMEOUT_MS = 2000;
 const NAVIGATOR_PLATFORM_METHODS = ['Emulation.setUserAgentOverride', 'Network.setUserAgentOverride', 'Emulation.setNavigatorOverrides'];
 function trackVolatile(entry, method, params) {
   const p = params || {};
-  if (method === 'Emulation.setEmulatedMedia') {
+  if (method === 'Emulation.setFocusEmulationEnabled') entry.focusEmulated = p.enabled === true; // see sendCapture
+  else if (method === 'Emulation.setEmulatedMedia') {
     if (typeof p.media === 'string' && p.media !== '') {
       entry.volatile.set(method, { media: p.media, ...(Array.isArray(p.features) ? { features: structuredClone(p.features) } : {}) });
     } else entry.volatile.delete(method);
@@ -947,7 +948,7 @@ async function callOwnerSession(target, method, params, timeoutMs, track) {
       throw new CdpCommandNotSentError(method, new Error('Target closed (session closed before the command)'));
     }
     // One aborted or expired capture must not drop the session's overrides.
-    return { result: method === 'Page.captureScreenshot' ? await sendCapture(socket, target, params, timeoutMs, track)
+    return { result: method === 'Page.captureScreenshot' ? await sendCapture(socket, target, params, timeoutMs, track, entry)
       : await cdpCall(socket, method, params, timeoutMs, { closeOnAbort: false, track }) };
   } catch (error) {
     throwIfCancelled();
@@ -1055,7 +1056,7 @@ function whenAnswered(socket, id, answered) {
   socket.addEventListener('error', stop);
 }
 
-export async function cdpCall(socket, method, params = {}, timeoutMs = CALL_TIMEOUT_MS, { closeOnAbort = true, diagnoseFailure = true, duringDialog = false, evaluateCapture, track, sessionId } = {}) {
+export async function cdpCall(socket, method, params = {}, timeoutMs = CALL_TIMEOUT_MS, { closeOnAbort = true, diagnoseFailure = true, duringDialog = false, leftToDialog = false, evaluateCapture, track, sessionId } = {}) {
   const signal = inventoryCall.getStore()?.signal;
   if (signal?.aborted) { if (closeOnAbort) await closeSocket(socket); throw signal.reason; }
   const id = (cdpCall.nextId = (cdpCall.nextId || 0) + 1);
@@ -1123,9 +1124,11 @@ export async function cdpCall(socket, method, params = {}, timeoutMs = CALL_TIME
       // Chromium would keep the command and run it once the dialog is answered, long after
       // the caller was told that it failed. duringDialog is for this server's own clean-up,
       // which no caller was told of and which is still wanted then.
+      // leftToDialog is for such clean-up that others wait behind: it is sent all the same,
+      // but its reply is waited for no longer than any other command's.
       const dialog = openDialog(target.targetId);
-      if (dialog) { finish(reject, modalDialogError(dialog, method, { sent: false })); return; }
-      stopDialogs = onDialogOpened(target.targetId, () => {
+      if (dialog && !leftToDialog) { finish(reject, modalDialogError(dialog, method, { sent: false })); return; }
+      const giveUpSoon = () => {
         clearTimeout(dialogTimer);
         dialogTimer = setTimeout(() => {
           const dialog = openDialog(target.targetId);
@@ -1140,7 +1143,9 @@ export async function cdpCall(socket, method, params = {}, timeoutMs = CALL_TIME
           }
           finish(reject, error, { unanswered: true });
         }, DIALOG_GRACE_MS);
-      });
+      };
+      stopDialogs = onDialogOpened(target.targetId, giveUpSoon);
+      if (dialog) giveUpSoon();
     }
     let message;
     try { message = JSON.stringify({ id, method, params, sessionId }); }
@@ -1657,26 +1662,32 @@ async function queueCapture(targetId, timeoutMs, run) {
     }
     return await run(Math.max(1, timeoutMs - (previous ? performance.now() - started : 0)), track);
   } finally {
-    if (!track.answered) release();
+    if (!track.answered && !track.held) release();
     else {
       const timer = setTimeout(release, CAPTURE_HOLD_MS);
       timer.unref?.();
-      void track.answered.then(() => { clearTimeout(timer); release(); });
+      void Promise.all([track.answered, track.held]).then(() => { clearTimeout(timer); release(); });
     }
   }
 }
 
 // Every capture, of either tool and on either kind of connection, covers the page's card and password fields first.
 // A cancelled call must not close the connection before they are uncovered.
-function sendCapture(socket, target, params, timeoutMs, track) {
-  const method = 'Page.captureScreenshot', dialog = openDialog(target.targetId);
+// `entry` is the dia_cdp session it runs on; without one, the connection is its own.
+const heldSockets = new Set(); // of its own, until they have cleaned up
+const HELD_MS = 120_000, HELD_ANSWER_MS = 2000;
+function sendCapture(socket, target, params, timeoutMs, track, entry) {
+  const method = 'Page.captureScreenshot', dialog = openDialog(target.targetId), cleanups = [];
   if (dialog) throw modalDialogError(dialog, method, { sent: false });
   socket.setMaxListeners?.(0); // the frames of a page are masked at the same time, each command with its own listeners
   return captureMasked({
     timeoutMs,
     beyondViewport: Boolean(params?.captureBeyondViewport || params?.clip),
+    focusEmulated: entry?.focusEmulated,
     send: (name, args, { always = false, sessionId, timeoutMs: ms }) => {
-      const send = () => cdpCall(socket, name, args, ms, { closeOnAbort: false, diagnoseFailure: !always && !sessionId, sessionId });
+      const cleanup = always ? {} : undefined;
+      if (cleanup) cleanups.push(cleanup);
+      const send = () => cdpCall(socket, name, args, ms, { closeOnAbort: false, diagnoseFailure: !always && !sessionId, sessionId, leftToDialog: always, track: cleanup });
       return always ? inventoryCall.run({ ...inventoryCall.getStore(), signal: undefined }, send) : send();
     },
     onEvent: listener => {
@@ -1687,6 +1698,21 @@ function sendCapture(socket, target, params, timeoutMs, track) {
       };
       socket.addEventListener('message', receive);
       return () => socket.removeEventListener('message', receive);
+    },
+    // Chromium runs what it was sent during a dialog once that is answered, but only for a session that is still there.
+    holdUntilRun: finish => {
+      if (!openDialog(target.targetId)) return false;
+      const pause = ms => new Promise(resolve => { setTimeout(resolve, ms).unref?.(); });
+      if (!entry) heldSockets.add(socket);
+      track.held = (async () => {
+        const end = performance.now() + HELD_MS;
+        while (openDialog(target.targetId) && socket.readyState === SOCKET_OPEN && performance.now() < end) await pause(100);
+        await Promise.race([Promise.all([track, ...cleanups].map(({ answered }) => answered)), pause(HELD_ANSWER_MS)]);
+        await finish();
+        noteTargetDetach(target.targetId);
+        if (heldSockets.delete(socket)) destroySocket(socket);
+      })();
+      return true;
     },
     onDetach: () => noteTargetDetach(target.targetId),
     onUnclean: () => pooledSockets.delete(socket) // closed after this call, never lent to another
@@ -1791,7 +1817,7 @@ async function sendToTarget(target, method, params, timeoutMs, { measurePhases =
         observer?.owners.delete(downloadOwnerKey(currentOwner()));
         if (observer && !observer.owners.size) observer.close();
       }
-      if (!retainedEvaluates.has(socket)) await closeSocket(socket);
+      if (!retainedEvaluates.has(socket) && !heldSockets.has(socket)) await closeSocket(socket);
     }
   };
   // dia_cdp reaches Page.navigate directly as well as through dia_navigate.
