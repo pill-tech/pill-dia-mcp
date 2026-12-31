@@ -6,6 +6,8 @@ import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import * as windows from '../src/windows.js';
 import { createBridge } from '../src/server.js';
+import { createWindowSweeper } from '../src/window-sweep.js';
+import { isolatedLifecycle, isolatedSweep } from './sweep-fixture.js';
 
 const deadPid = 2147483647;
 const seed = 'about:blank#dia-agent-window-abandoned';
@@ -299,4 +301,68 @@ for (const transition of ['removed', 'promoted', 'owner changed', 'keepOpen']) t
   else f.registry.registerPendingWindow(seed, { ...pending, closing: false, ...(transition === 'owner changed' ? { pid: process.pid } : { keepOpen: true }) });
   release(); await sweeping;
   assert.deepEqual(f.closedTargets, []); assert.deepEqual(f.closed, []);
+});
+
+// What a list read before the dead bridge's close would still show.
+const olderList = [page('agent', seed), page('owner', 'https://owner.test/')];
+const absenceCases = [
+  ['identified pair', {}, true], ['legacy pair', { legacy: true }, true],
+  ['resolved record alone', { resolvedOnly: true }, true], ['pending record with its window ID', { pendingOnly: true }, true],
+  ['pending record without a window ID', { pendingOnly: true, legacy: true }, false]
+];
+for (const [name, options, recorded] of absenceCases) test(`a reconciled close ${recorded ? 'is recorded before its claim goes' : 'without a known window records nothing'}: ${name}`, async t => {
+  const f = fixture(t, options), dir = mkdtempSync(join(tmpdir(), 'dia-abandoned-closed-')), claims = [];
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const show = () => { const registry = f.registry.readRegistry(); return [windows.classifyWindows(olderList, registry, { dir })[0].owner, windows.mainWindowId(olderList, registry, { dir })]; };
+  const drop = operation => id => { claims.push(windows.closedWindowRecords({ dir }).has('agent')); operation(id); };
+  if (recorded) assert.deepEqual(show(), ['orphaned_agent', 'owner']);
+  await windows.reconcileAbandonedClosingWindows({ registry: f.registry.readRegistry(), refreshRegistry: f.registry.readRegistry, readWindows: f.readWindows, targets: f.readTargets,
+    unregister: drop(f.registry.unregisterWindow), unregisterPending: drop(f.registry.unregisterPendingWindow), recordClosed: entry => windows.recordClosedWindow(entry, { dir }) });
+  assert.deepEqual(f.registry.readRegistry(), []); assert.ok(claims.length); assert.ok(claims.every(value => value === recorded));
+  assert.deepEqual([...windows.closedWindowRecords({ dir }).keys()], recorded ? ['agent'] : []);
+  if (recorded) assert.deepEqual(show(), ['orphaned_agent', 'owner']);
+});
+
+test('a pending close that could be either of two windows names neither', async t => {
+  const f = fixture(t, { legacy: true }), recorded = [];
+  const resolved = f.registry.readRegistry().find(entry => !entry.pending);
+  // Both windows carry the pending record's seed; it holds no window ID of its own.
+  for (const id of ['agent', 'second']) f.registry.registerWindow(id, { ...resolved, seed, seedTargetId: 'seed-target' });
+  await windows.reconcileAbandonedClosingWindows({ registry: f.registry.readRegistry(), refreshRegistry: f.registry.readRegistry, readWindows: f.readWindows, targets: f.readTargets,
+    unregister: f.registry.unregisterWindow, unregisterPending: f.registry.unregisterPendingWindow, recordClosed: entry => recorded.push([entry.windowId, Boolean(entry.pending)]) });
+  assert.deepEqual(f.registry.readRegistry(), []); assert.deepEqual(recorded.sort(), [['agent', false], ['second', false]]);
+});
+
+for (const survivor of ['window', 'target', 'native read', 'target read']) test(`no closed-window record without proof of absence: ${survivor}`, async t => {
+  const f = fixture(t);
+  if (survivor === 'window') f.inventory.unshift(page('agent', seed));
+  if (survivor === 'target') f.targets.push({ type: 'page', targetId: 'seed-target', url: seed });
+  f.failNative = survivor === 'native read'; f.failTargets = survivor === 'target read';
+  await windows.reconcileAbandonedClosingWindows({ registry: f.registry.readRegistry(), refreshRegistry: f.registry.readRegistry, readWindows: f.readWindows, targets: f.readTargets,
+    unregister: f.registry.unregisterWindow, unregisterPending: f.registry.unregisterPendingWindow, recordClosed: () => assert.fail('nothing was proven closed') });
+  assert.equal(f.registry.readRegistry().length, 2);
+});
+
+for (const caller of ['dia_window_close', 'sweep']) test(`${caller} never leaves a reconciled window looking like the user's`, async t => {
+  const f = fixture(t), handlers = new Map(), sweepOptions = isolatedSweep();
+  if (caller === 'sweep') {
+    const sweeper = createWindowSweeper({ ...sweepOptions, readInventory: async () => ({ inventory: await f.readWindows() }), readRegistry: f.registry.readRegistry,
+      sweepAgentWindows: windows.sweepAgentWindows, targets: f.readTargets, close: () => assert.fail('already gone'), closeTarget: () => assert.fail('already gone'),
+      register: f.registry.registerWindow, registerIfAbsent: f.registry.registerWindow, retain: () => assert.fail('nothing conflicts'),
+      unregister: f.registry.unregisterWindow, unregisterPending: f.registry.unregisterPendingWindow, logger: () => {} });
+    const result = await sweeper.prepareCreate({ inventory: f.inventory });
+    assert.deepEqual(result.closed, []); assert.equal(result.changed, true);
+  }
+  const bridge = createBridge({ sweepOptions, lifecycleOptions: isolatedLifecycle(), logger: () => {}, windows: f.registry,
+    server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) }, readInventory: async () => ({ inventory: await f.readWindows() }),
+    cdp: { getBrowserTargets: f.readTargets }, dia: { closeDiaWindow: () => assert.fail('already gone') } });
+  t.after(() => bridge.stopSweeps());
+  if (caller === 'dia_window_close') {
+    const result = await handlers.get('dia_window_close')({ windowId: 'agent', force: true });
+    assert.match(result.content[0].text, /Unknown Dia window/);
+  }
+  assert.deepEqual(f.registry.readRegistry(), []); assert.ok(windows.closedWindowRecords({ dir: sweepOptions.dir }).has('agent'));
+  f.inventory = olderList;
+  const listed = JSON.parse((await handlers.get('dia_windows')({ detail: 'full' })).content[0].text);
+  assert.equal(listed.windows.find(row => row.id === 'agent').owner, 'orphaned_agent'); assert.equal(listed.mainWindowId, 'owner');
 });

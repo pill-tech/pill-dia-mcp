@@ -1037,7 +1037,7 @@ async function closeAgentWindow({ windowId, force = false, acknowledgeNavigation
   }
   const closingRegistry = readRegistry();
   const reconcileOrphans = (snapshot = readRegistry()) => reconcileAbandonedClosingWindows({ registry: snapshot, refreshRegistry: readRegistry,
-    readWindows: async () => (await readInventory({ retry: true })).inventory, targets: getBrowserTargets, unregister: unregisterWindow, unregisterPending: unregisterPendingWindow });
+    readWindows: async () => (await readInventory({ retry: true })).inventory, targets: getBrowserTargets, unregister: unregisterWindow, unregisterPending: unregisterPendingWindow, recordClosed });
   assertWindowNotClosing(windowId, readRegistry(), { allowOrphan: true, allowRequested: true });
   if (!window && emptyAfter) {
     const current = readRegistry().find(row => !row.pending && row.windowId === windowId);
@@ -1526,7 +1526,7 @@ async function closeOwnWindows() {
       await sweepAgentWindows({ windows: inventory, registry: readRegistry().filter(ownOnExit), close: closeDiaWindow,
         targets: getBrowserTargets, closeTarget, alive: pidAlive, onFailure: error => failures.push(error),
         register: registerWindow, unregister: unregisterWindow, unregisterPending: unregisterPendingWindow, requestClose: requestWindowClose,
-        onClosed: (windowId, entry) => recordClosed({ ...entry, windowId }),
+        onClosed: (windowId, entry) => recordClosed({ ...entry, windowId }), recordClosed,
         refreshRegistry: () => readRegistry().filter(ownOnExit), readWindows: async () => (await readInventory({ retry: true })).inventory });
       if (failures.length) await finishOwnClose(failures[0], 'fresh');
     } catch (error) { await finishOwnClose(error); }

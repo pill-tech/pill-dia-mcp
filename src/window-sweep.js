@@ -345,7 +345,8 @@ export function createWindowSweeper({ readInventory, readRegistry, sweepAgentWin
           return result;
         });
       }), ...registrations, requestClose,
-        refreshRegistry: registry, readWindows, alive, now: now(), onFailure: failure, assertLeader, onClosed: markClosed, forgetMissing: false, logicalGraceMs, pidGraceMs }));
+        refreshRegistry: registry, readWindows, alive, now: now(), onFailure: failure, assertLeader, onClosed: markClosed,
+        recordClosed: entry => settleClosed(entry.windowId, entry), forgetMissing: false, logicalGraceMs, pidGraceMs }));
       if (pruneState && trigger === 'timer') {
         // Housekeeping only: a failure is reported but never fails the sweep or
         // feeds the inventory cooldown.

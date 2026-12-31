@@ -593,14 +593,14 @@ export function blankRecoveredWindow(entry, inventory) {
 export async function sweepAgentWindows({ windows, registry, close, targets = async () => [], closeTarget,
   alive = pidAlive, unregister = unregisterWindow, unregisterPending = unregisterPendingWindow,
   register = registerWindow, registerIfAbsent = (id, entry) => register(id, { ...entry, exclusive: true }), requestClose = requestWindowClose,
-  refreshRegistry = () => registry, readWindows = async () => windows, now = Date.now(), onFailure = () => {}, assertLeader = () => {}, onClosed = () => {}, forgetMissing = true,
+  refreshRegistry = () => registry, readWindows = async () => windows, now = Date.now(), onFailure = () => {}, assertLeader = () => {}, onClosed = () => {}, recordClosed = () => {}, forgetMissing = true,
   logicalGraceMs = orphanGraceMs(), pidGraceMs = pidOrphanGraceMs() }) {
   // A logical owner's window is held for its next turn (entryAlive); a crashed
   // PID-only bridge gets a short reconnect grace before its window is closed.
   // A bridge closing its own windows on exit never holds them for itself.
   const held = entry => entryAlive(entry, { alive, dir: WINDOW_STATE_DIR, now, logicalGraceMs }) ||
     (!entry.pending && !(currentOwner().closing && sameProcess(entry)) && withinOrphanGrace(entry, { now, logicalGraceMs: 0, pidGraceMs }));
-  await reconcileAbandonedClosingWindows({ registry, readWindows, targets, refreshRegistry, unregister, unregisterPending, onFailure, assertLeader });
+  await reconcileAbandonedClosingWindows({ registry, readWindows, targets, refreshRegistry, unregister, unregisterPending, recordClosed, onFailure, assertLeader });
   assertLeader();
   throwIfCancelled();
   registry = refreshRegistry();
@@ -802,8 +802,9 @@ export function assertProfileNotClosing(profileName, registry, pid = currentOwne
 
 // A dead bridge cannot finish its cleanup promise. Forget its closing identity
 // only when both fresh native and CDP reads prove that the resource is gone.
+// recordClosed runs before a claim goes, as an older snapshot may still list the window.
 export async function reconcileAbandonedClosingWindows({ registry, readWindows, targets, refreshRegistry = () => registry,
-  unregister = unregisterWindow, unregisterPending = unregisterPendingWindow, ownerAlive = pidAlive, onFailure = () => {}, assertLeader = () => {} }) {
+  unregister = unregisterWindow, unregisterPending = unregisterPendingWindow, recordClosed = () => {}, ownerAlive = pidAlive, onFailure = () => {}, assertLeader = () => {} }) {
   const abandoned = registry.filter(entry => closingSibling(entry, registry) && !entryAlive(entry, { alive: ownerAlive, dir: WINDOW_STATE_DIR }));
   if (!abandoned.length) return;
   let native, pages;
@@ -827,14 +828,19 @@ export async function reconcileAbandonedClosingWindows({ registry, readWindows, 
     const targetPresent = identified ? pages.some(target => target.targetId === references[0].seedTargetId || target.url === references[0].seed) : pages.length > 0;
     if (targetPresent) continue;
     if (!current.pending) {
-      if (!native.some(window => window.id === current.windowId)) unregister(current.windowId);
+      if (native.some(window => window.id === current.windowId)) continue;
+      recordClosed(current);
+      unregister(current.windowId);
     } else {
       // The resolved sibling may already be removed in this pass. Its proven
       // native ID still rules out unrelated windows created after the baseline.
       const nativeIds = pendingNativeIds(current, registry);
       const candidates = nativeIds.length ? native.filter(window => nativeIds.includes(window.id)) : current.beforeWindowIds ?
         native.filter(window => !current.beforeWindowIds.includes(window.id)) : pendingCandidates(native, current, pages);
-      if (!candidates.length) unregisterPending(current.seed);
+      if (candidates.length) continue;
+      // Without one proven native ID there is no window to name.
+      if (new Set(nativeIds).size === 1) recordClosed({ ...current, windowId: nativeIds[0] });
+      unregisterPending(current.seed);
     }
   }
 }
