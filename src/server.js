@@ -220,7 +220,7 @@ const focusAdvisory = {
   externalLinkRoutingRisk: true,
   note: "Dia may now open links from other apps in this window. Check the tab with dia_page_state before acting after a human step."
 };
-const acknowledgementParam = z.number().int().optional().describe("To act after an outside navigation, pass acknowledgeNavigation with the entryId reported by dia_page_state or dia_screenshot.");
+const acknowledgementParam = z.number().int().optional().describe("To act after an outside navigation, pass navigatedOutsideSession.entryId as reported by dia_page_state or dia_screenshot. A navigationChange (history back or forward) blocks nothing and needs no acknowledgement.");
 
 async function guardNavigation(target, { binding, acknowledgeNavigation, mutating = true, timeoutMs } = {}) {
   binding ||= [...tabBindings.values()].find(candidate => candidate.targetId === target.targetId);
@@ -229,12 +229,13 @@ async function guardNavigation(target, { binding, acknowledgeNavigation, mutatin
   throwIfCancelled();
   // Where the history says the tab is, for callers that report it; never in info.
   const currentUrl = typeof navigation.currentUrl === "string" ? navigation.currentUrl : null;
-  if (acknowledgeNavigation !== undefined) {
-    acknowledge(binding, acknowledgeNavigation);
-    return { blocked: false, bound: true, currentUrl, info: {} };
-  }
   // A copy, as the binding keeps the change itself. `to` stays whole: it is where the tab is, as dia_page_state reports.
   const change = navigation.change && { ...navigation.change, from: redactLeftAddress(navigation.change.from) };
+  const passed = { blocked: false, bound: true, currentUrl, info: change?.kind === "history" ? { navigationChange: change } : {} };
+  if (acknowledgeNavigation !== undefined) {
+    acknowledge(binding, acknowledgeNavigation);
+    return passed;
+  }
   if (change?.kind === "outside") {
     const { kind, ...navigatedOutsideSession } = change;
     return { blocked: mutating, bound: true, currentUrl, info: { ...(mutating ? {
@@ -242,7 +243,7 @@ async function guardNavigation(target, { binding, acknowledgeNavigation, mutatin
       hint: `Something outside this session navigated this tab (the user, another app or another agent). Read it with dia_page_state or dia_screenshot. To act on it anyway, repeat the call with acknowledgeNavigation: ${change.entryId}.`
     } : {}), navigatedOutsideSession } };
   }
-  return { blocked: false, bound: true, currentUrl, info: change?.kind === "history" ? { navigationChange: change } : {} };
+  return passed;
 }
 
 // The guard info and target of a raw history reply, cut as the history beside them is, so they don't repeat what it hides.

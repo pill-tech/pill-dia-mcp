@@ -185,6 +185,37 @@ test("history read failure or empty history gives unknown coverage, no block and
   }
 });
 
+test("acknowledging the current entry with nothing pending changes and logs nothing", async () => {
+  const binding = { tabId: "a", targetId: "b", nav: state() }, target = { targetId: "b" };
+  const entries = [initial, entry(2)], logs = [];
+  await logContext.run({ write: line => logs.push(safeLine(line)) }, async () => {
+    await checkTargetNavigation(target, binding, async () => history(entries));
+    assert.equal((await checkTargetNavigation(target, binding, async () => history(entries, 0))).change.kind, "history");
+    const nav = structuredClone(binding.nav);
+    assert.equal(acknowledge(binding, 1), false);
+    assert.deepEqual(binding.nav, nav); assert.equal(binding.pendingNavigation, undefined);
+    assert.throws(() => acknowledge(binding, 2), /acknowledgeNavigation 2 doesn't match the current entry 1; read the page again/);
+    assert.deepEqual(binding.nav, nav);
+  });
+  assert.equal(logs.filter(line => line.name === "tab.navigation_acknowledged").length, 0);
+});
+
+test("acknowledging a pending entry returns true, and repeating it returns false", async () => {
+  const binding = { nav: state() }, target = { targetId: "b" };
+  await checkTargetNavigation(target, binding, async () => history([initial, entry(2, "typed")]));
+  assert.equal(acknowledge(binding, 2), true);
+  assert.equal(acknowledge(binding, 2), false);
+  assert.equal(binding.nav.entryId, 2);
+});
+
+for (const [name, binding] of [
+  ["no baseline", {}],
+  ["no baseline but known coverage", { navigationCoverage: "known" }],
+  ["unknown coverage", { nav: state(), navigationCoverage: "unknown" }]
+]) test(`acknowledgement with nothing pending fails closed on ${name}`, () => {
+  for (const id of [1, undefined]) assert.throws(() => acknowledge(binding, id), /doesn't match the current entry unknown; read the page again/);
+});
+
 test("a pending entry keeps its current URL when the page replaces state without a new id", async () => {
   const binding = { nav: state() }, target = { targetId: "b" };
   const entries = [initial, entry(2, "typed")];

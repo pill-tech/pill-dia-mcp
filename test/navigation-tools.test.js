@@ -175,6 +175,53 @@ test("history traversal is reported without blocking mutation", async () => {
   assert.equal((await f.run("dia_evaluate", { expression: "1" })).actionPerformed, undefined);
 });
 
+const acknowledgedLogs = f => f.logs.filter(line => line.name === "tab.navigation_acknowledged").length;
+const traversed = () => {
+  const f = fixture(); f.binding.nav = { entryId: 2, index: 1, entryIds: [1, 2] }; f.back(); return f;
+};
+
+for (const [tool, args, action] of mutations) test(`${tool} ${action} accepts the entry a history change reported, and still rejects a stale one`, async () => {
+  const f = traversed();
+  const { navigationChange } = await f.run("dia_page_state");
+  assert.equal(navigationChange.kind, "history"); assert.equal(navigationChange.entryId, 1);
+  f.actions.length = 0;
+  assert.match((await f.run(tool, { ...args, acknowledgeNavigation: 2 })).error, /acknowledgeNavigation 2 doesn't match the current entry 1; read the page again/);
+  assert.deepEqual(f.actions, []);
+  assert.equal((await f.run(tool, { ...args, acknowledgeNavigation: navigationChange.entryId })).isError, undefined);
+  assert.deepEqual(f.actions, [action]); assert.equal(acknowledgedLogs(f), 0);
+});
+
+test("repeating an acknowledgement at the same entry succeeds and logs once", async () => {
+  const f = fixture();
+  assert.equal((await f.run("dia_evaluate", { expression: "1" })).actionPerformed, false);
+  for (let i = 0; i < 2; i++) assert.equal((await f.run("dia_evaluate", { expression: "1", acknowledgeNavigation: 2 })).isError, undefined);
+  assert.deepEqual(f.actions, ["evaluate", "evaluate"]); assert.equal(acknowledgedLogs(f), 1);
+  // It covers that entry only: a later outside navigation blocks again.
+  f.entry(3);
+  assert.match((await f.run("dia_evaluate", { expression: "1", acknowledgeNavigation: 2 })).error, /current entry 3/);
+  assert.equal((await f.run("dia_evaluate", { expression: "1" })).actionPerformed, false);
+  assert.equal(f.actions.length, 2);
+});
+
+test("an acknowledging call that is first to see a history change still reports it", async () => {
+  const f = traversed();
+  const result = await f.run("dia_evaluate", { expression: "1", acknowledgeNavigation: 1 });
+  assert.equal(result.isError, undefined); assert.deepEqual(f.actions, ["evaluate"]);
+  assert.equal(result.navigationChange.kind, "history"); assert.equal(result.navigationChange.entryId, 1);
+  assert.equal(acknowledgedLogs(f), 0);
+});
+
+test("a raw history reply cuts both addresses of a change seen by an acknowledging call", async () => {
+  const callback = id => `https://example.com/callback?code=private-${id}&state=private-${id}`;
+  const entries = [1, 2].map(id => ({ id, url: callback(id), userTypedURL: callback(id), transitionType: "link", title: "Page" }));
+  const f = fixture({ historyRead: () => ({ entries, currentIndex: 0 }) });
+  f.binding.nav = { entryId: 2, index: 1, entryIds: [1, 2] };
+  const result = await f.run("dia_cdp", { method: "Page.getNavigationHistory", acknowledgeNavigation: 1 });
+  assert.equal(result.isError, undefined); assert.equal(result.navigationChange.kind, "history");
+  assert.match(result.navigationChange.from, /^https:\/\/example\.com\/callback/); assert.match(result.navigationChange.to, /^https:\/\/example\.com\/callback/);
+  assert.doesNotMatch(JSON.stringify(result), /private-/);
+});
+
 test("failed history reads fail open but cannot accept an old acknowledgement", async () => {
   const f = fixture(); await f.run("dia_page_state"); f.failRead(new Error("unavailable"));
   const result = await f.run("dia_evaluate", { expression: "1" });

@@ -108,14 +108,18 @@ export async function checkTargetNavigation(target, binding, read = readHistory)
   return { ...result, currentUrl: history.entries[history.currentIndex].url };
 }
 
+// True when this call accepted a pending outside navigation, false when the caller
+// named the entry the tab is on and nothing was pending.
 export function acknowledge(binding, entryId) {
   const pending = binding.pendingNavigation;
-  const currentId = pending?.state.entryId ?? binding.nav?.entryId;
-  if (binding.navigationCoverage === "unknown" || !pending || entryId !== currentId) {
-    throw new Error(`acknowledgeNavigation ${entryId} doesn't match the current entry ${binding.navigationCoverage === "unknown" ? "unknown" : currentId}; read the page again`);
+  const currentId = binding.navigationCoverage === "unknown" ? undefined : pending?.state.entryId ?? binding.nav?.entryId;
+  if (currentId === undefined || entryId !== currentId) {
+    throw new Error(`acknowledgeNavigation ${entryId} doesn't match the current entry ${currentId ?? "unknown"}; read the page again`);
   }
+  if (!pending) return false;
   binding.nav = pending.state;
   delete binding.pendingNavigation;
   emit("tabs", "tab.navigation_acknowledged", { ok: true,
     ids: { targetId: binding.targetId, tabId: binding.tabId }, props: { entryId } });
+  return true;
 }
