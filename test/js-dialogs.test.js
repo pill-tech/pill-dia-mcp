@@ -280,7 +280,8 @@ for (const [name, media] of [['clear', ''], ['change', 'screen']]) test(`a ${nam
   await f.run('dia_cdp', { method, params: { media: 'print' } });
   await f.run('dia_evaluate', { expression: 'first' }); await f.settle();
   page.busy = true; page.done.length = 0;
-  const sent = f.run('dia_cdp', { method, params: { media } }); await f.settle();
+  const sent = f.run('dia_cdp', { method, params: { media } });
+  for (let i = 0; i < 200 && !page.queue.length; i++) await f.settle(5); // the command is on its way
   void page.open('confirm', 'Sure?');
   assert.match((await sent).text, /already sent.*do not repeat it/s);
   page.busy = false; await f.handle({ accept: true }); await f.settle(50);
