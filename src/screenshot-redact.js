@@ -107,8 +107,9 @@ export function fieldMask(action, { token, fieldNames, hideNested = false, resto
     }
   };
 
-  // The second frame starts once the first, which has the mask, was drawn. A page that is not shown draws none.
-  const drawn = state => new Promise(resolve => {
+  // The second frame starts once the first, which has the mask, was drawn. A page that is not shown draws none until it
+  // is captured. Asking it for one anyway can leave Chromium unable to finish that capture, or the ones after it.
+  const drawn = state => document.visibilityState === 'hidden' ? { ...state, painted: false } : new Promise(resolve => {
     setTimeout(() => resolve({ ...state, painted: false }), paintMs);
     requestAnimationFrame(() => requestAnimationFrame(() => resolve({ ...state, painted: true })));
   });

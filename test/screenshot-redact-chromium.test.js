@@ -7,6 +7,7 @@ import { createServer } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fieldMask } from '../src/screenshot-redact.js';
 
 function findChromium() {
   if (process.env.PILL_TEST_CHROMIUM) return process.env.PILL_TEST_CHROMIUM;
@@ -16,6 +17,7 @@ function findChromium() {
 }
 const chromium = findChromium();
 const options = { skip: chromium ? false : 'no Chromium here', timeout: 60_000 };
+const hanging = { ...options, timeout: 240_000 }; // see settled
 
 const FIRST = { card: '4111 1111 1111 1111', cvc: '123', month: '2031-04' }, SECOND = { card: '5555 5555 5555 4444', cvc: '987', month: '2038-11' };
 const setter = `addEventListener('message', ({ data }) => { if (data.card) { fill(data); for (const frame of document.querySelectorAll('iframe')) frame.contentWindow.postMessage(data, '*'); } });`;
@@ -57,7 +59,7 @@ before(async () => {
   const file = join(profile, 'DevToolsActivePort');
   for (let i = 0; i < 200 && !(existsSync(file) && (port = readFileSync(file, 'utf8').split('\n')[0])); i++) await new Promise(resolve => setTimeout(resolve, 100));
   assert.ok(port, 'Chromium started');
-  Object.assign(process.env, { DIA_CDP_PORT: port, DIA_AUTO_HEAL: '0' });
+  Object.assign(process.env, { DIA_CDP_PORT: port, DIA_AUTO_HEAL: '0', DIA_CDP_CALL_TIMEOUT_MS: '8000' });
   delete process.env.DIA_CDP_ENDPOINT;
   cdp = await import('../src/cdp.js');
 });
@@ -91,6 +93,14 @@ async function rawCapture(page) {
   await new Promise(resolve => socket.addEventListener('open', resolve));
   try { return (await cdp.cdpCall(socket, 'Page.captureScreenshot', { format: 'png' })).data; } finally { socket.terminate(); }
 }
+// Chromium sometimes never finishes the capture of a tab in the background, masked or not. The next one of that tab does,
+// so long as the mask leaves nothing behind that holds it up too. What it does finish must be right every time.
+async function settled(capture) {
+  for (let attempt = 1; ; attempt++) {
+    try { return await capture(); }
+    catch (error) { if (attempt === 5 || !/Timed out after \d+ms waiting for CDP Page\.captureScreenshot/.test(error.message)) throw error; }
+  }
+}
 const MARKUP = `document.documentElement.outerHTML + document.adoptedStyleSheets.length + host.shadowRoot.innerHTML + host.shadowRoot.adoptedStyleSheets.length`;
 
 test('digits in the page, its shadow DOM and its iframes are not in the image, and the page is left as it was', options, async () => {
@@ -110,27 +120,45 @@ test('digits in the page, its shadow DOM and its iframes are not in the image, a
   assert.notEqual(await cdp.screenshotTarget(page), again);
 });
 
-test('the same holds for a tab in the background', options, async () => {
+test('the same holds for a tab in the background', hanging, async () => {
   const page = await open('/checkout');
   await fill(page, FIRST);
   await rawCapture(page);
   await open('/blank');
   assert.equal(await evaluate(page, 'document.visibilityState'), 'hidden');
-  const first = await cdp.screenshotTarget(page);
+  const first = await settled(() => cdp.screenshotTarget(page));
   await fill(page, SECOND);
-  await rawCapture(page); // its iframes were last drawn with the digits showing
-  assert.ok(await cdp.screenshotTarget(page) === first, 'other digits, same image');
+  const raw = await settled(() => rawCapture(page)); // its iframes were last drawn with the digits showing
+  const second = await settled(() => cdp.screenshotTarget(page));
+  assert.ok(second === first, 'other digits, same image');
+  assert.notEqual(second, raw);
 });
 
-for (const background of [false, true]) test(`an iframe last drawn with its digits showing is captured with dots, ${background ? 'in the background' : 'in front'}`, options, async () => {
+test('a page is asked for a frame only while it is shown', options, async () => {
+  const page = await open('/blank');
+  const mask = `(async () => {
+    let asked = 0;
+    window.requestAnimationFrame = () => { asked++; };
+    document.body.innerHTML = '<input name="cvc" value="123">';
+    const fieldMask = ${fieldMask}, options = { token: 'test', fieldNames: 'cvc', restoreMs: 10000, paintMs: 50 };
+    const { covered, uncovered, painted } = await fieldMask('mask', options);
+    return [document.visibilityState, asked, covered, uncovered, painted, fieldMask('unmask', options).uncovered].join();
+  })()`;
+  assert.equal(await evaluate(page, mask), 'visible,1,1,0,false,0');
+  await open('/blank');
+  assert.equal(await evaluate(page, mask), 'hidden,0,1,0,false,0');
+});
+
+for (const background of [false, true]) test(`an iframe last drawn with its digits showing is captured with dots, ${background ? 'in the background' : 'in front'}`, hanging, async () => {
   const page = await open('/framed');
   await fill(page, FIRST);
   if (background) { await open('/blank'); assert.equal(await evaluate(page, 'document.visibilityState'), 'hidden'); }
+  const take = background ? settled : capture => capture();
   const raws = new Set(), masked = new Set();
   for (let round = 0; round < 6; round++) {
     await fill(page, round % 2 ? SECOND : FIRST);
-    raws.add(await rawCapture(page));
-    masked.add(await cdp.screenshotTarget(page));
+    raws.add(await take(() => rawCapture(page)));
+    masked.add(await take(() => cdp.screenshotTarget(page)));
   }
   assert.ok(raws.size >= 2, 'the digits show without the mask');
   assert.equal(masked.size, 1, 'other digits, same image');
