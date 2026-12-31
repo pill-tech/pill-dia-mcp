@@ -1365,7 +1365,7 @@ for (const closeFails of [false, true]) test(`pending recovery ${closeFails ? 't
   if (!closeFails) assert.equal(fromOlderSnapshot(f, 'agent-1', closed), 'this_session');
 });
 
-for (const path of ['failed create', 'pending recovery']) test(`the bridge never shows a window closed by ${path} as the user's`, async t => {
+for (const path of ['failed create', 'pending recovery', 'late cleanup']) test(`the bridge never shows a window closed by ${path} as the user's`, async t => {
   const f = fixture(t, { nativeUrl: 'seed' }), handlers = new Map(), id = path === 'failed create' ? 'agent' : 'empty';
   const bridge = createBridge({ sweepOptions: isolatedSweep(), lifecycleOptions: isolatedLifecycle(), logger: () => {},
     server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) }, windows: f.registry, readInventory: f.readInventory,
@@ -1375,12 +1375,15 @@ for (const path of ['failed create', 'pending recovery']) test(`the bridge never
   t.after(() => bridge.stopSweeps());
   if (path === 'failed create') assert.match((await handlers.get('dia_window_create')({ profileName: 'Alpha', url: 'about:blank' })).content[0].text, /no profile tab; agent window closed/);
   else {
-    f.inventory.push({ id, profiles: [{ name: 'Alpha', tabs: [] }] });
+    // Late cleanup: an earlier close timed out here, and Dia has carried it out since.
+    const late = path === 'late cleanup';
+    if (!late) f.inventory.push({ id, profiles: [{ name: 'Alpha', tabs: [] }] });
     f.registry.registerPendingWindow('about:blank#dia-agent-window-recovery-call', { profileName: 'Alpha', seedTargetId: 'dead-target', beforeWindowIds: ['owner'],
-      beforeTabIds: ['owner-tab'], beforeTabsByWindow: [{ id: 'owner', tabIds: ['owner-tab'] }], beforeTargetIds: ['owner-target'] });
-    assert.equal(JSON.parse((await handlers.get('dia_window_close')({ windowId: 'pending-recovery-call', force: false })).content[0].text).state, 'closed');
+      beforeTabIds: ['owner-tab'], beforeTabsByWindow: [{ id: 'owner', tabIds: ['owner-tab'] }], beforeTargetIds: ['owner-target'], ...(late ? { closing: true, windowId: id } : {}) });
+    const result = JSON.parse((await handlers.get('dia_window_close')({ windowId: 'pending-recovery-call', force: false })).content[0].text);
+    assert.deepEqual([result.state, result.reason], ['closed', late ? 'late_cleanup_confirmed' : 'empty_seed_gone_closed']);
   }
-  assert.ok(f.closed.includes(id)); assert.equal(f.registry.readRegistry().length, 0);
+  assert.equal(f.closed.includes(id), path !== 'late cleanup'); assert.equal(f.registry.readRegistry().length, 0);
   // Listed first, as an older snapshot would still have it.
   f.seed = null; f.inventory = [page(id, 'about:blank'), page('owner', 'https://owner.test/')];
   const listed = JSON.parse((await handlers.get('dia_windows')({ detail: 'full' })).content[0].text);

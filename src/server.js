@@ -958,6 +958,8 @@ async function closeAgentWindow({ windowId, force = false, acknowledgeNavigation
       if (pages.some(row => row.targetId === pending.seedTargetId)) throw new Error('Pending seed still exists; no new window was opened');
       const current = readRegistry().find(row => row.pending && row.seed === pending.seed);
       if (!current?.closing || current.pid !== pending.pid || current.createdAt !== pending.createdAt) throw new Error('Pending ownership changed during verification');
+      // Before its claim goes: an older snapshot may still list the window.
+      recordClosed(pending);
       unregisterWindow(pending.windowId);
       registerPendingWindow(pending.seed, { ...pending, closing: false, state: 'closed', reason: 'late_cleanup_confirmed' });
       return { recordId: windowId, state: 'closed', reason: 'late_cleanup_confirmed', nextCreateReady: true };

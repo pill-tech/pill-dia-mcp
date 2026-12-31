@@ -174,8 +174,8 @@ test('log-report counts recreate events', async t => {
   assert.match(await logReport(['--day',day],dir,new Date(`${day}T02:00:00Z`)), /Tab recreates: 2; failed 1/);
 });
 
-for (const siblingAtRead of [0, 1, 'stalled close']) test(`bridge routing avoids old page calls and preserves sibling at read ${siblingAtRead}`, async () => {
-  const stalled = siblingAtRead === 'stalled close';
+for (const siblingAtRead of [0, 1, 'stalled close', 'deferred close']) test(`bridge routing avoids old page calls and preserves sibling at read ${siblingAtRead}`, async () => {
+  const stalled = siblingAtRead === 'stalled close', deferred = siblingAtRead === 'deferred close', requested = [];
   const { createBridge } = await import('../src/server.js');
   const { isolatedSweep, isolatedLifecycle } = await import('./sweep-fixture.js');
   const handlers = new Map(), pageCalls = [], created = [], closed = [];
@@ -191,14 +191,15 @@ for (const siblingAtRead of [0, 1, 'stalled close']) test(`bridge routing avoids
       if(oldClosed && ++postCloseReads===siblingAtRead) inventory[0].profiles[0].tabs.push({id:'new-sibling',url:'https://sibling.test/form'});
       return { inventory: structuredClone(inventory) };
     },
-    windows: { readRegistry: () => registry, unregisterWindow: id => { const i=registry.findIndex(row=>row.windowId===id); if(i>=0) registry.splice(i,1); }, registerWindow: (id,patch) => { Object.assign(registry.find(row=>row.windowId===id),patch); } },
+    windows: { readRegistry: () => registry, unregisterWindow: id => { const i=registry.findIndex(row=>row.windowId===id); if(i>=0) registry.splice(i,1); }, registerWindow: (id,patch) => { Object.assign(registry.find(row=>row.windowId===id),patch); },
+      requestWindowClose: entry => { requested.push(entry.windowId); return { closeRequested: 'now' }; } },
     tabs: { tabBindings: bindings, createMappedTab: async (profile,url,options) => {
       created.push({profile,url,windowId:options.windowId}); pages.push({type:'page',targetId:newId,url});
       inventory[1].profiles[0].tabs.push({id:'def0',url});
       bindings.set('def0',{targetId:newId,tabId:'def0',windowId:'5678',profileName:'Alpha'});
       return {targetId:newId,tabId:'def0'};
     } },
-    dia: { frontmostApp: async () => null, closeDiaWindow: async id => { nativeClosed.push(id); const i=inventory.findIndex(row=>row.id===id); if(i>=0) inventory.splice(i,1); } },
+    dia: { frontmostApp: async () => null, closeDiaWindow: async id => { nativeClosed.push(id); if(deferred) return {windowId:id,closed:true,confirmedAbsent:false}; const i=inventory.findIndex(row=>row.id===id); if(i>=0) inventory.splice(i,1); } },
     cdp: { getBrowserTargets: async () => pages, getWindowForTarget: async () => ({windowId:1}),
       closeTargetViaBrowser: async id => {if(stalled) return new Promise(()=>{}); closed.push(id);oldClosed=true;pages=pages.filter(page=>page.targetId!==id);return {success:true};},
       callTarget: async (target,method,params) => { assert.equal(target.targetId,newId); pageCalls.push(method);
@@ -218,7 +219,11 @@ for (const siblingAtRead of [0, 1, 'stalled close']) test(`bridge routing avoids
   assert.equal(created[0].windowId,'5678');assert.deepEqual(closed,[oldId]);
   assert.deepEqual(pageCalls,['Runtime.evaluate','Runtime.evaluate']);
   assert.equal(result.closedOldWindow,siblingAtRead===0);
-  assert.deepEqual(nativeClosed,siblingAtRead===0?['1234']:[]);
+  assert.deepEqual(nativeClosed,siblingAtRead===0||deferred?['1234']:[]);
+  // Dia still lists the closed window: its record stays for the sweep, and the caller is told.
+  assert.deepEqual(requested,deferred?['1234']:[]); assert.equal(registry.some(row=>row.windowId==='1234'),siblingAtRead!==0);
+  assert.equal(result.oldWindowCloseDeferred,deferred||undefined); assert.equal(result.cleanupFailed,undefined);
+  if(deferred) assert.match(result.hint,/still lists it/); else assert.equal(result.hint,undefined);
   assert.equal(postCloseReads,1,'the read after the close decides alone');
   assert.equal(reads,3,'resolve, ownership before the close, emptiness after it');
 });

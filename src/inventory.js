@@ -86,6 +86,8 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
   // the stale fallback at once. The next read after that probes Dia again, and so does
   // the first one after a window or tab change here, which the snapshot cannot show, or
   // after another process's newer snapshot, which proves that Dia answers again.
+  // A read that fails with a changed identity does not end the cooldown: Dia answered,
+  // but with no inventory, and the next read may block or fail just the same.
   // lastAnswerAt: when a native read here last succeeded, even one too old for lastGood.
   // Bridges share one Dia, so a timeout is also published in timeoutFile, and another
   // process's timeout cools this one down too, unless this process has since read
