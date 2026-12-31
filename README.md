@@ -100,7 +100,7 @@ Screenshots are written to a private folder (`pill-dia-XXXXXX/`, `0700`), each f
 - `dia_page_state` still answers, with the address, the title and `pendingDialog` (`type`, `message`, `url` and, for a prompt, `defaultPrompt`).
 - `dia_cdp` `Page.handleJavaScriptDialog` answers it: `{"accept": true}` or `{"accept": false}`, and `promptText` for a prompt. Nothing is ever answered for you, as accepting can delete, buy or sign out.
 
-Chromium lets only connections that were there before the dialog opened answer it, so one that was already open when the server first used the tab can only be answered by a person in Dia, or left behind with `dia_tab_recreate`.
+Chromium lets only connections that were there before the dialog opened answer it, so one that was already open when the server first used the tab can only be answered by a person in Dia. To get the tab back without an answer, send it to an address with `dia_navigate`, its current one included; this works in any tab, while `dia_tab_recreate` needs your own agent window. Navigating dismisses the dialog (`confirm` returns false, `prompt` null), the old page's script then runs on until the page is gone, as may a script that had timed out there, and whatever was typed into the page is lost. In a person's own tab, ask them first.
 
 ### Agent windows
 

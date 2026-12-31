@@ -149,6 +149,8 @@ export async function recreateTab(args, { targets, inventory, readRegistry, clas
     } catch (error) {
       // A refused address is not a failed page: the caller and the log need its reason.
       if (error?.tag === 'cdp_method_refused') throw Object.assign(new Error(`${error.message} Old tab kept (${old.targetId}).`, { cause: error }), { tag: error.tag, errorClass: error.errorClass });
+      // Nor is a page that shows a dialog as it loads: that only has to be answered, in the new tab.
+      if (error?.tag === 'modal_dialog') throw Object.assign(new Error(`${error.message}${replacement ? ` The dialog is in the replacement tab, which stays open: target ${replacement.targetId}, tab ${replacement.tabId}, window ${replacement.windowId}. Use that tab once the dialog is answered, rather than calling dia_tab_recreate again.` : ''} Old tab kept (${old.targetId}).`, { cause: error }), { tag: error.tag, errorClass: error.errorClass });
       throw new Error(`Replacement tab failed; old tab kept (${old.targetId}).${replacement ? ` New target: ${replacement.targetId}, window: ${replacement.windowId}.` : ''}`, { cause: error });
     }
     const result = { oldTargetId: old.targetId, oldWindowId: entry.windowId, newTabId: replacement.tabId,

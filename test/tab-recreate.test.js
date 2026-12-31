@@ -4,6 +4,7 @@ import { recreateTab } from '../src/tab-recreate.js';
 import { logContext, safeLine } from '../src/toollog.js';
 import { assertMayCloseWindow } from '../src/window-close.js';
 import { createTabHistory } from '../src/error-metadata.js';
+import { modalDialogError } from '../src/page-dialogs.js';
 
 const oldId = 'A'.repeat(32), newId = 'B'.repeat(32);
 function fixture({ owner = 'this_session', failNew = false, keepOpen = false, closeFails = false, moved = false } = {}) {
@@ -65,6 +66,19 @@ test('failed new tab check preserves old tab, bindings and window', async () => 
   assert.deepEqual(f.closed, []); assert.equal(f.bindings.size, 1);
   assert.equal(f.logs[0].props.outcome, 'new_failed'); assert.equal(f.logs[0].ok, false);
   assert.equal(f.logs[0].ids.targetId, newId);
+});
+test('a replacement that shows a dialog as it loads fails as modal_dialog, and says where to answer it', async () => {
+  const f = fixture(), dialog = { type: 'confirm', message: 'Restore your draft?', url: 'https://example.test/' };
+  f.deps.check = async () => { throw modalDialogError(dialog, 'Runtime.evaluate', { sent: false }); };
+  await assert.rejects(f.run(), error => {
+    assert.equal(error.tag, 'modal_dialog'); assert.equal(error.errorClass, 'modal_dialog');
+    assert.match(error.message, /^modal_dialog: .*says "Restore your draft\?".*Page\.handleJavaScriptDialog/);
+    assert.ok(error.message.includes(`target ${newId}, tab def0, window 5678`)); assert.ok(error.message.endsWith(`Old tab kept (${oldId}).`));
+    return true;
+  });
+  assert.deepEqual(f.closed, []); assert.equal(f.bindings.size, 1);
+  assert.equal(f.logs[0].props.outcome, 'new_failed'); assert.equal(f.logs[0].error.tag, 'modal_dialog');
+  assert.doesNotMatch(JSON.stringify(f.logs), /draft/);
 });
 test('failed creation preserves old tab', async () => {
   const f = fixture(); f.deps.create = async () => { throw new Error('create failed'); };

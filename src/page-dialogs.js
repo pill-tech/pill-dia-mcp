@@ -16,6 +16,13 @@ function pageOf(targetId) {
   if (!pages.has(targetId)) pages.set(targetId, { open: new Map(), waiting: new Set() });
   return pages.get(targetId);
 }
+// Called with the page's targetId each time its last known dialog is gone.
+let ended = () => {};
+export const whenDialogsEnd = callback => { ended = callback; };
+function forgetDialog(targetId, socket) {
+  const open = pages.get(targetId)?.open;
+  if (open?.delete(socket) && !open.size) ended(targetId);
+}
 function prune(targetId) {
   const page = pages.get(targetId);
   if (page && !page.open.size && !page.waiting.size) pages.delete(targetId);
@@ -34,7 +41,7 @@ function pageText(value) {
 
 // For the owner of a page socket: hand every message to receive, and call forget when it closes.
 export function watchDialogs(socket, targetId) {
-  const forget = () => { pages.get(targetId)?.open.delete(socket); prune(targetId); };
+  const forget = () => { forgetDialog(targetId, socket); prune(targetId); };
   const receive = event => {
     try {
       // Other messages can hold megabytes (captures): only parse what can be one of these.
@@ -70,7 +77,7 @@ export async function answerDialog(targetId, send) {
   const forget = entries => {
     const open = pages.get(targetId)?.open;
     // The other sockets hear of it a moment later; a dialog that opened since stays.
-    for (const [socket, dialog] of entries) if (open?.get(socket) === dialog) open.delete(socket);
+    for (const [socket, dialog] of entries) if (open?.get(socket) === dialog) forgetDialog(targetId, socket);
     prune(targetId);
   };
   const [socket] = shown.at(-1);

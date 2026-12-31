@@ -3,7 +3,7 @@ import { diagnoseCdpFailure, applyCdpDiagnosis } from './cdp-diagnostics.js';
 import { captureEvaluate, settledEvaluateExpression } from './evaluate-result.js';
 import { randomUUID } from 'node:crypto';
 import { frozenWakeError } from './wake-recovery.js';
-import { DIALOG_GRACE_MS, HANDLE_DIALOG, answerDialog, answersDuringDialog, modalDialogError, onDialogOpened, openDialog, watchDialogs } from './page-dialogs.js';
+import { DIALOG_GRACE_MS, HANDLE_DIALOG, answerDialog, answersDuringDialog, modalDialogError, onDialogOpened, openDialog, watchDialogs, whenDialogsEnd } from './page-dialogs.js';
 import { currentOwner, ownerContext } from "./session-owner.js";
 import { recordNavigationIntent } from "./navguard.js";
 import { navigationMetadata, tabLookupError } from './error-metadata.js';
@@ -621,7 +621,7 @@ function reapplyVolatile(entry) {
 // on it is marked and restored in the background, after the current close settles.
 // The mark stays set, so the next command over another socket restores them again
 // in case Chromium processed the detach after that background pass.
-function noteTargetDetach(targetId) {
+function noteTargetDetach(targetId, { passes = 1 } = {}) {
   const marked = [];
   for (const entry of cdpSessions.values()) {
     if (entry.targetId !== targetId || entry.closed || !entry.volatile.size) continue;
@@ -631,10 +631,19 @@ function noteTargetDetach(targetId) {
   if (!marked.length) return;
   queueMicrotask(() => {
     for (const entry of marked) {
-      void reapplyVolatile(entry).finally(() => { if (!entry.closed && entry.volatile.size) entry.volatileDirty = true; });
+      void (async () => {
+        for (let pass = 0; pass < passes; pass++) {
+          await reapplyVolatile(entry);
+          if (!entry.closed && entry.volatile.size) entry.volatileDirty = true;
+        }
+      })();
     }
   });
 }
+// Overrides are not restored during a dialog, as the page would run that too early: it acts on
+// a connection that came and went meanwhile only after every command it held back (measured on
+// Chromium 161). The first pass can still count as held back, so a second follows its replies.
+whenDialogsEnd(targetId => noteTargetDetach(targetId, { passes: 2 }));
 
 // Before a command over another socket, or a capture over the session itself: restore
 // the current owner's overrides on this tab if a socket detached since they were sent.
@@ -746,7 +755,7 @@ const dragCancel = at => ['Input.dispatchDragEvent', { type: 'dragCancel', ...at
 // it is reloaded. Chromium drops commands still unanswered when the socket goes.
 const leaving = new Set();
 function leaveDrag(socket, at) {
-  const options = { closeOnAbort: false, diagnoseFailure: false };
+  const options = { closeOnAbort: false, diagnoseFailure: false, duringDialog: true };
   const left = inventoryCall.run({ ...inventoryCall.getStore(), signal: undefined }, () => Promise.allSettled([
     cdpCall(socket, 'Input.cancelDragging', {}, 500, options), cdpCall(socket, ...dragCancel(at), 500, options)])).finally(() => leaving.delete(left));
   leaving.add(left);
@@ -807,6 +816,9 @@ async function sendMouseEvent(entry, socket, params, timeoutMs, send) {
     guard.cancelled = false; // reported once: a guard still up may serve another release
     return cancelled ? { ...result, dragCancelled: true } : result;
   } catch (error) {
+    // A dialog stopped a step before the event, so the event is what was not sent and is to be
+    // repeated: the caller did not send the step, and dia_cdp refuses it.
+    if (error?.tag === 'modal_dialog' && error.cdpMethod !== method) throw modalDialogError(error.dialog, method, { sent: false });
     // The release that opened a dialog did land: the button is up.
     if (params?.type === 'mouseReleased' && error?.tag === 'modal_dialog' && error.commandSent && error.cdpMethod === method) {
       Object.assign(mouse, { down: false, moved: false, at: mouse.guard ? mouse.at : null });
@@ -929,10 +941,10 @@ async function callOwnerSession(target, method, params, timeoutMs, track) {
   }
 }
 
-async function writeEvaluateResult(socket, capture, reply) {
+async function writeEvaluateResult(socket, capture, reply, { duringDialog = false } = {}) {
   if (!capture?.available) return;
   try {
-    await cdpCall(socket, 'Runtime.evaluate', { expression: settledEvaluateExpression(capture.callId, reply), awaitPromise: false, returnByValue: true }, 2000, { diagnoseFailure: false });
+    await cdpCall(socket, 'Runtime.evaluate', { expression: settledEvaluateExpression(capture.callId, reply), awaitPromise: false, returnByValue: true }, 2000, { diagnoseFailure: false, duringDialog });
   } catch { /* Retention failure must not change the original CDP result. */ }
 }
 
@@ -954,7 +966,9 @@ function retainEvaluate(socket, id, capture) {
     try { message = JSON.parse(event.data); } catch { return; }
     if (message.id !== id) return;
     socket.removeEventListener('message', receive);
-    void writeEvaluateResult(socket, capture, message.error ? { error: true } : message.result).finally(close);
+    // Another dialog may have opened as the script ended. The page then holds the write and
+    // runs it once that one is answered, even if this socket has closed by then.
+    void writeEvaluateResult(socket, capture, message.error ? { error: true } : message.result, { duringDialog: true }).finally(close);
   };
   retainedEvaluates.set(socket, { close });
   socket.addEventListener('message', receive);
@@ -1023,7 +1037,7 @@ function whenAnswered(socket, id, answered) {
   socket.addEventListener('error', stop);
 }
 
-export async function cdpCall(socket, method, params = {}, timeoutMs = CALL_TIMEOUT_MS, { closeOnAbort = true, diagnoseFailure = true, evaluateCapture, track } = {}) {
+export async function cdpCall(socket, method, params = {}, timeoutMs = CALL_TIMEOUT_MS, { closeOnAbort = true, diagnoseFailure = true, duringDialog = false, evaluateCapture, track } = {}) {
   const signal = inventoryCall.getStore()?.signal;
   if (signal?.aborted) { if (closeOnAbort) await closeSocket(socket); throw signal.reason; }
   const id = (cdpCall.nextId = (cdpCall.nextId || 0) + 1);
@@ -1087,9 +1101,10 @@ export async function cdpCall(socket, method, params = {}, timeoutMs = CALL_TIME
       finish(reject, new CdpCommandNotSentError(method, new Error("Target closed (socket not open)")));
       return;
     }
-    if (target && !answersDuringDialog(method)) {
+    if (target && !duringDialog && !answersDuringDialog(method)) {
       // Chromium would keep the command and run it once the dialog is answered, long after
-      // the caller was told that it failed.
+      // the caller was told that it failed. duringDialog is for this server's own clean-up,
+      // which no caller was told of and which is still wanted then.
       const dialog = openDialog(target.targetId);
       if (dialog) { finish(reject, modalDialogError(dialog, method, { sent: false })); return; }
       stopDialogs = onDialogOpened(target.targetId, () => {
@@ -1715,7 +1730,7 @@ async function sendToTarget(target, method, params, timeoutMs, { measurePhases =
         endScript?.();
         await writeEvaluateResult(socket, evaluateCapture, { error: true });
       }
-      if (method === HANDLE_DIALOG && error.cdpProtocolError) error.message += '. If the page still does not respond, its dialog opened before this server first used the tab, and only a person can answer it in Dia. Otherwise use dia_tab_recreate in your own agent window and rebind.';
+      if (method === HANDLE_DIALOG && error.cdpProtocolError) error.message += '. If the page still does not respond, its dialog opened before this server first used the tab, and only a person can answer it in Dia. dia_navigate, to the same address or another, dismisses it and frees the tab, but loses what was typed into the page: ask first in a person\'s own tab. In your own agent window, dia_tab_recreate also works.';
       if (!error.errorClass) {
         const metadata = navigationMetadata(error);
         if (method === 'Page.navigate') Object.assign(error, metadata);
