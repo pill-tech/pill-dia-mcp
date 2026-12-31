@@ -222,3 +222,31 @@ test("a raw navigation history's fields keep an ordinary address", async t => {
   assert.equal(reply.target.url, url); assert.equal(reply.target.title, "Issues ?state=open");
   assert.deepEqual(reply.result, f.history);
 });
+
+test("an address copied back from a reply is refused before anything is looked up or opened", async t => {
+  const f = fixture(t), { targetId, tabId } = await f.open(), opened = f.navigated.length, windows = f.inventory.length;
+  const real = f.targets.find(page => page.targetId === targetId).url;
+  for (const url of [URL_OUT, "https://[redacted]@h.test/", "https://h.test/?next=https%3A%2F%2Fi.test%2F%3Ftoken%3D[redacted]"]) {
+    for (const [tool, args] of [["dia_window_create", { keepOpen: false }], ["dia_tab_create", { target: "agent" }], ["dia_tab_create", { target: "main" }], ["dia_navigate", { targetId }],
+      ["dia_navigate", { tabId }], ["dia_cdp", { targetId, method: "Page.navigate", params: { url } }]]) {
+      const { error } = await f.run(tool, { profileName: "Charlie", url, ...args });
+      assert.match(error ?? "", new RegExp(`^${tool} refuses this address: it holds \\[redacted\\].*Use the original address`), `${tool} ${url}`);
+      assert.ok(!error.includes("h.test") && !error.includes("preview.test"), "the address is not quoted");
+    }
+  }
+  assert.equal(f.navigated.length, opened); assert.equal(f.inventory.length, windows);
+  assert.equal(f.targets.find(page => page.targetId === targetId).url, real, "the tab stays where it was");
+  // The way out for an address that does hold the text, and the text alone elsewhere.
+  for (const url of ["https://h.test/search?q=%5Bredacted%5D", "https://h.test/redacted", "https://h.test/?q=[REDACTED]"]) {
+    assert.equal((await f.run("dia_navigate", { profileName: "Charlie", targetId, url })).error, undefined, url);
+    assert.equal(f.navigated.at(-1), url);
+  }
+});
+
+test("a tab whose own address holds the text can still be recreated", async t => {
+  const f = fixture(t), { targetId, tabId } = await f.open(), own = "https://h.test/search?q=[redacted]";
+  f.targets.find(page => page.targetId === targetId).url = own;
+  for (const window of f.inventory) for (const profile of window.profiles) for (const tab of profile.tabs) if (tab.id === tabId) tab.url = own;
+  assert.equal((await f.run("dia_tab_recreate", { targetId, closeOld: true })).error, undefined);
+  assert.equal(f.navigated.at(-1), own);
+});

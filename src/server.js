@@ -31,7 +31,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import * as cdpDefaults from "./cdp.js";
-import { CDP_ENDPOINT, CDP_DOWN_HINT, cdpDownError, isCdpDownError, invalidCdpWindowIdError, isBrowserContextScopedCdpMethod, isBrowserWindowScopedCdpMethod, isSessionScopedCdpMethod, mismatchedCdpContextError, mismatchedCdpTargetError, mismatchedCdpWindowError, refusedCdpMethodError, refusedNavigationUrlError, resolveProfileContexts, resolveScopedCdpParams, usesOwnerCdpSession } from "./cdp.js";
+import { CDP_ENDPOINT, CDP_DOWN_HINT, cdpDownError, isCdpDownError, invalidCdpWindowIdError, isBrowserContextScopedCdpMethod, isBrowserWindowScopedCdpMethod, isSessionScopedCdpMethod, mismatchedCdpContextError, mismatchedCdpTargetError, mismatchedCdpWindowError, refusedCdpMethodError, redactedNavigationUrlError, refusedNavigationUrlError, resolveProfileContexts, resolveScopedCdpParams, usesOwnerCdpSession } from "./cdp.js";
 import * as diaDefaults from "./dia.js";
 import * as windowsDefaults from "./windows.js";
 import * as tabsDefaults from "./tabs.js";
@@ -201,6 +201,13 @@ const replyTarget = target => Object.fromEntries(REPLY_TARGET_FIELDS.filter(key 
 function assertNavigable(url, tool) {
   const refused = refusedNavigationUrlError(url, { tool });
   if (refused) throw refused;
+}
+
+// The same for an address the caller gives, which may be one that a reply had cut.
+function assertCallerNavigable(url, tool) {
+  assertNavigable(url, tool);
+  const redacted = redactedNavigationUrlError(url, { tool });
+  if (redacted) throw redacted;
 }
 
 function errorResult(error) {
@@ -682,7 +689,7 @@ async function createAgentTab({ profileName, url, label, keepOpen, excludeWindow
 }
 
 loggedServer.tool("dia_window_create", "Open a separate Dia agent window behind the user's windows and create a tab for the given profile in it. Use this for agent browsing so the user's own Dia window, tabs and selected profile are never touched. Returns windowId, tabId and targetId; pass tabId to the page tools and close the window with dia_window_close when finished. The window stays behind other apps; call dia_tab_focus only when a step truly needs the user (OAuth approval, 2FA, payment confirmation).", { profileName: z.string().min(1).describe("Dia profile name exactly as dia_profiles lists it, e.g. Work"), url: z.string().url().default("about:blank"), label: z.string().max(80).optional().describe("Short note about the task, shown in dia_windows"), keepOpen: z.boolean().default(false).describe("Keep the window after this session ends (for a hand-off to the user); otherwise it is closed when the session ends, or, for a conversation that keeps its windows across turns, once nobody has used it for a while") }, async ({ profileName, url, label, keepOpen }) => safely(async () => {
-  assertNavigable(url, "dia_window_create");
+  assertCallerNavigable(url, "dia_window_create");
   const { result: created, focusRestored, frontAppBefore } = await keepFocus(async (onNativeCreated, onWindowCreated) => {
     return createAgentTab({ profileName, url, label, keepOpen, onNativeCreated, onWindowCreated });
   });
@@ -1111,7 +1118,7 @@ async function closeAgentWindow({ windowId, force = false, acknowledgeNavigation
 
 
 loggedServer.tool("dia_tab_create", "Create a new Dia tab in a selected profile. By default the tab goes into this session's agent window for that profile (created behind the user's windows if needed), never into the user's window. Pass windowId to target a specific agent window, or target:\"main\" only when the user explicitly wants the tab in their own window.", { profileName: z.string().min(1), url: z.string().url().default("about:blank"), windowId: z.string().min(1).optional(), target: z.enum(["agent", "main"]).default("agent").describe("agent (default): this session's agent window; main: the user's own window (foregrounds Dia and may change its selected profile)") }, async ({ profileName, url, windowId, target }) => safely(async () => {
-  assertNavigable(url, "dia_tab_create");
+  assertCallerNavigable(url, "dia_tab_create");
   const createTabIn = async (windowId, isAgent, onNativeCreated) => {
     assertWindowNotClosing(windowId, readRegistry());
     try { return await createMappedTab(profileName, url, { windowId, onNativeCreated, create: (profile, seed) => { assertWindowNotClosing(windowId, readRegistry()); return createDiaTab(profile, seed, windowId); } }); }
@@ -1291,7 +1298,7 @@ loggedServer.tool("dia_tab_activate", "Make a tab the selected tab inside its ow
 }, "dia_tab_activate"));
 
 loggedServer.tool("dia_navigate", "Navigate an exact page in a selected Dia profile in the background. Dia's own debugging endpoint (127.0.0.1:9222 by default, under any loopback name) and the chrome://inspect page are refused, here and in dia_cdp Page.navigate, dia_window_create, dia_tab_create and dia_tab_recreate, as they control every profile; other local ports are fine.", { profileName: z.string().min(1), tabId: z.string().optional(), targetId: z.string().optional(), url: z.string().url(), acknowledgeNavigation: acknowledgementParam }, async ({ profileName, tabId, targetId, url, acknowledgeNavigation }) => safelyCdp(async () => {
-  assertNavigable(url, "dia_navigate");
+  assertCallerNavigable(url, "dia_navigate");
   const state = await tabTarget({ profileName, tabId, targetId }, { reuseInventoryForBoundTab: true });
   const guard = await guardNavigation(state.target, { acknowledgeNavigation });
   if (guard.blocked) return guard.info;
@@ -1349,7 +1356,7 @@ loggedServer.tool("dia_evaluate", "Evaluate arbitrary JavaScript in an exact Dia
 loggedServer.tool("dia_cdp", "Send an arbitrary Chrome DevTools Protocol command to an exact Dia page target and get its reply. Broad CDP access is intentional. Tab overrides (Emulation.*, Network.*, injected scripts) stay on the tab across calls until you clear them or the tab closes, the MCP session ends or the server exits; Browser.* permission and download overrides and Storage.overrideQuotaForOrigin apply to a whole profile until reset or their connection ends (tab close, session end, server exit); Storage.overrideQuotaForOrigin acts on the tab's own profile. Browser.* permission and download commands work only when the tab is in Chromium's default (last used) profile or a context listed by Target.getBrowserContexts, and are sent with that browserContextId; Chromium cannot address other Dia profiles, so they are refused there. If the default profile changes while a permission override is active, closing the connection may not reset it, and Browser.resetPermissions is refused until that profile is the default again. Storage.getCookies, setCookies and clearCookies are always refused, as they could use another profile's cookies: use Network.getAllCookies, setCookies, setCookie, deleteCookies and clearBrowserCookies, which act on the tab's own profile. All Target.* commands are refused, as they reach tabs of every profile: use dia_profiles, dia_windows, dia_page_state, dia_tab_* and dia_window_*. Browser.* is limited to the permission and download commands above, getWindowForTarget, getVersion, and getWindowBounds, setWindowBounds and setContentsSize, whose params.windowId must be the selected tab's own (from Browser.getWindowForTarget). Also refused, as they reach the whole browser or this Mac: Tracing.*, SystemInfo.*, Tethering.*, PWA.*, Memory.simulatePressureNotification, Memory.setPressureNotificationsSuppressed and Memory.getBrowserSamplingProfile, and Page.navigate to Dia's own debugging endpoint or chrome://inspect. Memory.prepareForLeakDetection and Memory.getDOMCountersForLeakDetection are refused because they crash the tab. params.browserContextId and params.targetId can be left out; for any method, one that is not the selected tab's own is refused. Clearing an override reverts it. Enabled domains (Network.enable, DOM.getDocument...) stay on until disabled. Input.dispatchMouseEvent and Input.dispatchTouchEvent sequences keep their state across calls, and a mouse drag stays inside the page (dragCancelled: true in the result means nothing was dropped). Refused, as there is no event stream: commands that pause the page until an event is answered (Fetch.*, Network.setRequestInterception, Security.setOverrideCertificateErrors) and Input.setInterceptDrags; also Input.emulateTouchFromMouseEvent (use Input.dispatchTouchEvent).", { profileName: z.string().min(1), tabId: z.string().optional(), targetId: z.string().optional(), method: z.string().min(1), params: z.record(z.string(), z.unknown()).default({}), acknowledgeNavigation: acknowledgementParam }, async ({ profileName, tabId, targetId, method, params, acknowledgeNavigation }) => safelyCdp(async () => {
   const refused = refusedCdpMethodError(method);
   if (refused) throw refused;
-  if (method === "Page.navigate") assertNavigable(params?.url, "dia_cdp");
+  if (method === "Page.navigate") assertCallerNavigable(params?.url, "dia_cdp");
   const state = await tabTarget({ profileName, tabId, targetId }, { reuseInventoryForBoundTab: true });
   const mismatch = mismatchedCdpContextError(method, params, state.target, { profileName }) || mismatchedCdpTargetError(method, params, state.target, { profileName }) || invalidCdpWindowIdError(method, params);
   if (mismatch) throw mismatch;

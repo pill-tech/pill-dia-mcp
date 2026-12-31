@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { errorTag, logContext, safeLine } from '../src/toollog.js';
 import { createBusyEpisodes } from '../src/busy-episodes.js';
 
-let mode, status, requests;
+let mode, status, requests, body;
 const sockets = new Set();
 const server = createServer((request, response) => {
   requests.push(request.url);
@@ -13,6 +13,7 @@ const server = createServer((request, response) => {
   response.writeHead(status, { 'content-type': 'application/json' }); response.flushHeaders();
   if (mode === 'headers_only') return;
   if (mode === 'partial_body') { response.write('['); return; }
+  if (mode === 'body') { response.end(body); return; }
   response.end(request.url === '/json/list' ? '[]' : request.url === '/json/version' ? '{}' : 'Target updated');
 });
 server.on('connection', socket => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
@@ -103,3 +104,25 @@ for (const entry of endpoints.filter(entry => entry.step !== 'command')) for (co
     assert.deepEqual(requests, [entry.path]);
   });
 }
+
+test('an error body is redacted before it is cut to 500 characters', async () => {
+  const run = async entry => { const error = await logContext.run({ write: () => {}, callId: '1' }, () => entry.run().catch(error => error)); assert.ok(error instanceof Error); return error.message; };
+  mode = 'body';
+  const secrets = [['https://user:S3CR3Tpass@h.test/', 'https://[redacted]@h.test/'], ['https://h.test/?user[password]=S3CR3T&x=1', 'https://h.test/?user[password]=[redacted]&x=1'],
+    [`/d/${'a2'.repeat(16)}/S3CR3TS3CR3TS3CR3T`, `/d/${'a2'.repeat(16)}/[redacted]`], ['4111 1111 1111 1111', '•••• 1111']];
+  for (const entry of endpoints) for (const [secret, cut] of secrets) {
+    // Everywhere the limit can fall inside the secret, or right by it.
+    for (let before = 500 - secret.length - 1; before <= 500; before += 3) {
+      const start = '-'.repeat(before - 1) + ' ';
+      status = 500; requests = []; body = `${start}${secret} end`;
+      const message = await run(entry), shown = message.slice(message.indexOf('CDP HTTP 500')).replace(/^CDP HTTP 500[^-]*?: /, '');
+      assert.ok(!/S3C|user:|1111 1111/.test(message), `${entry.name} ${before}: ${message.slice(-60)}`);
+      assert.ok(shown.startsWith(`${start}${cut} end`.slice(0, 500)), `${entry.name} ${before}: ${message.slice(-60)}`);
+    }
+  }
+  // A parser quotes some of what it could not read.
+  for (const entry of endpoints.slice(0, 2)) {
+    status = 200; requests = []; body = 'S3CR3T:x@h';
+    assert.match(await run(entry), new RegExp(`CDP returned invalid JSON from ${endpoint}${entry.path} \\(10 characters\\)`));
+  }
+});

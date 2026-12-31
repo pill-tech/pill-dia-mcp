@@ -7,6 +7,7 @@ import { currentOwner, ownerContext } from "./session-owner.js";
 import { recordNavigationIntent } from "./navguard.js";
 import { navigationMetadata, tabLookupError } from './error-metadata.js';
 import { normalizeTabUrl as normalizeUrl } from "./tab-url.js";
+import { HIDDEN, redactText } from "./redact.js";
 export { normalizeTabUrl } from "./tab-url.js";
 import { emit, observed, safeHost, safeFileExtension, recordDownloadNavigation, recordCdpCancel, logContext, setLogTarget, errorProps, errorTag, startEvaluatePhase, recordEvaluateResult } from "./toollog.js";
 import { changesInventory, inventoryCall, markInventoryChanged, throwIfCancelled, withinCall } from "./inventory-context.js";
@@ -110,12 +111,17 @@ async function fetchWithTimeoutRaw(url, options = {}, timeoutMs = HTTP_TIMEOUT_M
   }
 }
 
+// A body cut short can hold half of a secret that redaction then no longer recognises (`user:pass` without its @), so it
+// is redacted whole, then cut.
+const errorBody = text => redactText(text).slice(0, 500);
+
 async function fetchJsonRaw(url, options = {}, timeoutMs = HTTP_TIMEOUT_MS) {
   return fetchWithTimeoutRaw(url, options, timeoutMs, async response => {
     const text = await response.text();
-    if (!response.ok) throw new Error(`CDP HTTP ${response.status} from ${url}: ${text.slice(0, 500)}`);
+    if (!response.ok) throw new Error(`CDP HTTP ${response.status} from ${url}: ${errorBody(text)}`);
     try { return JSON.parse(text); }
-    catch (error) { throw new Error(`CDP returned invalid JSON from ${url}: ${error.message}`); }
+    // The parser's own message quotes a few characters of the body, cut anywhere.
+    catch { throw new Error(`CDP returned invalid JSON from ${url} (${text.length} characters)`); }
   });
 }
 
@@ -498,6 +504,14 @@ export function refusedNavigationUrlError(url, { endpoint = DEFAULT_CDP_ENDPOINT
   // CDP_PORT, so loopback is refused there too when the endpoint is set to another address.
   if (!(asked.port === debug.port && asked.host === debug.host) && !(LOOPBACK_HOST.test(asked.host) && [debug.port, CDP_PORT].includes(asked.port))) return null;
   return refused('it is Dia\'s own debugging endpoint, which lists and controls the tabs of every profile. Use dia_profiles, dia_windows or dia_page_state to read tabs; other local ports are fine.');
+}
+
+// An address copied from a tool's reply has [redacted] where its secret was, and would open a broken page or send that
+// text as the credential. For addresses a caller gives: a page's own may hold the text, so dia_tab_recreate does not ask.
+export function redactedNavigationUrlError(url, { tool = 'dia_navigate' } = {}) {
+  if (typeof url !== 'string' || !url.includes(HIDDEN)) return null;
+  return Object.assign(new Error(`${tool} refuses this address: it holds ${HIDDEN}, which replaced a secret in an earlier reply, so it is not the real address. Use the original address, or act on the tab that already has it open by its tabId. If the address really holds that text, write its brackets as %5B and %5D.`),
+    { tag: 'cdp_method_refused', errorClass: 'cdp_method_refused' });
 }
 
 // The params to send for a command of the selected tab, given the reply of
@@ -1725,7 +1739,7 @@ export async function createWindowTarget(url) {
 export async function activateTarget(targetId) {
   return changesInventory(() => fetchWithTimeout(`${DEFAULT_CDP_ENDPOINT}/json/activate/${encodeURIComponent(targetId)}`, {}, HTTP_TIMEOUT_MS, async response => {
     const text = await response.text();
-    if (!response.ok) throw new Error(`Unable to activate Dia tab: CDP HTTP ${response.status}: ${text.slice(0, 500)}`);
+    if (!response.ok) throw new Error(`Unable to activate Dia tab: CDP HTTP ${response.status}: ${errorBody(text)}`);
     return { targetId, result: text };
   }));
 }
@@ -1733,7 +1747,7 @@ export async function activateTarget(targetId) {
 export async function closeTarget(targetId) {
   return changesInventory(() => fetchWithTimeout(`${DEFAULT_CDP_ENDPOINT}/json/close/${encodeURIComponent(targetId)}`, {}, HTTP_TIMEOUT_MS, async response => {
     const text = await response.text();
-    if (!response.ok) throw new Error(`Unable to close Dia tab: CDP HTTP ${response.status}: ${text.slice(0, 500)}`);
+    if (!response.ok) throw new Error(`Unable to close Dia tab: CDP HTTP ${response.status}: ${errorBody(text)}`);
     closeCdpSessions(entry => entry.targetId === targetId);
     return { targetId, result: text };
   }));

@@ -575,11 +575,43 @@ test("camelCase token names with a known prefix are cut, and paging tokens are n
   assertKept(["https://h.test/?pageToken=abc&nextToken=def", "https://h.test/?tokenType=bearer"]);
 });
 
+test("a form's bracketed name is read by its last part", () => {
+  assertCut([
+    ["https://h.test/?user[password]=S3CR3T&x=1", "https://h.test/?user[password]=[redacted]&x=1"],
+    // A browser encodes the brackets alone: the %26 is still part of the password.
+    ["https://h.test/?user%5Bpassword%5D=S3CR3T%26S3CR3T&x=1", "https://h.test/?user%5Bpassword%5D=[redacted]&x=1"],
+    ["https://h.test/?a=1&u[0][_token]=S3CR3T#user[api_key]=S3CR3T", "https://h.test/?a=1&u[0][_token]=[redacted]#user[api_key]=[redacted]"],
+    ["https://h.test/?token[]=S3CR3T&token[0]=S3CR3T&token[1][]=S3CR3T", "https://h.test/?token[]=[redacted]&token[0]=[redacted]&token[1][]=[redacted]"],
+    ["https://h.test/?next=https%3A%2F%2Fi.test%2F%3Fu%255Bpassword%255D%3DS3CR3T%26x%3D1", "https://h.test/?next=https%3A%2F%2Fi.test%2F%3Fu%255Bpassword%255D%3D[redacted]%26x%3D1"],
+    ['<a href="/?a=1&amp;user[password]=S3CR3T&amp;b=2">', '<a href="/?a=1&amp;user[password]=[redacted]&amp;b=2">']
+  ]);
+  assertKept(["https://h.test/?auth[user]=bob&token[type]=bearer&filter[name]=x", "https://h.test/?user[password=x", "https://h.test/?user]password=x",
+    "https://h.test/?user[password]", "https://h.test/?user[password]=", "https://h.test/?user[password]=[redacted]&x=1", "ok ? user[password] = 5 : 1", "user[password]=5"]);
+  // Everyday names in brackets do not make a history address a sign-in's.
+  const filtered = { id: 1, url: "https://h.test/issues?filter[state]=open&filter[code]=x", title: "Issues" };
+  assert.deepEqual(redactNavigationHistory({ currentIndex: 0, entries: [filtered] }).entries, [filtered]);
+});
+
+test("a form field named like a secret parameter has its value masked, filled in or not", () => {
+  for (const name of ["_token", "csrf_token", "password", "user[password]", "user[tokens][0][api_key]", "Authorization"]) {
+    assert.deepEqual(redactValue({ name, type: "hidden", value: "S3CR3T" }), { name, type: "hidden", value: "[redacted]" });
+    assert.deepEqual(redactValue({ id: name, value: "S3CR3T" }), { id: name, value: "[redacted]" });
+    assert.deepEqual(redactValue(["type", "hidden", "name", name, "value", "S3CR3T"]), ["type", "hidden", "name", name, "value", "[redacted]"]);
+    assert.deepEqual(redactValue({ name, value: { type: "string", value: "S3CR3T" } }), { name, value: { type: "string", value: "[redacted]" } });
+    for (const value of ["", true, false, null]) assert.deepEqual(redactValue({ name, value }), { name, value });
+    assert.deepEqual(redactValue(["name", name, "value", ""]), ["name", name, "value", ""]);
+  }
+  for (const field of [{ name: "email", value: "a@b.co" }, { name: "pageToken", value: "abc" }, { name: "token_type", value: "bearer" }, { name: "token[type]", value: "bearer" },
+    { label: "Password", value: "abc" }, { name: "Reset your password", value: "abc" }, { name: "password", type: "password" }]) assert.deepEqual(redactValue(field), field);
+  assert.deepEqual(redactValue(["id", "q", "value", "abc"]), ["id", "q", "value", "abc"]);
+});
+
 test("cutting URL secrets twice changes nothing, over any mix of the pieces it reads", () => {
   const pieces = ["_token=", "_TOKEN%3D", "%5ftoken=", "abc12345", "[redacted]", "***", "$", '"', "'", "\\", '\\"', "&", "%26", "%", "%2", "%25", ";", ")", "|", ",", "}", " ", "\n",
     "https://", "https%3A%2F%2F", "@", "%40", ":", "/", "?", "#", "=", "é", "%3f", "%41", "\\u0026", "\\u0041", "\\n", "MAX", "-", "==", "/d/", "%2Fd%2F", hub, linkToken,
     `/d/${hub}/${linkToken}`, "d", "_", "token=", "&password=", "?sig%3D", "#t=pd_abc", "t=", "pd_", "&amp;", "%2526", "%253D", "\\/", "\\\\u0026", '_token="abcdefgh"',
-    '?token="', "?password='", '?token=\\"', "?pwd=$'", "%22", "%2522", "\\u0022", "+", "+key+", "${", "${t}", "$VAR", "(", ".concat(", "#/", "#!", "amp;", "%3B", "#38;", "\u001b[1m", "accessToken="];
+    '?token="', "?password='", '?token=\\"', "?pwd=$'", "%22", "%2522", "\\u0022", "+", "+key+", "${", "${t}", "$VAR", "(", ".concat(", "#/", "#!", "amp;", "%3B", "#38;", "\u001b[1m", "accessToken=",
+    "[", "]", "%5B", "%5D", "%255B", "?user[password]=", "&user%5Bpassword%5D=", "?u%255Btoken%255D%253D", "[token]=", "?token[]=", "user", "[0]"];
   let seed = 0x5eed1234;
   const next = () => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) >>> 8;
   for (let i = 0; i < 60_000; i++) {
@@ -593,7 +625,8 @@ test("cutting URL secrets twice changes nothing, over any mix of the pieces it r
 test("adversarial text is cut in linear time", () => {
   const pieces = ["%25", "%", "\\", "?token=", "?token=,", ",", "?token=%", '_token="', "_token='a_token=", "_token==", "https://", "https%3a%2f%2f", "https%253a%252f%252f",
     "https://a@", "https:/", "https://https%3a%2f%2f", "&", "&amp;", "=", "%3d", "?token", "/d/", `/d/${hub}/`, "?password=)", "?t=p", "?token=[redacted]", "\\u0026token=",
-    '?token="', '?token="+', "?token='a?token=\"", '?token=\\"', "?password=a,", "?password=a,b", "?token=${", "&amp", "&#0", "%26amp%3B", "#/", "#!", "\u001b[", "\u001b[1m"];
+    '?token="', '?token="+', "?token='a?token=\"", '?token=\\"', "?password=a,", "?password=a,b", "?token=${", "&amp", "&#0", "%26amp%3B", "#/", "#!", "\u001b[", "\u001b[1m",
+    "?a[", "[", "]", "?a[b]", "[0]", "?a[password]=", "?a%5Bpassword%5D=", "?a[password]"];
   const time = (piece, length) => {
     const text = piece.repeat(Math.ceil(length / piece.length));
     const started = performance.now();

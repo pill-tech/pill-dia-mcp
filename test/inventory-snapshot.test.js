@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { createInventoryReader } from '../src/inventory.js';
-import { inventorySnapshotFile, inventorySnapshot, saveInventorySnapshot, loadInventorySnapshot,
+import { inventorySnapshotFile, inventorySnapshot, saveInventorySnapshot, loadInventorySnapshot, forgetInventoryWindow,
   inventoryTimeoutFile, loadInventoryTimeout, saveInventoryTimeout } from '../src/inventory-snapshot.js';
 import { logContext, safeLine } from '../src/toollog.js';
 
@@ -28,6 +28,59 @@ function fixture(t) {
 test('snapshot paths use the context-memory state overrides', () => {
   assert.equal(inventorySnapshotFile({ XDG_STATE_HOME: '/state' }), '/state/pill-dia-mcp/inventory-last-good.json');
   assert.equal(inventorySnapshotFile({ DIA_CONTEXT_MEMORY_FILE: '/custom/contexts.json' }), '/custom/inventory-last-good.json');
+});
+
+const SECRET = 'S3CR3Tvalue';
+const secretTabs = [
+  { id: 'preview', title: `preview.test/app?_token=${SECRET}`, url: `https://preview.test/app?_token=${SECRET}#k=hpk_public&t=pd_${SECRET}`, loading: false },
+  { id: 'oauth', title: 'Signed in', url: `https://app.test/cb#access_token=${SECRET}&token_type=bearer`, loading: false },
+  { id: 'callback', title: `127.0.0.1:51180/callback?code=${SECRET}`, url: `http://127.0.0.1:51180/callback?code=${SECRET}&state=${SECRET}`, loading: true },
+  { id: 'userinfo', title: 'Admin', url: `https://admin:${SECRET}@h.test/p`, loading: false },
+  { id: 'form', title: 'Form', url: `https://h.test/?user%5Bpassword%5D=${SECRET}`, loading: false },
+  { id: 'plain', title: 'Issues', url: 'https://h.test/issues?state=open&key=PROJ-1#t=120', loading: false }
+];
+const secretInventory = [{ id: 'w', name: `preview.test/app?_token=${SECRET}`, activeProfile: 'Alpha', activeTabId: 'preview', frontmost: true, profiles: [{ name: 'Alpha', index: 1, tabs: secretTabs }] },
+  { id: 'w2', profiles: [{ name: 'Alpha', index: 1, tabs: secretTabs }] }];
+const cutTabs = [
+  { ...secretTabs[0], title: 'preview.test/app?_token=[redacted]', url: 'https://preview.test/app?_token=[redacted]#k=hpk_public&t=[redacted]' },
+  { ...secretTabs[1], url: 'https://app.test/cb#access_token=[redacted]&token_type=bearer' },
+  { ...secretTabs[2], title: '127.0.0.1:51180/callback?code=[redacted]', url: 'http://127.0.0.1:51180/callback?code=[redacted]&state=[redacted]' },
+  { ...secretTabs[3], url: 'https://[redacted]@h.test/p' },
+  { ...secretTabs[4], url: 'https://h.test/?user%5Bpassword%5D=[redacted]' },
+  secretTabs[5]
+];
+const cutInventory = [{ ...secretInventory[0], name: 'preview.test/app?_token=[redacted]', profiles: [{ name: 'Alpha', index: 1, tabs: cutTabs }] },
+  { id: 'w2', profiles: [{ name: 'Alpha', index: 1, tabs: cutTabs }] }];
+
+test('the shared file never holds a secret of an address, while the reader keeps its own rows whole', async t => {
+  const f = fixture(t), given = structuredClone(secretInventory); let error;
+  const read = f.reader({ read: async () => { if (error) throw error; return given; } });
+  assert.equal((await read()).inventory, given);
+  assert.deepEqual(given, secretInventory, 'what was read is not changed');
+  assert.ok(!fs.readFileSync(f.file, 'utf8').includes(SECRET));
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.file, 'utf8')).inventory, cutInventory);
+  // Another bridge recovers every window and tab from it by id, and this one its own rows.
+  f.at(11000); error = timeout();
+  const peer = await f.reader({ read: async () => { throw error; } })({ allowStale: true });
+  assert.equal(peer.inventoryStale, true); assert.deepEqual(peer.inventory, cutInventory);
+  assert.deepEqual((await read({ allowStale: true })).inventory, secretInventory);
+});
+
+test('forgetting a window also cuts what an older bridge wrote whole', async t => {
+  const f = fixture(t); f.put(inventorySnapshot(secretInventory, 10000));
+  await forgetInventoryWindow('w2', f.file);
+  assert.ok(!fs.readFileSync(f.file, 'utf8').includes(SECRET));
+  assert.deepEqual(loadInventorySnapshot(f.file).inventory, [cutInventory[0]]);
+  assert.equal(fs.statSync(f.file).mode & 0o777, 0o600);
+});
+
+test('a listing of many windows is cut without a long pause', async t => {
+  const f = fixture(t), tabs = Array.from({ length: 500 }, (_, n) => ({ id: `t${n}`, title: `Page ${n}`, url: `https://h.test/${n}?a=${'x'.repeat(200)}&_token=${SECRET}${n}`, loading: false }));
+  const many = Array.from({ length: 40 }, (_, n) => ({ id: `w${n}`, profiles: [{ name: 'Alpha', index: 1, tabs }] }));
+  const started = performance.now();
+  await saveInventorySnapshot(inventorySnapshot(many, 10000), f.file, () => 10000);
+  assert.ok(performance.now() - started < 2000);
+  assert.ok(!fs.readFileSync(f.file, 'utf8').includes(SECRET)); assert.equal(loadInventorySnapshot(f.file).inventory.length, 40);
 });
 
 test('fresh reader and fresh process recover a private shared snapshot with its age', async t => {
