@@ -21,7 +21,7 @@ let serial = 0;
 function fixture(t) {
   const targetId = `D1A10C${String(++serial).padStart(26, '0')}`;
   const target = { type: 'page', targetId, id: targetId, title: 'Applications', url, webSocketDebuggerUrl: `ws://mock.test/devtools/page/${targetId}` };
-  const page = { dialog: null, queue: [], ran: [], done: [], sent: [], left: [], sockets: new Set(), onEvaluate: null, onRelease: null, onNavigate: null, slowToLeave: false };
+  const page = { dialog: null, queue: [], ran: [], done: [], sent: [], left: [], sockets: new Set(), onEvaluate: null, onRelease: null, onNavigate: null, slowToLeave: false, busy: false };
   const deliver = (socket, message) => queueMicrotask(() => { if (socket.readyState === 1) socket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) })); });
   page.open = (type, message, extra = {}) => new Promise(resolve => {
     const told = new Set([...page.sockets].filter(socket => socket.pageEnabled));
@@ -63,7 +63,7 @@ function fixture(t) {
         page.ran.push(params.expression);
         reply({ result: { value: await (page.onEvaluate ? page.onEvaluate(params.expression) : 'ok') } });
       };
-      if (page.dialog) page.queue.push(run); else void run();
+      if (page.dialog || page.busy) page.queue.push(run); else void run();
     }
     terminate() { const left = () => page.done.push({ method: 'detached' }); if (page.dialog) page.left.push(left); else left(); this.readyState = 3; page.sockets.delete(this); this.dispatchEvent(new Event('close')); }
   }
@@ -252,6 +252,26 @@ test('overrides lost while a dialog is open come back once it is answered, with 
     assert.ok(ran.includes('detached'));
     for (const method of overrides) assert.ok(ran.lastIndexOf(method) > ran.lastIndexOf('detached'), `${method} in ${ran}`);
   }
+});
+
+for (const [name, media] of [['cleared', ''], ['changed', 'screen']]) test(`an override ${name} while its restore after a dialog is under way is not undone by the second pass`, async t => {
+  const f = fixture(t), method = 'Emulation.setEmulatedMedia', { page } = f;
+  const queued = async count => { for (let i = 0; i < 200 && page.queue.length < count; i++) await f.settle(5); assert.equal(page.queue.length, count); };
+  await f.run('dia_cdp', { method, params: { media: 'print' } });
+  await f.run('dia_evaluate', { expression: 'first' }); await f.settle();
+  void page.open('confirm', 'Sure?'); await f.settle();
+  page.busy = true; page.done.length = 0; // from here the page runs a command only when told to
+  await f.handle({ accept: true });
+  await queued(1); // the first pass
+  const change = f.run('dia_cdp', { method, params: { media } });
+  await queued(2);
+  page.queue.shift()(); await f.settle(); // the first pass is answered, the caller's command is not
+  page.busy = false; for (const run of page.queue.splice(0)) run();
+  assert.equal((await change).isError, false); await f.settle();
+  await f.run('dia_evaluate', { expression: 'next' }); await f.settle();
+  const ran = page.done.filter(call => call.method === method).map(call => call.params.media);
+  assert.deepEqual(ran.slice(0, 2), ['print', media]);
+  assert.ok(ran.slice(2).every(value => value === media && media), JSON.stringify(ran));
 });
 
 test('a session that ends mid-drag during a dialog still ends the drag, while another keeps the tab watched', async t => {

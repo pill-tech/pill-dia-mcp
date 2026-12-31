@@ -594,6 +594,16 @@ function trackVolatile(entry, method, params) {
   }
 }
 
+// While a caller's own command for an override is in flight, the tracked value is the one it
+// replaces: a restore sent behind it would undo it. Callers count it from before the send
+// until its reply is tracked.
+const volatileGroup = method => NAVIGATOR_PLATFORM_METHODS.includes(method) ? 'navigator platform' : method;
+function volatileChanging(entry, method) {
+  const group = volatileGroup(method), { changing } = entry;
+  changing.set(group, (changing.get(group) || 0) + 1);
+  return () => { if (changing.get(group) > 1) changing.set(group, changing.get(group) - 1); else changing.delete(group); };
+}
+
 function reapplyVolatile(entry) {
   if (!entry?.volatileDirty || entry.closed || !entry.volatile.size) return Promise.resolve();
   if (entry.reapplying) return entry.reapplying;
@@ -606,6 +616,8 @@ function reapplyVolatile(entry) {
       for (const method of [...entry.volatile.keys()]) {
         if (entry.closed || entry.socket?.readyState !== SOCKET_OPEN) return;
         if (!entry.volatile.has(method)) continue;
+        // Skipped, not done: that command can still fail, so the next restore tries again.
+        if (entry.changing.has(volatileGroup(method))) { entry.volatileDirty = true; continue; }
         const params = entry.volatile.get(method);
         // One override the page refuses must not keep the others from coming back.
         try { await cdpCall(entry.socket, method, params, VOLATILE_REAPPLY_TIMEOUT_MS, { closeOnAbort: false, diagnoseFailure: false }); }
@@ -678,7 +690,7 @@ function ensureCdpSession(target) {
   if (entry) return entry;
   let socket, dialogs;
   entry = { ownerKey: downloadOwnerKey(owner), targetId: target.targetId, endpoint: target.webSocketDebuggerUrl, socket: null, ready: null,
-    closed: false, explicitlyClosed: false, volatile: new Map(), volatileDirty: false, reapplying: null,
+    closed: false, explicitlyClosed: false, volatile: new Map(), volatileDirty: false, reapplying: null, changing: new Map(),
     mouse: { down: false, moved: false, at: null, guard: null, queue: undefined } };
   const onClose = () => entry.close();
   entry.close = ({ explicit = false } = {}) => {
@@ -885,7 +897,7 @@ async function callCdpSession(target, method, params, timeoutMs) {
   setLogTarget(target);
   for (let attempt = 0; ; attempt++) {
     const entry = ensureCdpSession(target);
-    let socket;
+    let socket, changed;
     try {
       socket = await withinCall(entry.ready);
       pageSockets.set(socket, target); // a timeout reports the page the tab shows now
@@ -896,6 +908,7 @@ async function callCdpSession(target, method, params, timeoutMs) {
       }
       // One aborted or expired command must not drop the session's other overrides.
       const send = (name, args, ms, options) => cdpCall(socket, name, args, ms, { closeOnAbort: false, ...options });
+      changed = volatileChanging(entry, method);
       const result = method === 'Input.dispatchMouseEvent' ? await sendMouseEvent(entry, socket, params, timeoutMs, send) : await send(method, params, timeoutMs);
       if (!entry.closed) trackVolatile(entry, method, params);
       return result;
@@ -908,7 +921,7 @@ async function callCdpSession(target, method, params, timeoutMs) {
         if (attempt === 0) continue;
       }
       throw amendSessionError(entry, error);
-    }
+    } finally { changed?.(); }
   }
 }
 
@@ -1730,7 +1743,7 @@ async function sendToTarget(target, method, params, timeoutMs, { measurePhases =
         endScript?.();
         await writeEvaluateResult(socket, evaluateCapture, { error: true });
       }
-      if (method === HANDLE_DIALOG && error.cdpProtocolError) error.message += '. If the page still does not respond, its dialog opened before this server first used the tab, and only a person can answer it in Dia. dia_navigate, to the same address or another, dismisses it and frees the tab, but loses what was typed into the page: ask first in a person\'s own tab. In your own agent window, dia_tab_recreate also works.';
+      if (method === HANDLE_DIALOG && error.cdpProtocolError) error.message += '. If the page still does not respond, its dialog opened before this server first used the tab, and only a person can answer it in Dia. dia_navigate, to the same address or another, dismisses it and frees the tab, but loses what was typed into the page: ask first in a person\'s own tab. If the tab is still stuck, the page opened another dialog: repeat it, or go to a different site. In your own agent window, dia_tab_recreate also works.';
       if (!error.errorClass) {
         const metadata = navigationMetadata(error);
         if (method === 'Page.navigate') Object.assign(error, metadata);

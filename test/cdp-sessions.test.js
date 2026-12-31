@@ -523,6 +523,38 @@ test('m-a: an override set or cleared while a restore is in flight is never over
   assert.ok(sentOn(f, session, mark).length >= 4);
 });
 
+test('a restore leaves out only the override a caller is changing, and tries again if that change fails', async t => {
+  const hang = new Set(), f = fixture(t, { hang }), target = page('CHANGING');
+  const media = 'Emulation.setEmulatedMedia', color = 'Emulation.setDefaultBackgroundColorOverride';
+  await persist(target, media, { media: 'print' });
+  await persist(target, color, { color: { r: 0, g: 0, b: 0, a: 0 } });
+  const session = f.only(media);
+  await evaluateTarget(target, 'innerWidth'); await settle(); await settle(); // a detach: a restore is due
+  hang.add(media);
+  const change = assert.rejects(callTarget(target, media, { media: 'screen' }, 150, { persistSession: true }), /Timed out/);
+  await settle();
+  let mark = f.requests.length;
+  await screenshotTarget(target); // captures on the session, so nothing detaches
+  assert.deepEqual(sentOn(f, session, mark).map(([method]) => method), [color, 'Page.captureScreenshot']);
+  await change; hang.clear();
+  mark = f.requests.length;
+  await screenshotTarget(target);
+  assert.deepEqual(sentOn(f, session, mark).filter(([method]) => method === media), [[media, { media: 'print' }]]);
+});
+
+test('a restore leaves out a navigator platform that a caller is changing through another method', async t => {
+  const held = new Set(['Network.setUserAgentOverride']), releases = [], f = fixture(t, { held, releases }), target = page('PLATFORM');
+  await persist(target, 'Emulation.setUserAgentOverride', { userAgent: 'old', platform: 'iPhone' });
+  const session = f.only('Emulation.setUserAgentOverride');
+  await evaluateTarget(target, 'innerWidth'); await settle(); await settle();
+  const change = persist(target, 'Network.setUserAgentOverride', { userAgent: 'new', platform: 'Android' });
+  await settle();
+  const mark = f.requests.length;
+  await screenshotTarget(target);
+  assert.deepEqual(sentOn(f, session, mark).map(([method]) => method), ['Page.captureScreenshot']);
+  releases.shift()(); await change;
+});
+
 // 0.1.10: Chromium reads device emulation from the DevTools session a capture arrives
 // on, so captures borrow the session that holds this owner's overrides.
 const PHONE = { width: 390, height: 844, deviceScaleFactor: 1, mobile: true };
