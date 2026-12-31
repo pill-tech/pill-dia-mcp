@@ -514,6 +514,14 @@ export function redactedNavigationUrlError(url, { tool = 'dia_navigate' } = {}) 
     { tag: 'cdp_method_refused', errorClass: 'cdp_method_refused' });
 }
 
+// The same for cookies: a reply hides the value of one named like a secret (`session_token`), and written back it would
+// replace the real one and could sign the person out.
+export function redactedCookieError(method, params) {
+  const cookies = method === 'Network.setCookie' ? [params] : method === 'Network.setCookies' && Array.isArray(params?.cookies) ? params.cookies : [];
+  if (!cookies.some(cookie => typeof cookie?.value === 'string' && cookie.value.includes(HIDDEN))) return null;
+  return refusedCdpError(method, `a cookie value holds ${HIDDEN}, which replaced a secret in an earlier reply, so it would overwrite the real cookie. Send only cookies whose real value you have; the others are still in the profile.`);
+}
+
 // The params to send for a command of the selected tab, given the reply of
 // Target.getBrowserContexts, or a refusal when a context-scoped command cannot be
 // proven to stay in that tab's profile. Never changes the caller's object.

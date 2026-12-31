@@ -47,7 +47,7 @@ const cutTabs = [
   { ...secretTabs[2], title: '127.0.0.1:51180/callback?code=[redacted]', url: 'http://127.0.0.1:51180/callback?code=[redacted]&state=[redacted]' },
   { ...secretTabs[3], url: 'https://[redacted]@h.test/p' },
   { ...secretTabs[4], url: 'https://h.test/?user%5Bpassword%5D=[redacted]' },
-  secretTabs[5]
+  { ...secretTabs[5], url: 'https://h.test/issues?state=open&key=[redacted]#t=120' }
 ];
 const cutInventory = [{ ...secretInventory[0], name: 'preview.test/app?_token=[redacted]', profiles: [{ name: 'Alpha', index: 1, tabs: cutTabs }] },
   { id: 'w2', profiles: [{ name: 'Alpha', index: 1, tabs: cutTabs }] }];
@@ -64,6 +64,57 @@ test('the shared file never holds a secret of an address, while the reader keeps
   const peer = await f.reader({ read: async () => { throw error; } })({ allowStale: true });
   assert.equal(peer.inventoryStale, true); assert.deepEqual(peer.inventory, cutInventory);
   assert.deepEqual((await read({ allowStale: true })).inventory, secretInventory);
+});
+
+// A window with this tab, as it is on disk. The other tab only shares the profile.
+async function stored(t, { url, title, name = title, activeTabId = 'x' }) {
+  const f = fixture(t), tabs = [{ id: 'other', title: 'Other', url: 'https://other.test/', loading: false }, { id: 'x', title, url, loading: false }];
+  await saveInventorySnapshot(inventorySnapshot([{ id: 'w', name, ...(activeTabId === undefined ? {} : { activeTabId }), profiles: [{ name: 'Alpha', index: 1, tabs }] }], 10000), f.file, () => 10000);
+  const window = loadInventorySnapshot(f.file).inventory[0], tab = window.profiles[0].tabs[1];
+  assert.deepEqual(window.profiles[0].tabs[0], tabs[0]);
+  assert.ok(!fs.readFileSync(f.file, 'utf8').includes('S3CR3T'), `${url} ${title} ${name}`);
+  return { name: window.name, title: tab.title, url: tab.url };
+}
+
+test('a window named after its active tab loses what the title loses', async t => {
+  for (const [url, title, cut] of [
+    ['https://app.test/login', 'app.test/login?code=S3CR3T', 'app.test/login?code=[redacted]'],
+    ['http://127.0.0.1:5000/?code=S3CR3T', 'Redirecting http://127.0.0.1:5000/?code=S3CR3T', 'Redirecting http://127.0.0.1:5000/?code=[redacted]'],
+    ['https://app.test/oauth/callback?code=S3CR3T', 'Loading app.test/oauth/callback?code=S3CR3T', 'Loading app.test/oauth/callback?code=[redacted]'],
+    // Only the address tells that these are a sign-in's: ?state=open is an everyday parameter.
+    ['https://app.test/login', 'app.test/login?state=S3CR3T', 'app.test/login?state=[redacted]'],
+    ['http://127.0.0.1:5000/?state=S3CR3T', 'Redirecting http://127.0.0.1:5000/?state=S3CR3T', 'Redirecting http://127.0.0.1:5000/?state=[redacted]']
+  ]) {
+    // Known by its id, by its title when Dia named no active tab, or the one before it.
+    for (const activeTabId of ['x', '', undefined, 'other']) {
+      const row = await stored(t, { url, title, activeTabId });
+      assert.equal(row.title, cut); assert.equal(row.name, cut);
+    }
+    // A name of its own, or one the title has since moved on from.
+    assert.equal((await stored(t, { url, title: 'Signed in', name: title })).name, cut);
+  }
+  assert.deepEqual(await stored(t, { url: 'https://h.test/issues?state=open', title: 'h.test/issues?state=open' }),
+    { url: 'https://h.test/issues?state=open', title: 'h.test/issues?state=open', name: 'h.test/issues?state=open' });
+});
+
+test('what a sighting leaves out of an address is cut from the shared file too', async t => {
+  for (const [url, cut] of [
+    ['https://maps.test/js?key=AIzaS3CR3T&v=3', 'https://maps.test/js?key=[redacted]&v=3'], ['https://h.test/?a=1&Session=S3CR3T,S3CR3T', 'https://h.test/?a=1&Session=[redacted]'],
+    ['https://h.test/promo?code=S3CR3T#key=S3CR3T', 'https://h.test/promo?code=[redacted]#key=[redacted]'], ['https://h.test/#/in?auth=S3CR3T', 'https://h.test/#/in?auth=[redacted]'],
+    ['data:text/html,<p>S3CR3T</p>', 'data:[redacted]'], ['view-source:data:text/html,S3CR3T', 'view-source:data:[redacted]'], ['javascript:"S3CR3T"', 'javascript:[redacted]']
+  ]) {
+    assert.deepEqual(await stored(t, { url, title: url }), { url: cut, title: cut, name: cut });
+    assert.deepEqual(await stored(t, { url, title: 'Page' }), { url: cut, title: 'Page', name: 'Page' });
+  }
+  for (const [url, title] of [['https://h.test/?monkey=1&keys=2&code=&filter[key]=x', 'data: the new oil'], ['about:blank#dia-agent-window-1', ''], ['chrome://version/', 'About Version'], ['', '']]) {
+    assert.deepEqual(await stored(t, { url, title }), { url, title, name: title });
+  }
+});
+
+test('addresses and titles that join to the same text keep to their own tab', async t => {
+  const f = fixture(t), tabs = [{ id: 'a', url: 'https://h.test/\nx', title: 'y', loading: false }, { id: 'b', url: 'https://h.test/', title: 'x\ny', loading: false }];
+  await saveInventorySnapshot(inventorySnapshot([{ id: 'w', profiles: [{ name: 'Alpha', index: 1, tabs }] }], 10000), f.file, () => 10000);
+  assert.deepEqual(loadInventorySnapshot(f.file).inventory[0].profiles[0].tabs, tabs);
 });
 
 test('forgetting a window also cuts what an older bridge wrote whole', async t => {

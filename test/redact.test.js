@@ -606,6 +606,18 @@ test("a form field named like a secret parameter has its value masked, filled in
   assert.deepEqual(redactValue(["id", "q", "value", "abc"]), ["id", "q", "value", "abc"]);
 });
 
+test("a CDP handle of a value named like a secret is kept, and what the value holds is not", () => {
+  const objectId = "-5277683186396352841.1.3";
+  for (const name of ["auth", "token"]) {
+    const object = { type: "object", className: "Object", description: "S3CR3T", objectId, preview: { type: "object", properties: [{ name: "a", type: "string", value: "S3CR3T" }] } };
+    const [property] = redactValue({ result: [{ name, configurable: true, value: object }] }).result;
+    assert.equal(property.value.objectId, objectId); assert.equal(property.value.type, "object");
+    assert.ok(!JSON.stringify(property).includes("S3CR3T"));
+    // Not a handle: a page's own object may use the name.
+    for (const value of [{ type: "object", objectId: "S3CR3T" }, { objectId: "1.2.3" }, { type: "object", objectId: 5 }]) assert.equal(redactValue({ name, value }).value.objectId, "[redacted]");
+  }
+});
+
 test("cutting URL secrets twice changes nothing, over any mix of the pieces it reads", () => {
   const pieces = ["_token=", "_TOKEN%3D", "%5ftoken=", "abc12345", "[redacted]", "***", "$", '"', "'", "\\", '\\"', "&", "%26", "%", "%2", "%25", ";", ")", "|", ",", "}", " ", "\n",
     "https://", "https%3A%2F%2F", "@", "%40", ":", "/", "?", "#", "=", "é", "%3f", "%41", "\\u0026", "\\u0041", "\\n", "MAX", "-", "==", "/d/", "%2Fd%2F", hub, linkToken,

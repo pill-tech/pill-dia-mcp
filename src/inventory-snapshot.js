@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { acquireKernelGuard } from './window-sweep.js';
 import { contextMemoryFile } from './context-memory.js';
-import { redactTargetAddress, redactUrlSecrets } from './redact.js';
+import { redactStoredAddress } from './redact.js';
 import { emit, getLogBuild } from './toollog.js';
 
 export const inventorySnapshotFile = (env = process.env) => join(dirname(contextMemoryFile(env)), 'inventory-last-good.json');
@@ -46,22 +46,26 @@ export function loadInventorySnapshot(file = inventorySnapshotFile()) {
   } finally { try { if (fd !== undefined) fs.closeSync(fd); } catch { /* Best-effort cache read. */ } }
 }
 
-// What reaches the disk: a tab's address and title, and the window's name, which may repeat them, without their secrets.
-// The reader keeps its own rows whole. Bridges that read the file find tabs by id: a cached address never picks a page
-// (see readMappedState). Where one is still compared (CPU and GPU attribution, a pending window whose page has moved
-// on), a cut address equals no live page's, so it can only miss a match until the next native read, never make a wrong
-// one. What an older bridge wrote is cut when it is written again.
+// What reaches the disk: a tab's address and title, and the window's name, without their secrets. The reader keeps its
+// own rows whole. Bridges that read the file find tabs by id: a cached address never picks the page a tool acts on (see
+// readMappedState). GPU capture reads this file every time and does compare addresses, to name the profile and window
+// behind a process. A cut one equals no live page's, so it proves nothing there, and with it can go the evidence that
+// two profiles are not told apart: such a report may name none, or the wrong one. It is telemetry, and never acted on.
+// What an older bridge wrote is cut when it is written again.
 function withoutSecrets(snapshot) {
   const cut = new Map(); // Dia lists a profile's tabs once per window.
   const cutTab = tab => {
-    const key = `${tab.url}\n${tab.title}`;
-    if (!cut.has(key)) {
-      const { url, title } = redactTargetAddress({ url: tab.url, title: tab.title });
-      cut.set(key, { url: redactUrlSecrets(url), title: redactUrlSecrets(title) });
-    }
+    const key = JSON.stringify([tab.url, tab.title]);
+    if (!cut.has(key)) cut.set(key, redactStoredAddress(tab));
     return { ...tab, ...cut.get(key) };
   };
-  const cutName = ({ name }) => name === undefined ? {} : { name: redactUrlSecrets(redactTargetAddress({ title: name }).title) };
+  // Dia names a window after its active tab, so the name is read next to that tab's address, as the tab's title is, and
+  // next to that of any tab it is the title of: the active tab may be unknown, or have changed during the read.
+  const cutName = ({ name, activeTabId, profiles }) => {
+    if (name === undefined) return {};
+    const named = profiles.flatMap(profile => profile.tabs).filter(tab => tab.title === name || (activeTabId && tab.id === activeTabId));
+    return { name: [{ url: '' }, ...named].reduce((title, { url }) => redactStoredAddress({ url, title }).title, name) };
+  };
   return { ...snapshot, inventory: snapshot.inventory.map(window => ({ ...window, ...cutName(window),
     profiles: window.profiles.map(profile => ({ ...profile, tabs: profile.tabs.map(cutTab) })) })) };
 }

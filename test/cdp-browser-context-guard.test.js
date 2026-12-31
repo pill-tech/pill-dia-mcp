@@ -189,3 +189,33 @@ test('a refused call is logged as refused, without context ids', async () => {
       assert.ok(!/[ABCD]{32}/.test(JSON.stringify(b.lines)), 'no context id in the log');
     }
 });
+
+test('a cookie value that a reply had hidden is refused before any lookup, and real ones are sent', async () => {
+  const hidden = { name: 'session_token', value: '[redacted]', domain: 'private.example' }, real = { name: 'theme', value: 'dark', domain: 'private.example' };
+  for (const [method, params] of [['Network.setCookie', hidden], ['Network.setCookie', { ...real, value: 'u=https://h.test/?token=[redacted]' }],
+    ['Network.setCookies', { cookies: [hidden] }], ['Network.setCookies', { cookies: [real, hidden] }]]) {
+    const b = bridge({ outside: true }), result = await b.call(method, params, 2), label = `${method} ${JSON.stringify(params)}`;
+    assert.equal(result.isError, true, label);
+    assert.match(result.content[0].text, new RegExp(`^dia_cdp refuses ${method.replace('.', '\\.')}: a cookie value holds \\[redacted\\]`), label);
+    assert.ok(!/session_token|private\.example|h\.test/.test(result.content[0].text), 'the cookie is not quoted');
+    assert.deepEqual(b.sent, [], label); assert.equal(b.lookups(), 0, label); assert.equal(b.historyReads(), 0, label);
+    assert.ok(b.binding.pendingNavigation, `${label}: acknowledgeNavigation not used up`);
+    const line = b.lines.find(({ name }) => name === 'tool.call');
+    assert.equal(line.error.tag, 'cdp_method_refused'); assert.equal(line.props.errorClass, 'cdp_method_refused');
+  }
+  for (const [method, params] of [['Network.setCookie', real], ['Network.setCookie', { ...real, value: '' }], ['Network.setCookies', { cookies: [real] }], ['Network.setCookies', { cookies: [] }],
+    ['Network.setCookies', {}], ['Network.setCookies', { cookies: [null] }], ['Network.deleteCookies', { name: 'x', value: '[redacted]' }]]) {
+    const b = bridge(), result = await b.call(method, params);
+    assert.equal(result.isError, undefined, method); assert.deepEqual(b.sent.map(({ method, params }) => ({ method, params })), [{ method, params }]);
+  }
+});
+
+test('all cookies read and written back never reach Dia with a hidden value', async () => {
+  const { redactValue } = await import('../src/redact.js');
+  const reply = redactValue({ cookies: [{ name: 'session_token', value: 'S3CR3T' }, { name: 'csrf_token', value: 'S3CR3T' }, { name: 'theme', value: 'dark' }] });
+  assert.deepEqual(reply.cookies.map(({ value }) => value), ['[redacted]', '[redacted]', 'dark']);
+  const b = bridge();
+  assert.equal((await b.call('Network.setCookies', reply)).isError, true); assert.deepEqual(b.sent, []);
+  await b.call('Network.setCookies', { cookies: reply.cookies.filter(({ value }) => value !== '[redacted]') });
+  assert.deepEqual(b.sent[0].params.cookies, [{ name: 'theme', value: 'dark' }]);
+});

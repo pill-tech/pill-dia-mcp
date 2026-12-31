@@ -367,23 +367,28 @@ const OAUTH_CALLBACK_PARAM = /^(?:code|state|oauth[_-]?verifier|session[_-]?stat
 const CALLBACK_SEGMENT = /^(?:oauth2?|oidc|auth|sso|cb|callback)(?:\.[a-z0-9]+)?$|oauth|callback|(?<![a-z])oidc/i;
 const LOOPBACK_HOST = /^(?:(?:.+\.)?localhost|127(?:\.\d{1,3}){3}|\[::1\]|\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\])\.?$/i;
 
+// The value at `at` of a parameter whose value a server picks, so it may hold a comma or a bracket: whether there is one,
+// cut already or not, and the span to cut, or null.
+function serverValue(text, at, level) {
+  readUnit(text, at);
+  const start = at < text.length && unitCode === 61 && unitDepth <= level ? unitEnd : at;
+  const quoted = start === at ? quotedSpan(text, start, level) : null;
+  if (quoted) return { held: true, span: quoted };
+  LEFT_VALUE.lastIndex = start;
+  const rest = LEFT_VALUE.test(text) ? LEFT_VALUE.lastIndex : start;
+  const end = valueEnd(text, rest, level, CLOSING);
+  return { held: end > start, span: end === rest ? null : [start, end] };
+}
+
 // `text` with its callback parameters cut, and the names of those holding a value, cut already or not.
 function cutCallbackParams(text) {
   const names = new Set();
   const cut = cutParams(text, (from, at, param, inQuery, level) => {
     param = param.toLowerCase();
     if (!inQuery || !OAUTH_CALLBACK_PARAM.test(param)) return null;
-    const name = param.replace(/[_-]/g, "");
-    readUnit(from, at);
-    const start = at < from.length && unitCode === 61 && unitDepth <= level ? unitEnd : at;
-    const quoted = start === at ? quotedSpan(from, start, level) : null;
-    if (quoted) { names.add(name); return quoted; }
-    LEFT_VALUE.lastIndex = start;
-    const rest = LEFT_VALUE.test(from) ? LEFT_VALUE.lastIndex : start;
-    // The server picks these values, so one may hold a comma or a bracket.
-    const end = valueEnd(from, rest, level, CLOSING);
-    if (end > start) names.add(name);
-    return end === rest ? null : [start, end];
+    const { held, span } = serverValue(from, at, level);
+    if (held) names.add(param.replace(/[_-]/g, ""));
+    return span;
   });
   return { cut, names };
 }
@@ -448,6 +453,24 @@ export const redactLeftAddress = url => typeof url === "string" ? redactCallback
 // A copy of a target with the OAuth callback parameters in its address and title cut.
 export const redactTargetAddress = redactHistoryEntry;
 
+// Everyday names that a reply keeps (?key=PROJ-1) but that hold a credential too often to be written to disk. With those
+// always cut (token, secret, password, auth), they are the names reopenTabs in gone-windows.js drops a query for.
+const UNSTORED_PARAM = /^(?:code|key|session)$/;
+const cutUnstored = text => redactUrlSecrets(cutParams(text, (from, at, name, inQuery, level) =>
+  inQuery && UNSTORED_PARAM.test(name.toLowerCase()) ? serverValue(from, at, level).span : null));
+// An address that is itself the page, or a script.
+const EMBEDDED = /^\s*(?:view-source:\s*)*(?:data|javascript):/i;
+const cutEmbedded = text => EMBEDDED.exec(text)[0] + HIDDEN;
+
+// The address and title of a tab as they may be written to disk: more is cut than from a reply, as no caller waits for
+// them. A title is read next to its address, which can show that a parameter in it is a sign-in's.
+export function redactStoredAddress({ url, title }) {
+  const cut = redactHistoryEntry({ url, title }), embedded = EMBEDDED.test(url);
+  return { url: embedded ? cutEmbedded(url) : cutUnstored(cut.url),
+    // The title of an untitled page is its address.
+    title: embedded && EMBEDDED.test(title) ? cutEmbedded(title) : cutUnstored(cut.title) };
+}
+
 // A copy of a Page.getNavigationHistory result with the OAuth callback parameters in its entries cut.
 export function redactNavigationHistory(result) {
   if (!result || typeof result !== "object" || !Array.isArray(result.entries)) return result;
@@ -475,7 +498,14 @@ const SECRET_NAME_ATTRS = new Set(["name", "id"]);
 const isSecretField = names => names.some(name => typeof name === "string" && name.length <= 200 &&
   isSecretParam(name.split(/[[\]]+/).filter(part => /\D/.test(part)).at(-1) ?? ""));
 // An empty field, a flag and a missing value hold no secret, and whether a field is filled in is worth knowing.
-const maskFilled = item => item === "" || typeof item === "boolean" ? item : maskSecret(item);
+// A CDP handle (`<isolate>.<context>.<n>`) names a value without holding it, and the next command needs it.
+const OBJECT_HANDLE = /^-?\d{1,20}\.\d{1,20}\.\d{1,20}$/;
+function maskFilled(item) {
+  if (item === "" || typeof item === "boolean") return item;
+  const masked = maskSecret(item);
+  if (typeof item?.type === "string" && typeof item.objectId === "string" && OBJECT_HANDLE.test(item.objectId)) masked.objectId = item.objectId;
+  return masked;
+}
 
 // Everything under a sensitive value is secret, including CDP previews that nest the real value
 // (preview.properties[].value). Only RemoteObject type names survive.
