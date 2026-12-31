@@ -552,7 +552,28 @@ test('a restore leaves out a navigator platform that a caller is changing throug
   const mark = f.requests.length;
   await screenshotTarget(target);
   assert.deepEqual(sentOn(f, session, mark).map(([method]) => method), ['Page.captureScreenshot']);
-  releases.shift()(); await change;
+  releases.shift()(); await change; held.clear();
+  const after = f.requests.length;
+  await screenshotTarget(target);
+  assert.deepEqual(sentOn(f, session, after).map(([method]) => method), ['Network.setUserAgentOverride', 'Page.captureScreenshot'], 'the new one is restored next');
+});
+
+test('a restore that skipped the only override does not stop later ones', async t => {
+  const held = new Set(), releases = [], f = fixture(t, { held, releases }), target = page('ONLY'), media = 'Emulation.setEmulatedMedia';
+  await persist(target, media, { media: 'print' });
+  const session = f.only(media);
+  await evaluateTarget(target, 'innerWidth'); await settle(); await settle();
+  held.add(media);
+  const change = persist(target, media, { media: 'screen' }); await settle();
+  await screenshotTarget(target); // its restore skips the override
+  held.clear(); releases.shift()(); await change;
+  for (let round = 0; round < 2; round++) {
+    const mark = f.requests.length;
+    await evaluateTarget(target, 'innerWidth'); await settle(); await settle();
+    const sent = sentOn(f, session, mark).filter(([method]) => method === media);
+    assert.ok(sent.length > 0, `restored in round ${round}`);
+    assert.ok(sent.every(([, params]) => params.media === 'screen'));
+  }
 });
 
 // 0.1.10: Chromium reads device emulation from the DevTools session a capture arrives

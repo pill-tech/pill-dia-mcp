@@ -271,7 +271,23 @@ for (const [name, media] of [['cleared', ''], ['changed', 'screen']]) test(`an o
   await f.run('dia_evaluate', { expression: 'next' }); await f.settle();
   const ran = page.done.filter(call => call.method === method).map(call => call.params.media);
   assert.deepEqual(ran.slice(0, 2), ['print', media]);
+  if (media) assert.ok(ran.length > 2, 'the new value is restored after a later detach');
   assert.ok(ran.slice(2).every(value => value === media && media), JSON.stringify(ran));
+});
+
+for (const [name, media] of [['clear', ''], ['change', 'screen']]) test(`a ${name} that a dialog interrupts after it was sent is not undone when the dialog ends`, async t => {
+  const f = fixture(t), method = 'Emulation.setEmulatedMedia', { page } = f;
+  await f.run('dia_cdp', { method, params: { media: 'print' } });
+  await f.run('dia_evaluate', { expression: 'first' }); await f.settle();
+  page.busy = true; page.done.length = 0;
+  const sent = f.run('dia_cdp', { method, params: { media } }); await f.settle();
+  void page.open('confirm', 'Sure?');
+  assert.match((await sent).text, /already sent.*do not repeat it/s);
+  page.busy = false; await f.handle({ accept: true }); await f.settle(50);
+  await f.run('dia_evaluate', { expression: 'next' }); await f.settle();
+  const ran = page.done.filter(call => call.method === method).map(call => call.params.media);
+  assert.ok(media ? ran.length > 1 : ran.length === 1, JSON.stringify(ran));
+  assert.ok(ran.every(value => value === media), JSON.stringify(ran));
 });
 
 test('a session that ends mid-drag during a dialog still ends the drag, while another keeps the tab watched', async t => {

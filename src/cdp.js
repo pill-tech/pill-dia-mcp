@@ -624,8 +624,8 @@ function reapplyVolatile(entry) {
         catch { /* Best effort: the remaining overrides are still restored. */ }
       }
     } catch { /* Best effort: a closed tab or session has nothing left to restore. */ }
-    finally { entry.reapplying = null; }
-  });
+    // Reset on the promise: a pass that sends nothing ends before it is stored above.
+  }).finally(() => { entry.reapplying = null; });
   return entry.reapplying;
 }
 
@@ -913,6 +913,9 @@ async function callCdpSession(target, method, params, timeoutMs) {
       if (!entry.closed) trackVolatile(entry, method, params);
       return result;
     } catch (error) {
+      // The page runs a command that a dialog interrupted once the dialog ends, and the caller
+      // is told not to repeat it. After a timeout nobody knows, so the old value stays tracked.
+      if (error?.tag === 'modal_dialog' && error.commandSent && !entry.closed) trackVolatile(entry, method, params);
       throwIfCancelled();
       // A socket that dropped before the command went out never sent it: evict it and
       // retry once. A tab or MCP session closed on purpose meanwhile stays closed.
