@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 import { WINDOW_STATE_DIR, readRegistry, registryLastSeen, unregisterWindow } from './windows.js';
 import { emit } from './toollog.js';
 import { ownerMatches } from './session-owner.js';
-import { isSecretParam, redactUrlSecrets } from './redact.js';
+import { isSecretParam, redactStoredAddress, redactUrlSecrets } from './redact.js';
 
 const execute = promisify(execFile);
 const DAY = 86_400_000;
@@ -48,8 +48,10 @@ export function reopenTabs(tabs) {
     // A fragment can carry OAuth credentials too; it is never needed to reopen a login.
     // The & is for a query that ends in one: `&#038;` is an & written for HTML, though its # starts the fragment.
     if (/(?:^|[&#])[!/]*(token|code|key|secret|password|session|auth|access_token|id_token)=/i.test(parsed.hash) || holdsSecret(`&${parsed.hash}`)) url = url.split('#')[0];
-    // What is left can still hold a download link's key in its path, and an untitled page's title is its address.
-    result.push({ url: capUrl(redactUrlSecrets(url)), title: typeof tab.title === 'string' ? redactUrlSecrets(tab.title).slice(0, 200) : '' });
+    // What is left can still hold a download link's key in its path. A title is cut as the snapshot's titles are, next to
+    // the address the tab had: an untitled page's title is its address, and any title may show a card number.
+    const title = typeof tab.title === 'string' ? redactStoredAddress(tab).title.slice(0, 200) : '';
+    result.push({ url: capUrl(redactUrlSecrets(url)), title });
     if (result.length === 20) break;
   }
   return result;

@@ -223,3 +223,24 @@ test('a keepOpen sighting on disk holds no URL secret', t => {
   assert.equal(readFileSync(join(f.dir, `sighting-${page.id}.state`), 'utf8').includes('S3CR3T'), false);
   assert.deepEqual(f.read()[0].tabs, [{ url: 'https://h.test/app', title: 'h.test/app?_token=[redacted]' }]);
 });
+
+test('a title in a closed-window record is cut as a snapshot title is, and stays the same when read back', t => {
+  const f = fixture(t), card = '4111 1111 1111 1111';
+  const cases = [
+    ['https://shop.test/pay', `Card ${card} CVC 123, exp 12/29`, 'Card •••• 1111 CVC •••, exp ••/••'],
+    // An untitled page's title is its address, which loses its whole query.
+    ['https://h.test/cb?code=S3CR3T&state=S3CR3T', 'h.test/cb?code=S3CR3T&state=S3CR3T', 'h.test/cb?code=[redacted]&state=[redacted]'],
+    ['https://h.test/app?key=S3CR3T', 'h.test/app?key=S3CR3T', 'h.test/app?key=[redacted]'],
+    ['https://h.test/', `${'T'.repeat(185)} ${card}`, `${'T'.repeat(185)} •••• 1111`],
+    ['https://h.test/issues/4111111111111111', 'Issue 42: state=open', 'Issue 42: state=open']
+  ];
+  const tabs = cases.map(([url, title], i) => ({ id: `tab${i}`, url, title }));
+  observeWindows([{ ...page, profiles: [{ name: 'Alpha', tabs }] }], { dir: f.dir, now: seen });
+  const [entry] = f.read();
+  assert.deepEqual(entry.tabs.map(tab => tab.title), cases.map(([, , title]) => title));
+  assert.equal(entry.tabs.at(-1).url, 'https://h.test/issues/4111111111111111');
+  assert.deepEqual(reopenTabs(entry.tabs), entry.tabs);
+  const stored = readFileSync(join(f.dir, `sighting-${page.id}.state`), 'utf8');
+  assert.equal(stored.includes('S3CR3T') || stored.includes(card), false);
+  return reconcileGoneWindows({ inventory: [] }, f.options).then(() => assert.deepEqual(goneRecords(f.dir)[0].tabs, entry.tabs));
+});

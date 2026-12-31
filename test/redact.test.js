@@ -594,14 +594,18 @@ test("a form's bracketed name is read by its last part", () => {
 
 test("password fields are known by any of their usual names, in an address and in a form", () => {
   for (const name of ["new_password", "user_password", "confirm-password", "newPassword", "confirmPassword", "password_confirmation", "passwordConfirm", "password2", "user_passwd", "j_pwd",
-    "password[new]", "user[password][first]", "user[password_confirmation]", "api[key]"]) {
+    "accountPassword", "rePassword", "repassword", "plainPassword", "passphrase", "key_passphrase", "sshPassphrase", "pass_phrase",
+    "password[new]", "user[password][first]", "user[password_confirmation]", "api[key]",
+    "user[password][value]", "password[0][value]", "password[new][value]", "user[api_key][Value]", "_token[value]"]) {
     assertCut([[`https://h.test/?a=1&${name}=S3CR3T&x=1`, `https://h.test/?a=1&${name}=[redacted]&x=1`]]);
     assert.deepEqual(redactValue({ name, value: "S3CR3T" }), { name, value: "[redacted]" });
   }
   // Typed by a person, so it may hold a comma.
-  assertCut([["https://h.test/?new_password=a,b;c)d&x=1", "https://h.test/?new_password=[redacted]&x=1"], ["https://h.test/?password%5Bnew%5D=a,b&x=1", "https://h.test/?password%5Bnew%5D=[redacted]&x=1"]]);
-  assertKept(["https://h.test/?password_hint=dog&password-reset=1&passwordless=1&compassword=1", "https://h.test/?password[length]=12&new[user]=bob&key[id]=1"]);
-  for (const name of ["password_hint", "password[length]", "new[user]", "auth.user", "token.type", "Reset: your password"]) assert.deepEqual(redactValue({ name, value: "abc" }), { name, value: "abc" });
+  assertCut([["https://h.test/?new_password=a,b;c)d&x=1", "https://h.test/?new_password=[redacted]&x=1"], ["https://h.test/?password%5Bnew%5D=a,b&x=1", "https://h.test/?password%5Bnew%5D=[redacted]&x=1"],
+    ["https://h.test/?passphrase=a,b;c)d&x=1", "https://h.test/?passphrase=[redacted]&x=1"], ["https://h.test/?u%5Bpassword%5D%5Bvalue%5D=a,b&x=1", "https://h.test/?u%5Bpassword%5D%5Bvalue%5D=[redacted]&x=1"]]);
+  assertKept(["https://h.test/?password_hint=dog&password-reset=1&passwordless=1&passphrases=1", "https://h.test/?password[length]=12&new[user]=bob&key[id]=1",
+    "https://h.test/?filter[name][value]=x&value=1&value[]=2&auth[user][value]=bob&password[values]=3"]);
+  for (const name of ["password_hint", "password[length]", "new[user]", "value", "user.name.value", "auth.user", "token.type", "Reset: your password"]) assert.deepEqual(redactValue({ name, value: "abc" }), { name, value: "abc" });
 });
 
 test("a field or cookie name with dots goes by its last part", () => {
@@ -609,6 +613,9 @@ test("a field or cookie name with dots goes by its last part", () => {
     assert.deepEqual(redactValue({ name, value: "S3CR3T", domain: "h.test" }), { name, value: "[redacted]", domain: "h.test" });
     assert.deepEqual(redactValue(["name", name, "value", "S3CR3T"]), ["name", name, "value", "[redacted]"]);
   }
+  // A translation's key reads the same as a form's field, so its text is hidden too.
+  assert.deepEqual(redactValue([{ name: "login.password", value: "Passwort" }, { name: "login.title", value: "Anmelden" }]),
+    [{ name: "login.password", value: "[redacted]" }, { name: "login.title", value: "Anmelden" }]);
 });
 
 test("a password input needs no name", () => {
@@ -630,6 +637,8 @@ test("a flat list of several fields is masked when any of them is secret, wherev
     // A later field of the same kind does not take its place.
     assert.deepEqual(redactValue([...own, field[0], "email", "value", "bob"]), [...cut, field[0], "email", "value", "[redacted]"]);
   }
+  // The value may stand before its name, and a field may have none: split where a name repeats, this one would show.
+  assert.deepEqual(redactValue(["name", "email", "value", "S3CR3T", "name", "password"]), ["name", "email", "value", "[redacted]", "name", "password"]);
   assert.deepEqual(redactValue(["name", "csrf-token", "content", "S3CR3T", "name", "author", "content", "bob"]), ["name", "csrf-token", "content", "[redacted]", "name", "author", "content", "[redacted]"]);
   assert.deepEqual(redactValue([...bob, "name", "city", "value", "x"]), [...bob, "name", "city", "value", "x"]);
 });
@@ -710,7 +719,7 @@ test("cutting URL secrets twice changes nothing, over any mix of the pieces it r
     "https://", "https%3A%2F%2F", "@", "%40", ":", "/", "?", "#", "=", "é", "%3f", "%41", "\\u0026", "\\u0041", "\\n", "MAX", "-", "==", "/d/", "%2Fd%2F", hub, linkToken,
     `/d/${hub}/${linkToken}`, "d", "_", "token=", "&password=", "?sig%3D", "#t=pd_abc", "t=", "pd_", "&amp;", "%2526", "%253D", "\\/", "\\\\u0026", '_token="abcdefgh"',
     '?token="', "?password='", '?token=\\"', "?pwd=$'", "%22", "%2522", "\\u0022", "+", "+key+", "${", "${t}", "$VAR", "(", ".concat(", "#/", "#!", "amp;", "%3B", "#38;", "\u001b[1m", "accessToken=",
-    "[", "]", "%5B", "%5D", "%255B", "?password[new]=", "&api[", "key]=", "password", "?new_password=", "?user[password]=", "&user%5Bpassword%5D=", "?u%255Btoken%255D%253D", "[token]=", "?token[]=", "user", "[0]"];
+    "[", "]", "%5B", "%5D", "%255B", "?password[new]=", "[value]=", "?accountPassword=", "&passphrase%3D", "&api[", "key]=", "password", "?new_password=", "?user[password]=", "&user%5Bpassword%5D=", "?u%255Btoken%255D%253D", "[token]=", "?token[]=", "user", "[0]"];
   let seed = 0x5eed1234;
   const next = () => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) >>> 8;
   for (let i = 0; i < 60_000; i++) {
@@ -725,7 +734,7 @@ test("adversarial text is cut in linear time", () => {
   const pieces = ["%25", "%", "\\", "?token=", "?token=,", ",", "?token=%", '_token="', "_token='a_token=", "_token==", "https://", "https%3a%2f%2f", "https%253a%252f%252f",
     "https://a@", "https:/", "https://https%3a%2f%2f", "&", "&amp;", "=", "%3d", "?token", "/d/", `/d/${hub}/`, "?password=)", "?t=p", "?token=[redacted]", "\\u0026token=",
     '?token="', '?token="+', "?token='a?token=\"", '?token=\\"', "?password=a,", "?password=a,b", "?token=${", "&amp", "&#0", "%26amp%3B", "#/", "#!", "\u001b[", "\u001b[1m",
-    "?a[", "[", "]", "?a[b]", "[0]", "?a[password]=", "?a%5Bpassword%5D=", "?a[password]", "?password[new]=", "[password", "?password-", "?_password"];
+    "?a[", "[", "]", "?a[b]", "[0]", "?a[password]=", "?a%5Bpassword%5D=", "?a[password]", "?password[new]=", "[password", "?password-", "?_password", "[value]", "?passwordpassword", "?passphrase"];
   const time = (piece, length) => {
     const text = piece.repeat(Math.ceil(length / piece.length));
     const started = performance.now();

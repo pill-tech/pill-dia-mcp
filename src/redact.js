@@ -100,8 +100,9 @@ const MASK = /\[redacted\]|•{3,4}|••\/••/;
 // The first mask `text` holds, or null. Text with one came from a reply, and is not what the page or cookie holds.
 export const heldMask = text => MASK.exec(text)?.[0] ?? null;
 const PREVIEW_PARAM = /(?:^|[^a-z0-9])_token$/;
-// new_password, confirmPassword, password_confirmation, password2, and a form's password[new] read as password_new.
-const PASSWORD = "(?:[a-z0-9_-]*[_-]|new|old|current|confirm|repeat|retype|verify|user|login)?(?:password|passwd|pwd)" +
+// Whatever comes before the word: new_password, accountPassword, repassword. After it, only what still names a password:
+// password_confirmation, password2, and a form's password[new] read as password_new, but not password_hint.
+const PASSWORD = "[a-z0-9_-]*(?:password|passwd|pwd|pass[_-]?phrase)" +
   "(?:[_-]?(?:new|old|current|confirm|confirmation|repeat|retype|verify|again|first|second|[0-9]))?";
 // Named prefixes only, so pageToken and nextToken stay.
 const SECRET_PARAM = new RegExp(`^(?:${PASSWORD}|token|[a-z0-9_-]*[_-]token|(?:access|auth|id|refresh|session|csrf|api|bearer|preview|download|invite|reset|verify|pair|pairing|oauth)token|api[_-]?key|x[_-]api[_-]key|private[_-]?key|access[_-]?key|secret[_-]?key|client[_-]?secret|api[_-]?secret|oauth[_-]?token[_-]?secret|secret|auth|authorization|sig|signature|x[_-](?:amz|goog)[_-](?:signature|credential))$`);
@@ -293,7 +294,8 @@ function ampersandEnd(text, at) {
 
 // Cuts the spans `spanAt(text, at, name, inQuery, level)` picks from the values of the parameters in `text`. With
 // `nested`, a query name with brackets, as forms write one (`user[password]=`, `user%5Bpassword%5D=`, `token[]=`), goes
-// by its last part that is neither empty nor a number, or by its last two when only they name a secret (`password[new]=`).
+// by its last part that names something (`password[0][value]=` is a password), or by its last two when only they name a
+// secret (`password[new]=`).
 function cutParams(text, spanAt, nested = false) {
   if (!ASSIGNMENT.test(text)) return text;
   let out = "", kept = 0, nameAt = 0, escaped = false, inQuery = false, inRoute = false, depth = 0;
@@ -323,7 +325,7 @@ function cutParams(text, spanAt, nested = false) {
       group.open = true;
     } else if (code === 93 && group?.open) { // ]
       const part = decode(text, nameAt, at);
-      if (/\D/.test(part)) { group.before = group.name; group.name = part; }
+      if (namesPart(part)) { group.before = group.name; group.name = part; }
       group.open = false;
     } else group = null;
     // A hash router's `#/`, `#!` and `#!/` start a fragment's parameters as `#` does.
@@ -500,6 +502,9 @@ export function redactNavigationHistory(result) {
 
 export const isSecretParam = name => PREVIEW_PARAM.test(name.toLowerCase()) || SECRET_PARAM.test(name.toLowerCase());
 
+// Whether a part of a name says what the field holds. An empty part, a number and `value` leave that to the part before.
+const namesPart = part => /\D/.test(part) && !/^value$/i.test(part);
+
 // The name a field goes by, given its last two parts: the last, unless only both together name a secret, as in
 // `password[new]`. `auth[user]` and `token[type]` name none.
 function partsName(before, last) {
@@ -534,16 +539,19 @@ function isSensitiveField(values) {
 }
 
 // Whether a field's own name, as in `{name: "_token", value}`, is one whose value a URL would have cut. A name goes by its
-// last part, whatever its framework joins them with: `user[password]`, `Input.Password`, `next-auth.session-token`.
+// last part, whatever its framework joins them with: `user[password]`, `Input.Password`, `next-auth.session-token`. So a
+// translation row, `{name: "login.password", value: "Passwort"}`, is masked too: a form's field may have that very name.
 function isSecretName(name) {
   if (typeof name !== "string" || name.length > 200) return false;
-  const parts = name.split(/[[\].:$]+/).filter(part => /\D/.test(part));
+  const parts = name.split(/[[\].:$]+/).filter(namesPart);
   return isSecretParam(partsName(parts.at(-2) ?? "", parts.at(-1) ?? ""));
 }
 // Which of a field's own values are secret, by its attributes. Only those a form sends or finds a field by count: a label
 // is prose. A password input needs no name. A `<meta name="csrf-token">` has its value in `content`; so has a section of
 // a page or a file named `auth`, but as prose, which has spaces. A flat list may hold several fields, so each attribute
-// is given as all of its values, and one that is secret hides them all.
+// is given as all of its values, and one that is secret hides them all. That hides an ordinary field beside it too, but
+// attributes come in any order and may be missing, so which value belongs to which name is a guess, and a wrong one shows
+// a secret.
 function secretKeys(names, ids, types) {
   const named = names.some(isSecretName);
   return { value: named || ids.some(isSecretName) || types.some(type => typeof type === "string" && /^password$/i.test(type)), content: named };
