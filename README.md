@@ -92,6 +92,16 @@ Screenshots are written to a private folder (`pill-dia-XXXXXX/`, `0700`), each f
 
 `dia_cdp` sends one command and returns its reply; it has no event stream. Commands that pause the page until an event is answered are refused, since the tab would stall: `Fetch.*`, `Network.setRequestInterception` and `Security.setOverrideCertificateErrors`. Use `Network.setBlockedURLs`, `Network.setExtraHTTPHeaders` or `Security.setIgnoreCertificateErrors` instead. `Input.setInterceptDrags` is refused for the same reason (an intercepted drag leaves the page ignoring all input), and `Input.emulateTouchFromMouseEvent` because a drag it starts would become a macOS one; use `Input.dispatchMouseEvent` or `Input.dispatchTouchEvent`.
 
+### JavaScript dialogs
+
+`alert`, `confirm`, `prompt` and `beforeunload` dialogs stop the page: it runs nothing until one is answered, and `breakHang` cannot end one. While a dialog is open:
+
+- Page tools fail at once with `modal_dialog`, which quotes the dialog and says whether the command had already been sent. One that had (such as the click that opened the dialog) takes its course once the dialog is answered, so do not repeat it. One that had not is never sent late.
+- `dia_page_state` still answers, with the address, the title and `pendingDialog` (`type`, `message`, `url` and, for a prompt, `defaultPrompt`).
+- `dia_cdp` `Page.handleJavaScriptDialog` answers it: `{"accept": true}` or `{"accept": false}`, and `promptText` for a prompt. Nothing is ever answered for you, as accepting can delete, buy or sign out.
+
+Chromium lets only connections that were there before the dialog opened answer it, so one that was already open when the server first used the tab can only be answered by a person in Dia, or left behind with `dia_tab_recreate`.
+
 ### Agent windows
 
 `dia_window_create` opens a window over DevTools without activating Dia, creates the profile tab in it, and returns `windowId`, `tabId` and `targetId` for the page tools. Close it with `dia_window_close` when finished. Ownership is one small JSON file per window under the state directory, shared by every server process on the Mac; a server closes its windows on exit (unless they are named, below) and sweeps windows of sessions that died, starting after its first tool call (an idle server makes no AppleScript calls).

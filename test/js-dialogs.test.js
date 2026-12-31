@@ -1,0 +1,227 @@
+// JavaScript dialogs over a page that treats them as Chromium 161 does: renderer commands
+// wait until the dialog is answered and then run, only sessions that sent Page.enable before
+// it opened hear of it and can answer it, and terminateExecution does not end it.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+process.env.DIA_CDP_CALL_TIMEOUT_MS = '3000';
+process.env.DIA_AUTO_HEAL = '0';
+const { createBridge } = await import('../src/server.js');
+const { callTarget, breakTargetHang, closeDownloadSubscriptions, isCdpDownError, isStaleCdpError, socketTransport } = await import('../src/cdp.js');
+const { answersDuringDialog, modalDialogError, openDialog } = await import('../src/page-dialogs.js');
+const { errorTag, safeLine } = await import('../src/toollog.js');
+
+const BROWSER_SIDE = new Set(['Page.getNavigationHistory', 'Page.setWebLifecycleState', 'Page.stopLoading', 'Page.bringToFront', 'Network.getAllCookies']);
+const url = 'https://example.test/oauth/authorized_applications';
+let serial = 0;
+
+function fixture(t) {
+  const targetId = `D1A10C${String(++serial).padStart(26, '0')}`;
+  const target = { type: 'page', targetId, id: targetId, title: 'Applications', url, webSocketDebuggerUrl: `ws://mock.test/devtools/page/${targetId}` };
+  const page = { dialog: null, queue: [], ran: [], sent: [], sockets: new Set(), onEvaluate: null, onRelease: null, onNavigate: null };
+  const deliver = (socket, message) => queueMicrotask(() => { if (socket.readyState === 1) socket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) })); });
+  page.open = (type, message, extra = {}) => new Promise(resolve => {
+    const told = new Set([...page.sockets].filter(socket => socket.pageEnabled));
+    page.dialog = { type, told, resolve };
+    for (const socket of told) deliver(socket, { method: 'Page.javascriptDialogOpening', params: { url, frameId: 'F', message, type, hasBrowserHandler: true, defaultPrompt: '', ...extra } });
+  });
+  page.answer = (accept, promptText) => {
+    const { type, told, resolve } = page.dialog; page.dialog = null;
+    for (const socket of told) deliver(socket, { method: 'Page.javascriptDialogClosed', params: { frameId: 'F', result: accept, userInput: promptText || '' } });
+    resolve(type === 'prompt' ? (accept ? promptText ?? '' : null) : accept);
+    for (const run of page.queue.splice(0)) run();
+  };
+  class Socket extends EventTarget {
+    readyState = 0;
+    constructor(address) { super(); this.url = address; queueMicrotask(() => { this.readyState = 1; page.sockets.add(this); this.dispatchEvent(new Event('open')); }); }
+    send(text) {
+      const { id, method, params } = JSON.parse(text);
+      page.sent.push({ method, params, socket: this });
+      const reply = result => deliver(this, { id, result });
+      if (method === 'Page.handleJavaScriptDialog') {
+        if (!page.dialog?.told.has(this)) return deliver(this, { id, error: { code: -32602, message: 'No dialog is showing' } });
+        page.answer(params.accept, params.promptText);
+        return reply({});
+      }
+      if (method === 'Page.getNavigationHistory') return reply({ currentIndex: 0, entries: [{ id: 1, url, transitionType: 'typed' }] });
+      if (BROWSER_SIDE.has(method)) return reply({});
+      const run = async () => {
+        if (method === 'Page.enable') this.pageEnabled = true;
+        if (method !== 'Runtime.evaluate' || params.expression === '1' || params.expression === '0' || params.expression.startsWith('(function settleResult')) {
+          if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased') await page.onRelease?.();
+          if (method === 'Page.navigate') await page.onNavigate?.();
+          return reply(method === 'Runtime.evaluate' ? { result: { value: Number(params.expression) || 0 } } : {});
+        }
+        page.ran.push(params.expression);
+        reply({ result: { value: await (page.onEvaluate ? page.onEvaluate(params.expression) : 'ok') } });
+      };
+      if (page.dialog) page.queue.push(run); else void run();
+    }
+    terminate() { this.readyState = 3; page.sockets.delete(this); this.dispatchEvent(new Event('close')); }
+  }
+  t.mock.method(socketTransport, 'create', address => new Socket(address));
+  t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify([target])));
+  t.after(closeDownloadSubscriptions);
+  const logs = [], handlers = new Map();
+  const bindings = new Map([['tab', { tabId: 'tab', targetId, profileName: 'Alpha', browserContextId: 'default', windowId: 'agent', nav: { entryId: 1, index: 0, entryIds: [1] } }]]);
+  createBridge({ server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) }, logger: line => logs.push(safeLine(line)), tabs: { tabBindings: bindings },
+    readInventory: async () => ({ inventory: [{ id: 'agent', profiles: [{ name: 'Alpha', tabs: [{ id: 'tab', url }] }] }] }),
+    windows: { readRegistry: () => [{ windowId: 'agent', pid: process.pid, profileName: 'Alpha' }] }, cdp: { getBrowserTargets: async () => [target] } });
+  const run = async (tool, args = {}) => {
+    const reply = await handlers.get(tool)({ profileName: 'Alpha', tabId: 'tab', awaitPromise: true, returnByValue: true, params: {}, ...args });
+    const text = reply.content[0].text;
+    return { isError: reply.isError === true, text, ...(reply.isError ? {} : { value: JSON.parse(text) }) };
+  };
+  const handle = params => run('dia_cdp', { method: 'Page.handleJavaScriptDialog', params });
+  const settle = () => new Promise(resolve => setTimeout(resolve, 10));
+  return { target, page, logs, run, handle, settle, count: method => page.sent.filter(call => call.method === method).length };
+}
+
+test('the Transistor case: a click script that opens a confirm fails fast as modal_dialog, and accepting it completes the click once', async t => {
+  const f = fixture(t); let revoked = 0;
+  f.page.onEvaluate = async () => { if (await f.page.open('confirm', 'Are you sure?')) revoked++; return 'clicked'; };
+  const started = performance.now(), clicked = await f.run('dia_evaluate', { expression: 'document.querySelector("[data-confirm]").click()' });
+  assert.ok(performance.now() - started < 1500, 'far below the command timeout');
+  assert.equal(clicked.isError, true);
+  assert.match(clicked.text, /^modal_dialog: .*JavaScript confirm dialog that says "Are you sure\?".*Page\.handleJavaScriptDialog.*already sent.*do not repeat it.*globalThis\.__diaEval/s);
+  assert.doesNotMatch(clicked.text, /renderer_unresponsive|breakHang/);
+  const line = f.logs.find(line => line.name === 'tool.call');
+  assert.equal(line.error.tag, 'modal_dialog'); assert.equal(line.props.scriptDispatched, true);
+  assert.equal(JSON.stringify(f.logs).includes('Are you sure'), false, 'the page\'s words stay out of the logs');
+  const accepted = await f.handle({ accept: true });
+  assert.equal(accepted.isError, false, accepted.text);
+  await f.settle();
+  assert.ok(f.page.sent.some(call => call.params?.expression?.startsWith('(function settleResult') && call.params.expression.includes('clicked')), 'the late result is written where the error said');
+  assert.equal(revoked, 1); assert.equal(f.page.ran.filter(source => source.includes('data-confirm')).length, 1);
+  f.page.onEvaluate = null;
+  assert.equal((await f.run('dia_evaluate', { expression: '2' })).isError, false, 'the page answers again');
+});
+
+test('while a dialog is open nothing that needs the page is sent, so nothing runs late', async t => {
+  const f = fixture(t);
+  await f.run('dia_evaluate', { expression: 'first' });
+  void f.page.open('confirm', 'Leave?'); await f.settle();
+  const before = f.page.ran.length;
+  for (const [tool, args] of [['dia_evaluate', { expression: 'pay()' }], ['dia_navigate', { url: 'https://example.test/next' }], ['dia_screenshot', { format: 'png' }], ['dia_page_state', { breakHang: true }],
+    ['dia_cdp', { method: 'Input.dispatchKeyEvent', params: { type: 'char', text: 'a' } }], ['dia_cdp', { method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', x: 1, y: 1, button: 'left' } }]]) {
+    const reply = await f.run(tool, args);
+    assert.equal(reply.isError, true, tool); assert.match(reply.text, /^modal_dialog: .*was not sent; repeat it after that/, tool);
+  }
+  for (const method of ['Page.navigate', 'Page.captureScreenshot', 'Runtime.terminateExecution', 'Input.dispatchKeyEvent', 'Input.dispatchMouseEvent']) assert.equal(f.count(method), 0, method);
+  assert.equal((await f.run('dia_cdp', { method: 'Page.getNavigationHistory' })).isError, false, 'browser-side commands still work');
+  assert.equal((await f.run('dia_cdp', { method: 'Network.getAllCookies' })).isError, false);
+  await f.handle({ accept: false }); await f.settle();
+  assert.equal(f.page.ran.length, before, 'answering released no held script');
+  assert.equal((await f.run('dia_evaluate', { expression: 'pay()' })).isError, false);
+});
+
+test('dia_page_state reports the dialog, its address and its title instead of failing', async t => {
+  const f = fixture(t);
+  await f.run('dia_page_state');
+  void f.page.open('prompt', 'Name?', { defaultPrompt: 'x' }); await f.settle();
+  const { value, isError } = await f.run('dia_page_state');
+  assert.equal(isError, false);
+  assert.deepEqual(value.pendingDialog, { type: 'prompt', message: 'Name?', defaultPrompt: 'x', url });
+  assert.deepEqual(value.result, { url, title: 'Applications' }); assert.match(value.hint, /promptText/);
+});
+
+test('promptText reaches the page, and a chained dialog is reported next', async t => {
+  const f = fixture(t); let typed;
+  f.page.onEvaluate = async () => { typed = await f.page.open('prompt', 'Name?'); await f.page.open('alert', `Hi ${typed}`); return typed; };
+  assert.match((await f.run('dia_evaluate', { expression: 'ask()' })).text, /JavaScript prompt dialog/);
+  assert.equal((await f.handle({ accept: true, promptText: 'Ada' })).isError, false);
+  await f.settle(); assert.equal(typed, 'Ada');
+  assert.equal((await f.run('dia_page_state')).value.pendingDialog.message, 'Hi Ada');
+  assert.equal((await f.handle({ accept: true })).isError, false); await f.settle();
+  assert.equal(openDialog(f.target.targetId), null);
+});
+
+test('a reply already on its way when the dialog opens wins, and one answered at once fails nothing', async t => {
+  const f = fixture(t);
+  await f.run('dia_evaluate', { expression: 'first' });
+  f.page.onEvaluate = async () => { setTimeout(() => void f.page.open('alert', 'later'), 0); await new Promise(resolve => setTimeout(resolve, 40)); return 'scheduled'; };
+  assert.equal((await f.run('dia_evaluate', { expression: 'schedule()' })).value.result.result.value, 'scheduled');
+  await f.handle({ accept: true });
+  f.page.onEvaluate = async () => { setTimeout(() => f.page.answer(true), 40); await f.page.open('confirm', 'quick'); await new Promise(resolve => setTimeout(resolve, 400)); return 'done'; };
+  assert.equal((await f.run('dia_evaluate', { expression: 'quick()' })).value.result.result.value, 'done');
+});
+
+test('a click over Input.dispatchMouseEvent that opens a dialog leaves the button up', async t => {
+  const f = fixture(t), mouse = type => f.run('dia_cdp', { method: 'Input.dispatchMouseEvent', params: { type, x: 5, y: 5, ...(type === 'mouseMoved' ? {} : { button: 'left', clickCount: 1 }) } });
+  f.page.onRelease = () => f.page.open('confirm', 'Delete?');
+  assert.equal((await mouse('mousePressed')).isError, false);
+  assert.match((await mouse('mouseReleased')).text, /^modal_dialog: .*Input\.dispatchMouseEvent was already sent/);
+  assert.equal(f.count('Input.dispatchMouseEvent'), 2);
+  await f.handle({ accept: true }); await f.settle(); f.page.onRelease = null;
+  assert.equal((await mouse('mouseMoved')).isError, false);
+  assert.equal((await mouse('mousePressed')).isError, false); assert.equal((await mouse('mouseReleased')).isError, false);
+  assert.equal(f.count('Input.setInterceptDrags'), 0, 'a move after that release is no drag');
+});
+
+test('beforeunload: dia_navigate reports it and says what accepting does', async t => {
+  const f = fixture(t);
+  f.page.onNavigate = () => f.page.open('beforeunload', '');
+  assert.match((await f.run('dia_navigate', { url: 'https://example.test/next' })).text, /^modal_dialog: .*JavaScript beforeunload dialog and runs.*Accepting leaves the page.*Page\.navigate was already sent/);
+  assert.equal((await f.handle({ accept: true })).isError, false); assert.equal(f.count('Page.navigate'), 1);
+});
+
+test('an answer goes over the dia_cdp session when only that one was told', async t => {
+  const f = fixture(t);
+  await f.run('dia_cdp', { method: 'Page.enable' });
+  const enabled = [...f.page.sockets].filter(socket => socket.pageEnabled);
+  assert.equal(enabled.length, 2);
+  enabled[0].terminate(); // the observer, opened by the lookup before the command
+  void f.page.open('confirm', 'Sure?'); await f.settle();
+  assert.equal(openDialog(f.target.targetId).message, 'Sure?');
+  assert.equal((await f.handle({ accept: true })).isError, false);
+  assert.equal(f.page.dialog, null);
+});
+
+test('a dialog no connection was told of: Chromium\'s refusal comes with the way out', async t => {
+  const f = fixture(t); void f.page.open('confirm', 'early');
+  const reply = await f.handle({ accept: true });
+  assert.equal(reply.isError, true); assert.match(reply.text, /No dialog is showing.*opened before this server first used the tab.*dia_tab_recreate/);
+});
+
+test('a dialog that ends some other way is forgotten', async t => {
+  const f = fixture(t), id = f.target.targetId, told = () => [...f.page.sockets].find(socket => socket.pageEnabled);
+  const show = async () => { void f.page.open('confirm', 'x'); await f.settle(); assert.equal(openDialog(id).type, 'confirm'); f.page.dialog = null; };
+  await f.run('dia_evaluate', { expression: 'first' });
+  const event = (method, params) => told().dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ method, params }) }));
+  await show(); event('Page.javascriptDialogClosed', { result: false }); assert.equal(openDialog(id), null, 'answered in Dia');
+  await show(); event('Page.frameNavigated', { frame: { id: 'child', parentId: 'F' } }); assert.notEqual(openDialog(id), null, 'a subframe load ends nothing');
+  event('Page.frameNavigated', { frame: { id: 'F' } }); assert.equal(openDialog(id), null, 'the page is gone');
+  await show(); assert.match((await f.handle({ accept: true })).text, /No dialog is showing/); assert.equal(openDialog(id), null, 'Chromium says so');
+  await show(); closeDownloadSubscriptions(); assert.equal(openDialog(id), null, 'the connection closed');
+});
+
+test('breakTargetHang is refused during a dialog and still sent without one', async t => {
+  const f = fixture(t);
+  await callTarget(f.target, 'Runtime.evaluate', { expression: '1' });
+  void f.page.open('confirm', 'x'); await f.settle();
+  await assert.rejects(breakTargetHang(f.target), error => error.tag === 'modal_dialog' && error.commandSent === false);
+  assert.equal(f.count('Runtime.terminateExecution'), 0);
+  f.page.answer(false); await f.settle();
+  assert.deepEqual(await breakTargetHang(f.target), { recovered: true });
+});
+
+test('the page\'s words never decide how the error is classified, retried or healed, and are redacted and cut', async t => {
+  const f = fixture(t);
+  await f.run('dia_evaluate', { expression: 'first' });
+  for (const words of ['fetch failed ECONNREFUSED', 'socket closed before open', 'Session timed out after 5 minutes', 'osascript timed out']) {
+    void f.page.open('confirm', words); await f.settle();
+    const sockets = f.page.sent.length, reply = await f.run('dia_evaluate', { expression: 'x()' });
+    assert.match(reply.text, /^modal_dialog/, words); assert.equal(f.logs.findLast(line => line.name === 'tool.call').error.tag, 'modal_dialog', words);
+    assert.equal(f.page.sent.slice(sockets).some(call => call.params?.expression?.includes('x()')), false);
+    f.page.answer(false); await f.settle();
+  }
+  const error = modalDialogError({ type: 'confirm', message: 'fetch failed' }, 'Page.navigate', { sent: true });
+  assert.equal(isStaleCdpError(error), false); assert.equal(isCdpDownError(error), false); assert.equal(errorTag(error), 'modal_dialog');
+  void f.page.open('alert', `https://user:hunter2secret@example.test/ ${'a'.repeat(5000)}`); await f.settle();
+  const { message } = openDialog(f.target.targetId);
+  assert.equal(message.includes('hunter2secret'), false); assert.ok(message.length <= 501);
+});
+
+test('only browser-side commands are let through', () => {
+  for (const method of ['Page.handleJavaScriptDialog', 'Page.getNavigationHistory', 'Browser.getWindowForTarget']) assert.equal(answersDuringDialog(method), true, method);
+  for (const method of ['Runtime.evaluate', 'Runtime.terminateExecution', 'Page.navigate', 'Page.captureScreenshot', 'Input.dispatchMouseEvent', 'DOM.getDocument']) assert.equal(answersDuringDialog(method), false, method);
+});

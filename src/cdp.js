@@ -3,6 +3,7 @@ import { diagnoseCdpFailure, applyCdpDiagnosis } from './cdp-diagnostics.js';
 import { captureEvaluate, settledEvaluateExpression } from './evaluate-result.js';
 import { randomUUID } from 'node:crypto';
 import { frozenWakeError } from './wake-recovery.js';
+import { DIALOG_GRACE_MS, HANDLE_DIALOG, answerDialog, answersDuringDialog, modalDialogError, onDialogOpened, openDialog, watchDialogs } from './page-dialogs.js';
 import { currentOwner, ownerContext } from "./session-owner.js";
 import { recordNavigationIntent } from "./navguard.js";
 import { navigationMetadata, tabLookupError } from './error-metadata.js';
@@ -56,8 +57,9 @@ export const preloadSocketTransport = () => import("ws");
 // single retry with freshly resolved targets cannot run a side effect twice.
 export function isStaleCdpError(error) {
   // A session closed on purpose (tab closed, MCP session ended, server exit) must
-  // never be reopened by a retry. A refusal is final, whatever method or profile name it quotes.
-  if (error?.tag === 'cdp_method_refused') return false;
+  // never be reopened by a retry. A refusal is final, whatever method or profile name it quotes,
+  // and so is a dialog, whatever the page wrote in it.
+  if (error?.tag === 'cdp_method_refused' || error?.tag === 'modal_dialog') return false;
   if (error?.scriptDispatched || error?.tag === 'evaluate_pending' || error?.tag === 'session_closed') return false;
   const text = String(error?.message || error);
   return /Unable to open|Timed out opening|socket closed before open|socket not open|ECONNREFUSED|ECONNRESET|fetch failed|has no WebSocket debugger URL|Unknown CDP page target/i.test(text);
@@ -168,6 +170,7 @@ let lastHealFailedAt = 0, lastLaunchFailedAt = 0;
 
 export function isCdpDownError(error) {
   if (error?.cdpDown) return true;
+  if (error?.tag === 'modal_dialog') return false; // it quotes the page
   return /fetch failed|ECONNREFUSED|ECONNRESET/i.test(String(error?.message || error) + String(error?.cause?.code || ""));
 }
 
@@ -222,7 +225,7 @@ async function ensureDownloadSubscription(target) {
   entry = { owner: currentOwner(), owners: new Map([[downloadOwnerKey(currentOwner()), currentOwner()]]), endpoint: target.webSocketDebuggerUrl, context: attribution, close: () => {}, ready: null };
   downloadSubscriptions.set(target.targetId, entry);
   entry.ready = inventoryCall.run({ ...inventoryCall.getStore(), ...(currentOwner().sessionId ? { signal: undefined, noAutoHeal: true } : {}) }, async () => {
-    let socket;
+    let socket, dialogs;
     const finish = (guid, info, ok, tag) => {
       ownerContext.run(info.owner, () => logContext.run(info.context, () => emit('transfer', 'transfer.download', {
         kind: ok ? 'perf' : 'error', ok, durationMs: performance.now() - info.started,
@@ -232,6 +235,7 @@ async function ensureDownloadSubscription(target) {
       downloads.delete(guid);
     };
     const onMessage = event => {
+      dialogs.receive(event);
       try {
         const message = JSON.parse(event.data), params = message.params;
         if (message.method === 'Page.downloadWillBegin') {
@@ -257,6 +261,7 @@ async function ensureDownloadSubscription(target) {
         socket?.removeEventListener('message', onMessage);
         socket?.removeEventListener('close', onClose);
         socket?.removeEventListener('error', onClose);
+        dialogs?.forget();
         for (const [guid, info] of downloads) finish(guid, info, false, tag);
         if (socket) closeSocket(socket);
       } catch { /* Shutdown and logging are best effort. */ }
@@ -271,6 +276,7 @@ async function ensureDownloadSubscription(target) {
       pageSockets.set(socket, target);
       // Shutdown can race connection setup; never retain a late subscription.
       if (downloadSubscriptions.get(target.targetId) !== entry) { closeSocket(socket); return; }
+      dialogs = watchDialogs(socket, target.targetId);
       socket.addEventListener('message', onMessage);
       socket.addEventListener('close', onClose);
       socket.addEventListener('error', onClose);
@@ -651,7 +657,7 @@ function ensureCdpSession(target) {
   if (entry && sessionReplaced(entry, target)) entry.close();
   entry = cdpSessions.get(key);
   if (entry) return entry;
-  let socket;
+  let socket, dialogs;
   entry = { ownerKey: downloadOwnerKey(owner), targetId: target.targetId, endpoint: target.webSocketDebuggerUrl, socket: null, ready: null,
     closed: false, explicitlyClosed: false, volatile: new Map(), volatileDirty: false, reapplying: null,
     mouse: { down: false, moved: false, at: null, guard: null, queue: undefined } };
@@ -664,6 +670,8 @@ function ensureCdpSession(target) {
     if (cdpSessions.get(key) === entry) cdpSessions.delete(key);
     if (socket) {
       socket.removeEventListener('close', onClose); socket.removeEventListener('error', onClose);
+      socket.removeEventListener('message', dialogs.receive);
+      dialogs.forget();
       const drop = () => destroySocket(socket);
       const { down, moved, at, guard } = entry.mouse; // a guard still up may cover a drag the page has not ended
       if (((down && moved) || guard) && socket.readyState === SOCKET_OPEN) void leaveDrag(socket, at || guard?.at).then(drop);
@@ -687,6 +695,8 @@ function ensureCdpSession(target) {
     pageSockets.set(socket, target);
     socket.addEventListener('close', onClose);
     socket.addEventListener('error', onClose);
+    dialogs = watchDialogs(socket, target.targetId); // it hears of them once dia_cdp sends Page.enable
+    socket.addEventListener('message', dialogs.receive);
     entry.socket = socket;
     return socket;
   });
@@ -744,6 +754,9 @@ async function sendMouseEvent(entry, socket, params, timeoutMs, send) {
   const flush = () => gotReply(step('Runtime.evaluate', { expression: '0' }));
   try {
     if (previous) await withinCall(previous);
+    // Before any of the steps around the event, which would be refused one by one.
+    const dialog = openDialog(entry.targetId);
+    if (dialog) throw modalDialogError(dialog, method, { sent: false });
     const held = (params?.button && params.button !== 'none') || params?.buttons > 0;
     if (params?.type === 'mousePressed') {
       const previousAt = mouse.at;
@@ -783,6 +796,12 @@ async function sendMouseEvent(entry, socket, params, timeoutMs, send) {
     const { cancelled } = guard;
     guard.cancelled = false; // reported once: a guard still up may serve another release
     return cancelled ? { ...result, dragCancelled: true } : result;
+  } catch (error) {
+    // The release that opened a dialog did land: the button is up.
+    if (params?.type === 'mouseReleased' && error?.tag === 'modal_dialog' && error.commandSent && error.cdpMethod === method) {
+      Object.assign(mouse, { down: false, moved: false, at: mouse.guard ? mouse.at : null });
+    }
+    throw error;
   } finally { release(); }
 }
 
@@ -1003,13 +1022,15 @@ export async function cdpCall(socket, method, params = {}, timeoutMs = CALL_TIME
   if (track) track.answered = new Promise(resolve => { answered = resolve; });
   pendingCommands.set(socket, (pendingCommands.get(socket) || 0) + 1);
   return new Promise((resolve, reject) => {
-    let settled = false;
+    let settled = false, dialogTimer, stopDialogs = () => {};
     const finish = (fn, value, { unanswered = false } = {}) => {
       if (settled) return;
       settled = true;
       if (track && unanswered) whenAnswered(socket, id, answered); else answered();
       pendingCommands.set(socket, pendingCommands.get(socket) - 1);
       clearTimeout(timeout);
+      clearTimeout(dialogTimer);
+      stopDialogs();
       signal?.removeEventListener("abort", onAbort);
       socket.removeEventListener("message", onMessage);
       socket.removeEventListener("close", onClose);
@@ -1055,6 +1076,28 @@ export async function cdpCall(socket, method, params = {}, timeoutMs = CALL_TIME
     if (socket.readyState !== SOCKET_OPEN) {
       finish(reject, new CdpCommandNotSentError(method, new Error("Target closed (socket not open)")));
       return;
+    }
+    if (target && !answersDuringDialog(method)) {
+      // Chromium would keep the command and run it once the dialog is answered, long after
+      // the caller was told that it failed.
+      const dialog = openDialog(target.targetId);
+      if (dialog) { finish(reject, modalDialogError(dialog, method, { sent: false })); return; }
+      stopDialogs = onDialogOpened(target.targetId, () => {
+        clearTimeout(dialogTimer);
+        dialogTimer = setTimeout(() => {
+          const dialog = openDialog(target.targetId);
+          if (!dialog) return; // answered meanwhile
+          const error = modalDialogError(dialog, method, { sent: true });
+          if (method === 'Runtime.evaluate') {
+            error.scriptDispatched = true;
+            if (evaluateCapture?.available && params.awaitPromise) {
+              retainEvaluate(socket, id, evaluateCapture);
+              error.message += ` Then read its late result: globalThis.__diaEval?.[${JSON.stringify(evaluateCapture.callId)}]`;
+            } else error.message += ' Its late result is not kept; read the page to see what it did.';
+          }
+          finish(reject, error, { unanswered: true });
+        }, DIALOG_GRACE_MS);
+      });
     }
     let message;
     try { message = JSON.stringify({ id, method, params }); }
@@ -1584,6 +1627,11 @@ async function sendToTarget(target, method, params, timeoutMs, { measurePhases =
   // The tools refuse this before they look anything up; here it holds for every caller.
   const refused = method === 'Page.navigate' ? refusedNavigationUrlError(params?.url) : null;
   if (refused) throw refused;
+  if (method === HANDLE_DIALOG) {
+    setLogTarget(target);
+    const answered = await answerDialog(target.targetId, socket => cdpCall(socket, method, params, timeoutMs, { closeOnAbort: false }));
+    if (answered) return answered.result;
+  }
   if (persistSession) return callCdpSession(target, method, params, timeoutMs);
   if (useOwnerSession) {
     const borrowed = await callOwnerSession(target, method, params, timeoutMs, track);
@@ -1657,6 +1705,7 @@ async function sendToTarget(target, method, params, timeoutMs, { measurePhases =
         endScript?.();
         await writeEvaluateResult(socket, evaluateCapture, { error: true });
       }
+      if (method === HANDLE_DIALOG && error.cdpProtocolError) error.message += '. If the page still does not respond, its dialog opened before this server first used the tab, and only a person can answer it in Dia. Otherwise use dia_tab_recreate in your own agent window and rebind.';
       if (!error.errorClass) {
         const metadata = navigationMetadata(error);
         if (method === 'Page.navigate') Object.assign(error, metadata);
