@@ -18,6 +18,7 @@ import { WebSocketServer } from 'ws';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { registerPendingWindow } from '../src/windows.js';
+import { maskReply } from '../test/mask-fixture.js';
 
 const bin = process.argv[2];
 if (!bin) { process.stderr.write('usage: probe-read-only.mjs <bin/pill-dia-mcp>\n'); process.exit(2); }
@@ -56,7 +57,7 @@ async function fakeDevtools() {
       : method === 'Page.captureScreenshot' ? { data: Buffer.from('fake-png').toString('base64') }
       : method === 'Page.getNavigationHistory' ? { currentIndex: 0, entries: [{ id: 1, url: URL_, title: 'Example', transitionType: 'typed' }] }
       : method === 'Runtime.evaluate' ? { result: { type: 'object', value: { url: URL_, title: 'Example', readyState: 'complete' } } }
-      : {};
+      : maskReply(method) || {};
     socket.send(JSON.stringify({ id, result }));
   }));
   http.listen(0, '127.0.0.1'); await once(http, 'listening');

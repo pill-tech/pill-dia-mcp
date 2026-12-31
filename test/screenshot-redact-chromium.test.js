@@ -35,6 +35,8 @@ const PAGES = {
         for (const field of document.querySelectorAll('[name=cvc], [autocomplete=cc-csc], textarea, #vault')) field.value = cvc;
         for (const field of document.querySelectorAll('[type=month], select')) field.value = month;
       } ${setter}</script>`,
+  // No field of its own, so that only the iframes' digits can make a difference.
+  '/framed': `<!doctype html><iframe src="http://pay.test:PORT/card" width="400" height="120"></iframe><script nonce="n">function fill() {} ${setter}</script>`,
   '/local': `<!doctype html><input name="cardnumber"><script nonce="n">function fill(d) { document.querySelector('input').value = d.card; } ${setter}</script>`,
   '/card': `<!doctype html><input name="cvc" style="font-size:20px"><iframe src="http://bank.test:PORT/bank" width="200" height="30"></iframe><script nonce="n">function fill(d) { document.querySelector('input').value = d.cvc; } ${setter}</script>`,
   '/bank': `<!doctype html><input autocomplete="cc-number"><script nonce="n">function fill(d) { document.querySelector('input').value = d.card; } ${setter}</script>`,
@@ -68,9 +70,11 @@ after(async () => {
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const list = async () => (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+const iframes = async () => (await list()).filter(({ type }) => type === 'iframe').length;
 async function open(path) {
+  const expected = await iframes() + (path === '/blank' ? 0 : 2); // the card frame and the bank's in it
   const { id } = await (await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(base + path)}`, { method: 'PUT' })).json();
-  for (let i = 0; i < 50 && (await list()).filter(({ type }) => type === 'iframe').length < (path === '/checkout' ? 2 : 0); i++) await sleep(100);
+  for (let i = 0; i < 50 && await iframes() < expected; i++) await sleep(100);
   const listed = (await list()).find(target => target.id === id);
   await sleep(500);
   return { ...listed, targetId: id };
@@ -116,4 +120,19 @@ test('the same holds for a tab in the background', options, async () => {
   await fill(page, SECOND);
   await rawCapture(page); // its iframes were last drawn with the digits showing
   assert.ok(await cdp.screenshotTarget(page) === first, 'other digits, same image');
+});
+
+for (const background of [false, true]) test(`an iframe last drawn with its digits showing is captured with dots, ${background ? 'in the background' : 'in front'}`, options, async () => {
+  const page = await open('/framed');
+  await fill(page, FIRST);
+  if (background) { await open('/blank'); assert.equal(await evaluate(page, 'document.visibilityState'), 'hidden'); }
+  const raws = new Set(), masked = new Set();
+  for (let round = 0; round < 6; round++) {
+    await fill(page, round % 2 ? SECOND : FIRST);
+    raws.add(await rawCapture(page));
+    masked.add(await cdp.screenshotTarget(page));
+  }
+  assert.ok(raws.size >= 2, 'the digits show without the mask');
+  assert.equal(masked.size, 1, 'other digits, same image');
+  assert.ok(!raws.has([...masked][0]));
 });
