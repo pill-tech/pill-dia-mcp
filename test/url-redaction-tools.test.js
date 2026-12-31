@@ -254,7 +254,7 @@ test("a tab whose own address holds the text can still be recreated", async t =>
 test("an address whose number a reply showed as a card is refused, and the real one is opened", async t => {
   const f = fixture(t), { targetId } = await f.open(), opened = f.navigated.length, real = "https://h.test/orders/1700000000004";
   f.evaluated = real;
-  const shown = (await f.run("dia_evaluate", { profileName: "Charlie", targetId, expression: "location.href" })).result;
+  const shown = (await f.run("dia_evaluate", { profileName: "Charlie", targetId, expression: "location.href" })).result.result.value;
   assert.equal(shown, "https://h.test/orders/•••• 0004");
   for (const [tool, args] of [["dia_window_create", { keepOpen: false }], ["dia_tab_create", { target: "agent" }], ["dia_navigate", { targetId }], ["dia_cdp", { targetId, method: "Page.navigate", params: { url: shown } }]]) {
     const { error } = await f.run(tool, { profileName: "Charlie", url: shown, ...args });
