@@ -2,7 +2,7 @@
 // return an image of a field that was not covered. test/screenshot-redact-chromium.test.js checks the page's side.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { callTarget, closeDownloadSubscriptions, isStaleCdpError, screenshotTarget, socketTransport } from '../src/cdp.js';
+import { callTarget, closeDownloadSubscriptions, isStaleCdpError, refusedCdpMethodError, screenshotTarget, socketTransport } from '../src/cdp.js';
 import { fieldMask, isPaymentHost } from '../src/screenshot-redact.js';
 import { SCREENSHOT_FIELD } from '../src/redact.js';
 import { inventoryCall } from '../src/inventory-context.js';
@@ -12,6 +12,7 @@ import { createBridge } from '../src/server.js';
 
 const target = { targetId: 'T1', id: 'T1', type: 'page', url: 'https://shop.test/', browserContextId: 'def', webSocketDebuggerUrl: 'ws://mock.test/devtools/page/T1' };
 const IMAGE = 'iVBORw0KGgo=', SECRET = '4111111111111111';
+const CAPTURES = ['Page.captureScreenshot', 'Page.printToPDF'];
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
 // frames: { id, url, loader, session (of its own when out of process), parent }. `on(request)` may answer in place of the page:
@@ -56,7 +57,7 @@ function browser(t, { frames = [], on = () => undefined } = {}) {
       if (method === 'Runtime.callFunctionOn') return reply({ result: { type: 'object', value: { covered: 1, uncovered: 0, painted: true } } });
       if (method === 'DOM.getFrameOwner') return all.some(frame => frame.id === params.frameId) ? reply({ backendNodeId: 5 }) : this.emit({ id, sessionId, ...protocolError('Frame with the given id was not found.') });
       if (method === 'DOM.resolveNode') return reply({ object: { objectId: 'iframe-element' } });
-      if (method === 'Page.captureScreenshot') return reply({ data: IMAGE });
+      if (CAPTURES.includes(method)) return reply({ data: IMAGE });
       return reply({});
     }
     terminate() { if (this.readyState === 3) return; this.readyState = 3; this.dispatchEvent(new Event('close')); }
@@ -85,25 +86,26 @@ function tools() {
   return (name, args = {}) => handlers.get(name)({ profileName: 'Alpha', tabId: '101', ...args });
 }
 
-for (const [tool, args] of [['dia_screenshot', { format: 'png' }], ['dia_cdp', { method: 'Page.captureScreenshot', params: {} }]]) {
-  test(`${tool} covers the page, its frames and other-origin iframes before the capture, and uncovers them after`, async t => {
+for (const [tool, args] of [['dia_screenshot', { format: 'png' }], ['dia_cdp', { method: 'Page.captureScreenshot', params: {} }], ['dia_cdp', { method: 'Page.printToPDF', params: { landscape: true } }]]) {
+  test(`${args.method || tool} covers the page, its frames and other-origin iframes before the capture, and uncovers them after`, async t => {
     const f = browser(t, { frames: [LOCAL, STRIPE, NESTED, AD] });
     const reply = await tools()(tool, args);
     assert.ok(!reply.isError, JSON.stringify(reply));
     const everywhere = ['AD', 'CARD', 'LOCAL', 'MAIN', 'NESTED'];
     assert.deepEqual(f.actions('mask').sort(), everywhere);
     assert.deepEqual(f.actions('unmask').sort(), everywhere);
-    const capture = f.at(({ method }) => method === 'Page.captureScreenshot');
+    const capture = f.at(({ method }) => CAPTURES.includes(method));
     assert.ok(f.sent.every(({ action }, index) => action !== 'mask' || index < capture), 'covered first');
     assert.ok(f.sent.every(({ action }, index) => action !== 'unmask' || index > capture), 'uncovered after');
-    assert.equal(f.captured(), 1);
+    assert.equal(f.sent.filter(({ method }) => CAPTURES.includes(method)).length, 1);
+    if (args.method) assert.deepEqual([f.sent[capture].method, f.sent[capture].params], [args.method, args.params]);
     for (const { method, params } of f.sent.filter(({ method }) => method === 'Page.createIsolatedWorld' || method === 'Runtime.callFunctionOn')) {
       if (method === 'Page.createIsolatedWorld') assert.equal(params.grantUniveralAccess, false);
       else assert.ok(params.executionContextId, 'only ever in an isolated world');
     }
     assert.equal(f.sent.some(({ method }) => method === 'Runtime.evaluate' || method === 'Runtime.enable'), false);
     assert.deepEqual(f.sent.filter(({ method }) => method === 'Target.setAutoAttach').at(-1).params, { autoAttach: false, waitForDebuggerOnStart: false, flatten: true }, 'the iframe sessions end');
-    const masking = f.sent.filter(({ method, action }) => method === 'Page.captureScreenshot' || action);
+    const masking = f.sent.filter(({ method, action }) => CAPTURES.includes(method) || action);
     assert.equal(new Set(masking.map(({ socket }) => socket)).size, 1, 'on the capture\'s own connection');
   });
 }
@@ -462,5 +464,70 @@ test('the page script stands alone, and has no way to answer with a value', () =
   const source = fieldMask.toString();
   assert.doesNotThrow(() => new Function(`return (${source})`)());
   assert.equal(/data-pill-vault-mask(?!ed)/.test(source), false);
-  assert.deepEqual([...source.matchAll(/(?:setAttribute|removeAttribute)\(([^,)]+)/g)].map(match => match[1]).sort(), ["'aria-hidden'", "'elementtiming'", 'HIDDEN', 'MASKED', 'OPAQUE', 'name'], "never the vault's own mark");
+  assert.deepEqual([...new Set([...source.matchAll(/(?:setAttribute|removeAttribute)\(([^,)]+)/g)].map(match => match[1]))].sort(), ["'aria-hidden'", "'elementtiming'", 'HIDDEN', 'MASKED', 'OPAQUE', 'name'], "never the vault's own mark");
+});
+
+const printed = f => f.sent.filter(({ method }) => method === 'Page.printToPDF').length;
+const print = (params = {}) => tools()('dia_cdp', { method: 'Page.printToPDF', params });
+
+test('a PDF is made from what the page holds, so nothing waits for it to be drawn, and its documents know that it is one', async t => {
+  const f = browser(t, { frames: [STRIPE], on: ({ action }) => action === 'mask' ? { result: { result: { value: { covered: 1, uncovered: 0, asleep: true } } } } : undefined });
+  const reply = await print();
+  assert.ok(!reply.isError, JSON.stringify(reply));
+  assert.equal(JSON.parse(reply.content[0].text).result.data, IMAGE);
+  assert.deepEqual([...f.actions('drawn'), ...f.actions('pulse')], []);
+  assert.equal(f.sent.some(({ method }) => ['Page.startScreencast', 'Emulation.setFocusEmulationEnabled'].includes(method)), false);
+  for (const { action, params } of f.sent.filter(({ action }) => action)) assert.equal(params.arguments[1].value.print, true, action);
+});
+
+test('no PDF is made of a page that cannot be covered, and none is returned that may show a field', async t => {
+  const answer = uncovered => ({ result: { result: { value: { covered: 1, uncovered } } } });
+  for (const [failing, times] of [['mask', 0], ['unmask', 3]]) {
+    const f = browser(t, { on: ({ action }) => action === failing ? answer(1) : undefined });
+    const reply = await print();
+    assert.equal(reply.isError, true, failing);
+    assert.match(reply.content[0].text, /No PDF was made: the card and password fields in the page/);
+    assert.equal(JSON.stringify(reply).includes(IMAGE), false);
+    assert.equal(printed(f), times, failing);
+    closeDownloadSubscriptions(); t.mock.restoreAll();
+  }
+  const f = browser(t, { frames: [STRIPE], on: ({ method, frame }) => method === 'Page.createIsolatedWorld' && frame === 'CARD' ? protocolError('No') : undefined });
+  assert.match((await print()).content[0].text, /No PDF was made: .*the payment frame of js\.stripe\.com/);
+  assert.equal(printed(f), 0);
+});
+
+test('a PDF and a screenshot of one tab are made one after the other', async t => {
+  let release;
+  const f = browser(t, { on: request => { if (request.method !== 'Page.printToPDF') return undefined; release = () => request.socket.emit({ id: request.id, result: { data: IMAGE } }); return 'hang'; } });
+  const pdf = callTarget(target, 'Page.printToPDF', {});
+  while (!release) await settle();
+  const image = screenshotTarget(target);
+  for (let i = 0; i < 20; i++) await settle();
+  assert.equal(f.actions('mask').length, 1, 'the screenshot waits');
+  release();
+  assert.deepEqual([(await pdf).data, await image], [IMAGE, IMAGE]);
+});
+
+test('a PDF is never left in a stream, which another connection could read before it is known to be covered', async t => {
+  for (const transferMode of ['ReturnAsStream', 'returnAsStream', '', null, 1]) {
+    const f = browser(t), reply = await print({ transferMode });
+    assert.equal(reply.isError, true); assert.match(reply.content[0].text, /dia_cdp refuses Page\.printToPDF: .*Leave transferMode out/);
+    await assert.rejects(async () => callTarget(target, 'Page.printToPDF', { transferMode }), { tag: 'cdp_method_refused' });
+    assert.equal(f.sent.length, 0, 'nothing is sent');
+    closeDownloadSubscriptions(); t.mock.restoreAll();
+  }
+  browser(t);
+  assert.ok(!(await print({ transferMode: 'ReturnAsBase64' })).isError);
+});
+
+test('commands that draw, record or mirror the page with its fields as they are are refused before anything is sent', async t => {
+  const f = browser(t), call = tools();
+  for (const method of ['LayerTree.enable', 'LayerTree.makeSnapshot', 'LayerTree.loadSnapshot', 'LayerTree.replaySnapshot', 'LayerTree.snapshotCommandLog', 'LayerTree.futureCommand',
+    'Cast.enable', 'Cast.startTabMirroring', 'Cast.startDesktopMirroring', 'Page.startScreenRecording', 'Page.stopScreenRecording', 'HeadlessExperimental.beginFrame']) {
+    const reply = await call('dia_cdp', { method, params: {} });
+    assert.equal(reply.isError, true, method);
+    assert.match(reply.content[0].text, /as they are\. Use dia_screenshot, or Page\.captureScreenshot or Page\.printToPDF here/, method);
+  }
+  assert.equal(f.sent.length, 0);
+  for (const method of [...CAPTURES, 'Page.getLayoutMetrics', 'LayerTrees.x', 'Page.Cast.enable']) assert.equal(refusedCdpMethodError(method), null, method);
 });

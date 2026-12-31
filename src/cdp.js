@@ -371,6 +371,9 @@ const refusedCdpError = (method, message) => Object.assign(new Error(`dia_cdp re
 // SystemInfo.* and most of the listed Memory.* commands read or change what every profile
 // shares, Tethering.* and PWA.* what the whole Mac does. The two leak
 // detection commands of Memory.* crash the tab itself.
+// The rest show the page as it is, past what covers its card and password fields in a capture
+// (see sendCapture): LayerTree.* draws a layer of the page into an image, for ids that are easy
+// to guess, a screen recording is a video of it, and Cast.* mirrors it to another screen.
 const PROFILE_COOKIE_METHODS = new Set(['Storage.getCookies', 'Storage.setCookies', 'Storage.clearCookies']);
 const TARGET_HINTS = new Map([
   ['Target.createTarget', 'Chromium can open the new tab in the last used profile instead of the selected tab\'s, and newer versions reject browserContextId here. Use dia_tab_create or dia_window_create.'],
@@ -390,6 +393,8 @@ const REFUSED_MEMORY_HINTS = new Map([
   ['Memory.prepareForLeakDetection', LEAK_DETECTION_HINT], ['Memory.getDOMCountersForLeakDetection', LEAK_DETECTION_HINT],
   ['Memory.getBrowserSamplingProfile', 'it profiles the browser process every profile shares. Use Memory.getAllTimeSamplingProfile for the selected page.']
 ]);
+const PICTURE_HINT = 'its picture of the page would show card and password fields as they are. Use dia_screenshot, or Page.captureScreenshot or Page.printToPDF here, which cover them first.';
+const PICTURE_METHODS = new Set(['Page.startScreenRecording', 'Page.stopScreenRecording', 'HeadlessExperimental.beginFrame']);
 export function refusedCdpMethodError(method) {
   if (typeof method !== 'string') return null;
   const refused = message => refusedCdpError(method, message);
@@ -402,9 +407,17 @@ export function refusedCdpMethodError(method) {
   if (method.startsWith('SystemInfo.')) return refused(SYSTEM_INFO_HINT);
   if (method.startsWith('Tethering.')) return refused(TETHERING_HINT);
   if (method.startsWith('PWA.')) return refused(PWA_HINT);
+  if (method.startsWith('LayerTree.') || method.startsWith('Cast.') || PICTURE_METHODS.has(method)) return refused(PICTURE_HINT);
   if (REFUSED_MEMORY_HINTS.has(method)) return refused(REFUSED_MEMORY_HINTS.get(method));
   if (!method.startsWith('Fetch.') && method !== 'Network.setRequestInterception' && method !== 'Security.setOverrideCertificateErrors') return null;
   return refused('it sends one command and returns its reply, with no event stream to answer paused requests or certificate errors, so the tab would stall. To block requests use Network.setBlockedURLs, to add headers Network.setExtraHTTPHeaders, and to accept bad certificates Security.setIgnoreCertificateErrors.');
+}
+
+// Chromium numbers its streams 1, 2, 3, and any connection to the tab can read one by its number: also a PDF that turns
+// out to show a field that was not covered, which is never handed on.
+export function streamedPdfError(method, params) {
+  if (method !== 'Page.printToPDF' || [undefined, 'ReturnAsBase64'].includes(params?.transferMode)) return null;
+  return refusedCdpError(method, 'a PDF is only handed on once its card and password fields are known to have been covered, and a stream could be read before that. Leave transferMode out: the reply then holds the PDF as base64.');
 }
 
 // These act on a whole browser context (profile). Without browserContextId Chromium
@@ -948,7 +961,7 @@ async function callOwnerSession(target, method, params, timeoutMs, track) {
       throw new CdpCommandNotSentError(method, new Error('Target closed (session closed before the command)'));
     }
     // One aborted or expired capture must not drop the session's overrides.
-    return { result: method === 'Page.captureScreenshot' ? await sendCapture(socket, target, params, timeoutMs, track, entry)
+    return { result: CAPTURE_METHODS.has(method) ? await sendCapture(socket, target, method, params, timeoutMs, track, entry)
       : await cdpCall(socket, method, params, timeoutMs, { closeOnAbort: false, track }) };
   } catch (error) {
     throwIfCancelled();
@@ -1636,9 +1649,12 @@ export async function callBrowser(method, params = {}, timeoutMs = 2000) {
 // useOwnerSession: captures (usesOwnerCdpSession) that must see this owner's emulation.
 // They borrow its session only, never the download observer, which has no overrides.
 export function callTarget(target, method, params = {}, timeoutMs = CALL_TIMEOUT_MS, options = {}) {
-  if (method !== 'Page.captureScreenshot') return sendToTarget(target, method, params, timeoutMs, options);
-  return queueCapture(target.targetId, timeoutMs, (remainingMs, track) => sendToTarget(target, method, params, remainingMs, { ...options, track }));
+  if (!CAPTURE_METHODS.has(method)) return sendToTarget(target, method, params, timeoutMs, options);
+  return queueCapture(target.targetId, method, timeoutMs, (remainingMs, track) => sendToTarget(target, method, params, remainingMs, { ...options, track }));
 }
+
+// The commands that give a picture of the page. Each covers the page's card and password fields first (see sendCapture).
+const CAPTURE_METHODS = new Set(['Page.captureScreenshot', 'Page.printToPDF']);
 
 // Chromium applies a capture's clip and scale as temporary emulation and view size, and
 // puts back what it found when the capture ends. One that starts meanwhile, clipped or not,
@@ -1647,7 +1663,7 @@ export function callTarget(target, method, params = {}, timeoutMs = CALL_TIMEOUT
 // CAPTURE_HOLD_MS pass.
 const CAPTURE_HOLD_MS = 30_000;
 const captureQueues = new Map();
-async function queueCapture(targetId, timeoutMs, run) {
+async function queueCapture(targetId, method, timeoutMs, run) {
   const previous = captureQueues.get(targetId), started = performance.now(), track = {};
   const { tail, release } = queueBehind(previous);
   captureQueues.set(targetId, tail);
@@ -1656,7 +1672,7 @@ async function queueCapture(targetId, timeoutMs, run) {
     if (previous) {
       let timer;
       const expired = new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`Timed out after ${timeoutMs}ms waiting for an earlier capture of this tab to finish; CDP Page.captureScreenshot was not sent`)), timeoutMs);
+        timer = setTimeout(() => reject(new Error(`Timed out after ${timeoutMs}ms waiting for an earlier capture of this tab to finish; CDP ${method} was not sent`)), timeoutMs);
       });
       try { await withinCall(Promise.race([previous, expired])); } finally { clearTimeout(timer); }
     }
@@ -1676,13 +1692,14 @@ async function queueCapture(targetId, timeoutMs, run) {
 // `entry` is the dia_cdp session it runs on; without one, the connection is its own.
 const heldSockets = new Set(); // of its own, until they have cleaned up
 const HELD_MS = 120_000, HELD_ANSWER_MS = 2000;
-function sendCapture(socket, target, params, timeoutMs, track, entry) {
-  const method = 'Page.captureScreenshot', dialog = openDialog(target.targetId), cleanups = [];
+function sendCapture(socket, target, method, params, timeoutMs, track, entry) {
+  const print = method === 'Page.printToPDF', dialog = openDialog(target.targetId), cleanups = [];
   if (dialog) throw modalDialogError(dialog, method, { sent: false });
   socket.setMaxListeners?.(0); // the frames of a page are masked at the same time, each command with its own listeners
   return captureMasked({
     timeoutMs,
-    beyondViewport: Boolean(params?.captureBeyondViewport || params?.clip),
+    print,
+    beyondViewport: Boolean(print || params?.captureBeyondViewport || params?.clip),
     focusEmulated: entry?.focusEmulated,
     send: (name, args, { always = false, sessionId, timeoutMs: ms }) => {
       const cleanup = always ? {} : undefined;
@@ -1721,7 +1738,7 @@ function sendCapture(socket, target, params, timeoutMs, track, entry) {
 
 async function sendToTarget(target, method, params, timeoutMs, { measurePhases = false, reuseSession = false, persistSession = false, useOwnerSession = false, evaluateCapture, track } = {}) {
   // The tools refuse this before they look anything up; here it holds for every caller.
-  const refused = method === 'Page.navigate' ? refusedNavigationUrlError(params?.url) : null;
+  const refused = method === 'Page.navigate' ? refusedNavigationUrlError(params?.url) : streamedPdfError(method, params);
   if (refused) throw refused;
   if (method === HANDLE_DIALOG) {
     setLogTarget(target);
@@ -1768,7 +1785,7 @@ async function sendToTarget(target, method, params, timeoutMs, { measurePhases =
       }
       // Timeout classification stays in scriptRun, alongside the expired round trip.
       endScript = measurePhases ? startEvaluatePhase('scriptRun') : () => {};
-      const result = method === 'Page.captureScreenshot' ? await sendCapture(socket, target, params, timeoutMs, track)
+      const result = CAPTURE_METHODS.has(method) ? await sendCapture(socket, target, method, params, timeoutMs, track)
         : await cdpCall(socket, method, params, timeoutMs, { evaluateCapture, track });
       endScript();
       if (evaluateCapture?.available) await writeEvaluateResult(socket, evaluateCapture, result);

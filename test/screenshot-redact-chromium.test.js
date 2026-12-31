@@ -7,6 +7,7 @@ import { createServer } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { inflateSync } from 'node:zlib';
 import { fieldMask } from '../src/screenshot-redact.js';
 import { SCREENSHOT_FIELD } from '../src/redact.js';
 import { ownerContext } from '../src/session-owner.js';
@@ -70,6 +71,17 @@ const PAGES = {
   '/three-closed': three("document.querySelector('p').attachShadow({ mode: 'closed' }).append(frame); frame.src = data;"),
   '/three-late': three("if (frame.isConnected) frame.src = data; else document.body.append(frame);"),
   '/three-payment': three("document.body.append(frame); frame.src = data;"),
+  // Fields that a PDF could show although an image does not: with text that is drawn transparent, by rules for print alone,
+  // and one that is only there while the page is printed.
+  '/print': `<!doctype html><style nonce="n">.none { -webkit-text-security: none !important; } @media print { @layer page { #layered { -webkit-text-security: none !important; } } }</style>
+    <input id="hostile" name="card_number"><input id="layered" autocomplete="cc-number"><input type="number" name="cvc"><textarea name="cvv"></textarea><select name="exp_month"><option>2031-04<option>2038-11</select><p>Order 42</p><div id="late"></div>
+    <script nonce="n">let last; hostile.style.setProperty('-webkit-text-security', 'none', 'important');
+      function fill(d) { last = d.card; hostile.value = layered.value = document.querySelector('textarea').value = d.card; document.querySelector('[type=number]').value = d.cvc; document.querySelector('select').value = d.month; } ${setter}
+      addEventListener('beforeprint', () => { const field = document.createElement('input'); field.name = 'cvc'; field.value = last; late.replaceChildren(field); });
+      addEventListener('afterprint', () => late.replaceChildren());</script>`,
+  '/print-framed': `<!doctype html>Order<iframe src="/print" width="600" height="200"></iframe><p></p><iframe src="http://pay.test:PORT/print" width="600" height="200"></iframe><script nonce="n">document.querySelector('p').style.height = '3000px'; function fill() {} ${setter}</script>`,
+  // Its rules for print win over any other, so its field cannot be covered there.
+  '/print-shown': `<!doctype html><style nonce="n">@media print { @layer page { input { visibility: visible !important; -webkit-text-security: none !important; } } }</style><input name="cvc"><script nonce="n">function fill(d) { document.querySelector('input').value = d.card; } ${setter}</script>`,
   '/other': `<!doctype html><input name="cvc"><script nonce="n">document.querySelector('input').value = '${SECOND.card}';</script>`,
   '/blank': '<!doctype html><title>Other tab</title>'
 };
@@ -110,7 +122,7 @@ const closeAll = async () => { for (const id of opened.splice(0)) await fetch(`h
 };
 afterEach(closeAll);
 async function open(path) {
-  const expected = await iframes() + ({ '/checkout': 2, '/framed': 2, '/busy': 1, '/outer': 1, '/below': 1, '/slow': 1, '/deep-closed': 3, '/deep-late': 3, '/deep-payment': 3 }[path] || 0); // those of another origin
+  const expected = await iframes() + ({ '/checkout': 2, '/framed': 2, '/busy': 1, '/outer': 1, '/print-framed': 1, '/below': 1, '/slow': 1, '/deep-closed': 3, '/deep-late': 3, '/deep-payment': 3 }[path] || 0); // those of another origin
   const { id } = await (await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(base + path)}`, { method: 'PUT' })).json();
   for (let i = 0; i < 50 && await iframes() < expected; i++) await sleep(100);
   assert.ok(await iframes() >= expected, 'its iframes loaded');
@@ -480,4 +492,85 @@ test('a payment iframe further down than the tab shows is not in a full-page ima
   const { data } = await whole();
   await fill(page, SECOND);
   assert.ok((await whole()).data === data, 'other digits, same image');
+});
+
+// What a PDF holds, with its streams unpacked, so also text that no one sees. Without what differs between any two.
+function contents(data) {
+  const bytes = Buffer.from(data, 'base64'), raw = bytes.toString('latin1');
+  assert.ok(raw.startsWith('%PDF-'));
+  let text = '', from = 0;
+  for (let start; (start = raw.indexOf('stream\n', from)) >= 0;) {
+    const end = raw.indexOf('endstream', start += 7);
+    text += raw.slice(from, start);
+    try { text += inflateSync(bytes.subarray(start, end)).toString('latin1'); } catch { text += raw.slice(start, end); }
+    from = end + 9;
+  }
+  // Chromium numbers the tags for screen readers, and with them its objects, otherwise in the first PDF than in later ones.
+  return (text + raw.slice(from)).replace(/\nxref\n[^]*$/, '').replace(/\(D:[^)]*\)/g, '').replace(/\/Length \d+/g, '').replace(/\b\d+ 0 (?=obj\b|R\b)/g, '')
+    .split('\n').filter(line => !/\/MCID |^EMC$|^\/K |^\/Nums |^\[/.test(line)).join('\n');
+}
+const pdf = async (page, params = {}) => contents((await cdp.callTarget(page, 'Page.printToPDF', params, undefined, { useOwnerSession: true })).data);
+async function rawPdf(page) {
+  const socket = cdp.socketTransport.create(page.webSocketDebuggerUrl);
+  await new Promise(resolve => socket.addEventListener('open', resolve));
+  try { return contents((await cdp.cdpCall(socket, 'Page.printToPDF', {})).data); } finally { socket.terminate(); }
+}
+for (const path of ['/checkout', '/print', '/print-framed', '/busy']) for (const background of [false, true]) {
+  test(`digits are nowhere in a PDF of ${path}, ${background ? 'in the background' : 'in front'}`, hanging, async () => {
+    const page = await open(path), raws = [], pdfs = [];
+    if (background) await open('/blank');
+    const markup = await evaluate(page, 'document.documentElement.outerHTML + document.adoptedStyleSheets.length');
+    for (const values of [FIRST, SECOND]) {
+      await fill(page, values);
+      raws.push(await rawPdf(page));
+      pdfs.push(await pdf(page) + await pdf(page, { generateTaggedPDF: false }));
+      assert.equal(await evaluate(page, 'document.documentElement.outerHTML + document.adoptedStyleSheets.length'), markup, 'nothing is left in the page');
+    }
+    assert.notEqual(raws[0], raws[1], 'the digits are in it without the mask');
+    assert.ok(pdfs[0] === pdfs[1], 'other digits, same PDF');
+  });
+}
+
+test('an iframe of a fourth site is left out of a PDF', options, async () => {
+  const raws = [], pdfs = [];
+  for (const path of ['/filled', '/other']) {
+    const page = await open('/deep-closed');
+    await evaluate(page, `postMessage('http://fourth.test:${base.split(':').at(-1)}${path}', '*')`);
+    await sleep(800);
+    raws.push(await rawPdf(page));
+    pdfs.push(await pdf(page));
+    await closeAll();
+  }
+  assert.notEqual(raws[0], raws[1], 'the digits are in it without the mask');
+  assert.ok(pdfs[0] === pdfs[1], 'other digits, same PDF');
+});
+
+test('a PDF still has the rest of the page, and only the pages that were asked for', options, async () => {
+  const page = await open('/print');
+  await fill(page, FIRST);
+  const before = await pdf(page);
+  await evaluate(page, `document.querySelector('p').textContent = 'Order 97'`);
+  assert.notEqual(await pdf(page), before);
+  const long = await open('/print-framed');
+  await fill(long, FIRST);
+  const pages = text => (text.match(/\/Type\s*\/Page\b/g) || []).length;
+  assert.ok(pages(await pdf(long)) > 1); assert.equal(pages(await pdf(long, { pageRanges: '1' })), 1);
+});
+
+test('a page whose own rules for print show a card field again gives no PDF', options, async () => {
+  const page = await open('/print-shown');
+  await fill(page, FIRST);
+  await assert.rejects(pdf(page), /^Error: No PDF was made: the card and password fields in the page/);
+  assert.ok(await cdp.screenshotTarget(page), 'those are not in an image');
+  assert.equal(await evaluate(page, `document.querySelector('input').attributes.length + document.adoptedStyleSheets.length`), 1);
+});
+
+test('a payment iframe that cannot be covered gives no PDF, wherever it is in the page', options, async () => {
+  const page = await open('/below');
+  await fill(page, FIRST);
+  const first = await pdf(page);
+  await fill(page, SECOND);
+  assert.ok(await pdf(page) === first, 'covered without being scrolled to');
+  await fill(page, { ...SECOND, stuck: true });
+  await assert.rejects(pdf(page), /^Error: No PDF was made: .*the payment frame of live\.adyen\.com/);
 });

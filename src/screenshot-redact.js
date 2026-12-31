@@ -24,7 +24,7 @@ export function isPaymentHost(url) {
 
 // Runs in the page, in an isolated world, from its own source text: it can use nothing outside itself. It answers with
 // counts only, as a field's value must never leave the page.
-export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, whetherShown = false, beyondViewport = false }) {
+export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, whetherShown = false, beyondViewport = false, print = false }) {
   const MASKED = 'data-pill-screenshot-masked', OPAQUE = 'data-pill-screenshot-masked-opaque', HIDDEN = 'data-pill-screenshot-hidden';
   const masks = globalThis.__pillScreenshotMasks ||= new Map();
   // Repeated ids that no element has: more specific than a page's own !important rule.
@@ -80,14 +80,24 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
     return found;
   };
   const sensitiveFields = root => [...root.querySelectorAll(FIELDS)].filter(field => !NO_TEXT.has(field.type) && isSensitive(field));
+  const isHidden = element => getComputedStyle(element).visibility === 'hidden';
   const isCovered = field => {
     const style = getComputedStyle(field);
-    return (style.webkitTextSecurity === 'disc' && (field.localName === 'textarea' || (field.localName === 'input' && DISCS.has(field.type))))
+    return (field.hasAttribute(HIDDEN) && isHidden(field)) || (style.webkitTextSecurity === 'disc' && (field.localName === 'textarea' || (field.localName === 'input' && DISCS.has(field.type))))
       // An inline !important style still wins over the rules above.
       || (field.hasAttribute(OPAQUE) && style.webkitTextFillColor === 'rgba(0, 0, 0, 0)' && style.textShadow === 'none'
         && (style.webkitTextStrokeWidth === '0px' || style.webkitTextStrokeColor === 'rgba(0, 0, 0, 0)'));
   };
-  const isHidden = frame => getComputedStyle(frame).visibility === 'hidden';
+  // A PDF keeps the digits of text that is drawn transparent, to be selected and copied, so there the field goes instead.
+  const coverField = (mask, field) => {
+    cover(mask, field.getRootNode());
+    mask.fields.add(field);
+    field.setAttribute(MASKED, '1');
+    if (isCovered(field)) return true;
+    if (print) field.setAttribute(HIDDEN, '1');
+    else field.setAttribute(OPAQUE, '1');
+    return isCovered(field);
+  };
 
   // A constructed sheet, as a page's Content-Security-Policy would block a <style> element, and report it.
   const cover = (mask, root) => {
@@ -107,6 +117,7 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
     masks.delete(token);
     clearTimeout(mask.timer);
     mask.observer.disconnect();
+    mask.media?.removeEventListener('change', mask.onPrint);
     for (const root of mask.roots) root.adoptedStyleSheets = [...root.adoptedStyleSheets].filter(sheet => sheet !== mask.sheet);
     if (mask.pulse) document.adoptedStyleSheets = [...document.adoptedStyleSheets].filter(sheet => sheet !== mask.pulse);
     // Another server's capture of the same page may still need them.
@@ -210,6 +221,8 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
       const frames = new Set([...mask.frames].filter(frame => frame.isConnected && !isHidden(frame)));
       for (const frame of roots.flatMap(root => [...root.querySelectorAll(FRAMES)])) if (!mask.known.has(frame)) frames.add(frame);
       for (const frame of others) if (frame.matches(FRAMES)) frames.add(frame);
+      // Chromium prints the page's own document whatever else it prints, so one that was not told of it was not checked.
+      if (print && (mask.shownInPrint || (window === top && !mask.printed))) return { uncovered: 1 };
       return { uncovered: fields.size + frames.size };
     } finally { restore(); }
   }
@@ -219,16 +232,22 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
     note, observer: new MutationObserver(note), timer: setTimeout(restore, restoreMs) };
   mask.sheet.replaceSync(css);
   masks.set(token, mask);
+  if (print) {
+    // The page's rules for print can undo the cover, and what it does before it is printed can add fields. Chromium tells
+    // of the change of media once those rules hold, right before it lays the page out for the PDF.
+    mask.media = matchMedia('print');
+    mask.onPrint = () => {
+      if (!mask.media.matches) return;
+      mask.printed = true;
+      for (const field of new Set([...mask.fields, ...rootsOf(document).flatMap(sensitiveFields)])) if (!coverField(mask, field)) mask.shownInPrint = true;
+      for (const frame of mask.frames) if (!isHidden(frame)) mask.shownInPrint = true;
+    };
+    mask.media.addEventListener('change', mask.onPrint);
+  }
   let uncovered = 0;
   for (const root of rootsOf(document)) {
     mask.observer.observe(root, { childList: true, subtree: true });
-    for (const field of sensitiveFields(root)) {
-      cover(mask, root);
-      mask.fields.add(field);
-      field.setAttribute(MASKED, '1');
-      if (!isCovered(field)) field.setAttribute(OPAQUE, '1');
-      if (!isCovered(field)) uncovered++;
-    }
+    for (const field of sensitiveFields(root)) if (!coverField(mask, field)) uncovered++;
     for (const frame of root.querySelectorAll(FRAMES)) {
       mask.known.add(frame);
       // It is never named to the caller, who hides or covers the others.
@@ -239,8 +258,8 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
 }
 
 // Never quotes the page. Its words must not read as a lost connection either (see isStaleCdpError and errorTag).
-function unmaskedError(where, cause, advice = 'Wait for the page to finish loading and try again') {
-  return Object.assign(new Error(`No screenshot was taken: the card and password fields in ${where} could not be hidden first, so the image could have shown them. ${advice}, or read it with dia_page_state.`, cause && { cause }),
+function unmaskedError(print, where, cause, advice = 'Wait for the page to finish loading and try again') {
+  return Object.assign(new Error(`${print ? 'No PDF was made' : 'No screenshot was taken'}: the card and password fields in ${where} could not be hidden first, so the ${print ? 'PDF' : 'image'} could have shown them. ${advice}, or read it with dia_page_state.`, cause && { cause }),
     { unmasked: true });
 }
 const isGone = error => error?.cdpProtocolError === true && /No frame (?:for|with) given id|Frame with the given id (?:was not|does not)|Session with given id not found/i.test(error.message);
@@ -257,7 +276,8 @@ async function settleAll(promises) {
 const framesOf = (tree, parentId) => tree?.frame?.id
   ? [{ id: tree.frame.id, loaderId: tree.frame.loaderId, url: tree.frame.url, parentId }, ...(tree.childFrames || []).flatMap(child => framesOf(child, tree.frame.id))] : [];
 
-function createMask({ send, onEvent, timeoutMs, holdUntilRun, beyondViewport = false, focusEmulated = false }) {
+function createMask({ send, onEvent, timeoutMs, holdUntilRun, beyondViewport = false, focusEmulated = false, print = false }) {
+  const refusal = (...args) => unmaskedError(print, ...args);
   const token = randomUUID();
   let deadline; // for all iframe sessions together, from when the page itself is covered
   let asleep = false, awake = false, filmed; // whether this mask started a screencast, once it tried to
@@ -270,7 +290,7 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, beyondViewport = f
       if (!parent || children.has(params.sessionId)) return;
       const child = { id: params.sessionId, frameId: params.targetInfo.targetId, url: params.targetInfo.url, parent, depth: parent.depth + 1, frames: [], hidden: new Set(), gone: false, out: false, started: false };
       // Chromium does not answer what it still had to do for a session that ended.
-      child.left = new Promise((_, reject) => { child.leave = () => { child.gone = true; reject(unmaskedError('a frame')); }; });
+      child.left = new Promise((_, reject) => { child.leave = () => { child.gone = true; reject(refusal('a frame')); }; });
       child.left.catch(() => {});
       children.set(child.id, child);
     } else if (method === 'Target.detachedFromTarget') children.get(params?.sessionId)?.leave();
@@ -288,10 +308,10 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, beyondViewport = f
   };
   const run = async (session, action, where, options, ms) => {
     const reply = await command(session, 'Runtime.callFunctionOn', { functionDeclaration: fieldMask.toString(), ...where,
-      arguments: [{ value: action }, { value: { token, fieldNames: SCREENSHOT_FIELD.source, ...options } }],
+      arguments: [{ value: action }, { value: { token, fieldNames: SCREENSHOT_FIELD.source, print, ...options } }],
       returnByValue: true, awaitPromise: true, silent: true }, { ms });
     const state = reply?.exceptionDetails ? null : reply?.result?.value;
-    if (state?.uncovered !== 0) throw unmaskedError('the page');
+    if (state?.uncovered !== 0) throw refusal('the page');
     return state;
   };
   const attach = (session, autoAttach) => command(session, 'Target.setAutoAttach', { autoAttach, waitForDebuggerOnStart: false, flatten: true, ...(autoAttach ? { filter: [{ type: 'iframe' }] } : {}) });
@@ -301,7 +321,7 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, beyondViewport = f
       try {
         const world = await command(session, 'Page.createIsolatedWorld', { frameId: id, worldName: WORLD, grantUniveralAccess: false });
         const executionContextId = world?.executionContextId;
-        if (!Number.isInteger(executionContextId)) throw unmaskedError('the page');
+        if (!Number.isInteger(executionContextId)) throw refusal('the page');
         const frame = { id, loaderId, url, parentId, executionContextId, covered: false, undrawn: false };
         session.frames.push(frame); // before it runs: one that is given up on may still have covered fields
         const state = await run(session, 'mask', { executionContextId }, { restoreMs: RESTORE_MS });
@@ -331,7 +351,7 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, beyondViewport = f
       frame.undrawn = true;
       return state.shown !== false;
     }
-    throw unmaskedError('a frame');
+    throw refusal('a frame');
   }
   async function hideOrFail(parent, { id, url }, error) {
     if (!isFrameProblem(error)) throw error;
@@ -342,16 +362,16 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, beyondViewport = f
     catch (failure) {
       if (isGone(failure)) return;
       if (!isFrameProblem(failure)) throw failure;
-      if (!payment) throw unmaskedError('a frame of the page', failure);
+      if (!payment) throw refusal('a frame of the page', failure);
       shown = true;
     }
     // Chromium does not draw one that is scrolled away, however long the caller waits.
-    if (payment && shown) throw unmaskedError(`the payment frame of ${new URL(url).hostname}`, error, beyondViewport ? 'Scroll that frame into view and try again' : undefined);
+    if (payment && shown) throw refusal(`the payment frame of ${new URL(url).hostname}`, error, beyondViewport && !print ? 'Scroll that frame into view and try again' : undefined);
   }
 
   async function maskSession(session) {
     const [main, ...nested] = framesOf((await command(session, 'Page.getFrameTree'))?.frameTree);
-    if (!main) throw unmaskedError('the page');
+    if (!main) throw refusal('the page');
     session.url = main.url || session.url;
     session.main = main.id;
     // Off first: Chromium does not name again the iframes a mask that was cut short left attached.
@@ -379,7 +399,7 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, beyondViewport = f
     if (child.gone || isOut(child)) return;
     try {
       // Those nested too deep are only attached to be told of, also ones that load late or that no script can find.
-      if (child.depth > MAX_DEPTH || ++started > MAX_CHILD_SESSIONS) throw unmaskedError('a frame');
+      if (child.depth > MAX_DEPTH || ++started > MAX_CHILD_SESSIONS) throw refusal('a frame');
       await maskSession(child);
     } catch (error) { await hideChild(child, error); }
   }
@@ -417,7 +437,7 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, beyondViewport = f
     const ms = session === top ? PAINT_MS : CHILD_PAINT_MS;
     try {
       const { painted } = await run(session, 'drawn', { executionContextId: frame.executionContextId }, { paintMs: Math.min(timeoutMs, ms) }, ms + 500);
-      if (!painted) throw unmaskedError(session === top ? 'the page, which was too busy to draw,' : 'a frame');
+      if (!painted) throw refusal(session === top ? 'the page, which was too busy to draw,' : 'a frame');
     } catch (error) {
       if (session.gone || isGone(error) || isReloaded(error)) return; // clear() finds what replaced it
       if (frame.id !== session.main) await hideOrFail(session, { id: frame.id, url: frame.url }, error);
@@ -443,7 +463,7 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, beyondViewport = f
     const read = await Promise.all(sessions.map(async session => {
       const answers = session.frames.map(async frame => {
         const { reply } = await ask(session, 'Runtime.callFunctionOn', { functionDeclaration: fieldMask.toString(), executionContextId: frame.executionContextId,
-          arguments: [{ value: 'unmask' }, { value: { token, fieldNames: SCREENSHOT_FIELD.source } }], returnByValue: true, silent: true });
+          arguments: [{ value: 'unmask' }, { value: { token, fieldNames: SCREENSHOT_FIELD.source, print } }], returnByValue: true, silent: true });
         return { frame, kept: frame.covered && reply?.result?.value?.uncovered === 0 };
       });
       // One that is hidden was not captured, and may not answer now either.
@@ -472,6 +492,7 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, beyondViewport = f
         await maskSession(top);
         for (;;) {
           await maskChildren();
+          if (print) return; // a PDF is drawn from what the page holds now, whatever is on screen
           const undrawn = [top, ...children.values()].filter(session => !session.gone).flatMap(session => session.frames.filter(frame => frame.undrawn && !isFrameOut(session, frame.id)).map(frame => [session, frame]));
           if (!undrawn.length) break;
           await wake();
@@ -479,7 +500,7 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, beyondViewport = f
           await settleAll(undrawn.map(([session, frame]) => drawFrame(session, frame)));
         }
         if (asleep || focusEmulated) await keepDrawing(); // one the caller had told that it is in front may be in the background
-      } catch (error) { throw error?.cdpProtocolError === true ? unmaskedError('the page', error) : error; }
+      } catch (error) { throw error?.cdpProtocolError === true ? refusal('the page', error) : error; }
     },
     // Whether every field stayed covered until now. Runs whatever became of the capture, or of the call it was for.
     async clear() {
@@ -507,9 +528,10 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, beyondViewport = f
 // `page.send(method, params, { sessionId, timeoutMs, always })` sends one command on the capture's own connection
 // (`always`: also once the call was cancelled, or while a dialog holds the page), `page.onEvent(listener)` hands on its
 // events until the function it returns is called, `page.beyondViewport` says that the image may hold more than the tab
-// shows, `page.focusEmulated` that the caller had the page believe that it is in front, `page.holdUntilRun(finish)` runs
-// `finish` once a dialog that holds the page is answered, or gives false when there is none, `page.onDetach()` hears that
-// sessions of its iframes ended, and `page.onUnclean()` that the connection was not left as it was.
+// shows, `page.print` that it is a PDF, `page.focusEmulated` that the caller had the page believe that it is in front,
+// `page.holdUntilRun(finish)` runs `finish` once a dialog that holds the page is answered, or gives false when there is
+// none, `page.onDetach()` hears that sessions of its iframes ended, and `page.onUnclean()` that the connection was not
+// left as it was.
 export async function captureMasked(page, capture) {
   for (let attempt = 1; ; attempt++) {
     const mask = createMask(page);
@@ -523,6 +545,6 @@ export async function captureMasked(page, capture) {
       if (!state.clean) page.onUnclean?.();
     }
     if (state.covered) return result;
-    if (attempt === MAX_CAPTURES) throw unmaskedError('the page, which kept changing,');
+    if (attempt === MAX_CAPTURES) throw unmaskedError(page.print, 'the page, which kept changing,');
   }
 }
