@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { maskReply } from './mask-fixture.js';
 process.env.DIA_CDP_CALL_TIMEOUT_MS = '35';
 process.env.DIA_AUTO_HEAL = '0';
 const { createBridge } = await import('../src/server.js');
@@ -27,7 +28,7 @@ function fixture(t, { browser = 'up', owner = 'own', nativeFails = true, pending
       if (method === 'Runtime.terminateExecution' && needsAttachedSession && !this.attached) return;
       if (method === 'Page.enable') this.attached = true;
       if (method === 'Runtime.terminateExecution') hung = false;
-      const result = method === 'Runtime.evaluate' ? { result: { value: 1 } } : method === 'Target.closeTarget' ? { success: true } : {};
+      const result = method === 'Runtime.evaluate' ? { result: { value: 1 } } : method === 'Target.closeTarget' ? { success: true } : maskReply(method) || {};
       queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id, result }) })));
     }
     terminate() { this.readyState = 3; this.dispatchEvent(new Event('close')); }

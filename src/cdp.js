@@ -9,6 +9,7 @@ import { recordNavigationIntent } from "./navguard.js";
 import { navigationMetadata, tabLookupError } from './error-metadata.js';
 import { normalizeTabUrl as normalizeUrl } from "./tab-url.js";
 import { heldMask, redactText } from "./redact.js";
+import { captureMasked } from "./screenshot-redact.js";
 export { normalizeTabUrl } from "./tab-url.js";
 import { emit, observed, safeHost, safeFileExtension, recordDownloadNavigation, recordCdpCancel, logContext, setLogTarget, errorProps, errorTag, startEvaluatePhase, recordEvaluateResult } from "./toollog.js";
 import { changesInventory, inventoryCall, markInventoryChanged, throwIfCancelled, withinCall } from "./inventory-context.js";
@@ -946,7 +947,8 @@ async function callOwnerSession(target, method, params, timeoutMs, track) {
       throw new CdpCommandNotSentError(method, new Error('Target closed (session closed before the command)'));
     }
     // One aborted or expired capture must not drop the session's overrides.
-    return { result: await cdpCall(socket, method, params, timeoutMs, { closeOnAbort: false, track }) };
+    return { result: method === 'Page.captureScreenshot' ? await sendCapture(socket, target, params, timeoutMs, track)
+      : await cdpCall(socket, method, params, timeoutMs, { closeOnAbort: false, track }) };
   } catch (error) {
     throwIfCancelled();
     if (error instanceof CdpCommandNotSentError && socket?.readyState !== SOCKET_OPEN && !entry.explicitlyClosed) {
@@ -1053,7 +1055,7 @@ function whenAnswered(socket, id, answered) {
   socket.addEventListener('error', stop);
 }
 
-export async function cdpCall(socket, method, params = {}, timeoutMs = CALL_TIMEOUT_MS, { closeOnAbort = true, diagnoseFailure = true, duringDialog = false, evaluateCapture, track } = {}) {
+export async function cdpCall(socket, method, params = {}, timeoutMs = CALL_TIMEOUT_MS, { closeOnAbort = true, diagnoseFailure = true, duringDialog = false, evaluateCapture, track, sessionId } = {}) {
   const signal = inventoryCall.getStore()?.signal;
   if (signal?.aborted) { if (closeOnAbort) await closeSocket(socket); throw signal.reason; }
   const id = (cdpCall.nextId = (cdpCall.nextId || 0) + 1);
@@ -1141,7 +1143,7 @@ export async function cdpCall(socket, method, params = {}, timeoutMs = CALL_TIME
       });
     }
     let message;
-    try { message = JSON.stringify({ id, method, params }); }
+    try { message = JSON.stringify({ id, method, params, sessionId }); }
     catch (error) { finish(reject, new CdpCommandNotSentError(method, error)); return; }
     try {
       socket.send(message);
@@ -1664,6 +1666,30 @@ async function queueCapture(targetId, timeoutMs, run) {
   }
 }
 
+// Every capture, of either tool and on either kind of connection, covers the page's card and password fields first.
+// A cancelled call must not close the connection before they are uncovered.
+function sendCapture(socket, target, params, timeoutMs, track) {
+  const method = 'Page.captureScreenshot', dialog = openDialog(target.targetId);
+  if (dialog) throw modalDialogError(dialog, method, { sent: false });
+  return captureMasked({
+    timeoutMs,
+    send: (name, args, { always = false, sessionId, timeoutMs: ms }) => {
+      const send = () => cdpCall(socket, name, args, ms, { closeOnAbort: false, diagnoseFailure: !always && !sessionId, sessionId });
+      return always ? inventoryCall.run({ ...inventoryCall.getStore(), signal: undefined }, send) : send();
+    },
+    onEvent: listener => {
+      const receive = event => {
+        // Only parse what can be one of these: a capture's reply holds megabytes.
+        if (!String(event.data).slice(0, 200).includes('"Target.')) return;
+        try { listener(JSON.parse(event.data)); } catch { /* An event must never affect a command. */ }
+      };
+      socket.addEventListener('message', receive);
+      return () => socket.removeEventListener('message', receive);
+    },
+    onDetach: () => noteTargetDetach(target.targetId)
+  }, () => cdpCall(socket, method, params, timeoutMs, { closeOnAbort: false, track }));
+}
+
 async function sendToTarget(target, method, params, timeoutMs, { measurePhases = false, reuseSession = false, persistSession = false, useOwnerSession = false, evaluateCapture, track } = {}) {
   // The tools refuse this before they look anything up; here it holds for every caller.
   const refused = method === 'Page.navigate' ? refusedNavigationUrlError(params?.url) : null;
@@ -1713,7 +1739,8 @@ async function sendToTarget(target, method, params, timeoutMs, { measurePhases =
       }
       // Timeout classification stays in scriptRun, alongside the expired round trip.
       endScript = measurePhases ? startEvaluatePhase('scriptRun') : () => {};
-      const result = await cdpCall(socket, method, params, timeoutMs, { evaluateCapture, track });
+      const result = method === 'Page.captureScreenshot' ? await sendCapture(socket, target, params, timeoutMs, track)
+        : await cdpCall(socket, method, params, timeoutMs, { evaluateCapture, track });
       endScript();
       if (evaluateCapture?.available) await writeEvaluateResult(socket, evaluateCapture, result);
       const abortedNavigation = result.errorText?.replace(/^Navigation failed:\s*/, '') === 'net::ERR_ABORTED';

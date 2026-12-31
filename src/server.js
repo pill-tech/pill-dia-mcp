@@ -1415,7 +1415,7 @@ loggedServer.tool("dia_cdp", "Send an arbitrary Chrome DevTools Protocol command
   }
 }, "dia_cdp"));
 
-loggedServer.tool("dia_screenshot", "Capture an exact Dia page in the background and return the path of a private temporary PNG/JPEG file (0600, removed after an hour or when the server exits).", { profileName: z.string().min(1), tabId: z.string().optional(), targetId: z.string().optional(), format: z.enum(["png", "jpeg"]).default("png"), quality: z.number().int().min(0).max(100).optional() }, async ({ profileName, tabId, targetId, format, quality }) => safelyCdp(async () => {
+loggedServer.tool("dia_screenshot", "Capture an exact Dia page in the background and return the path of a private temporary PNG/JPEG file (0600, removed after an hour or when the server exits). Card and password fields show as dots.", { profileName: z.string().min(1), tabId: z.string().optional(), targetId: z.string().optional(), format: z.enum(["png", "jpeg"]).default("png"), quality: z.number().int().min(0).max(100).optional() }, async ({ profileName, tabId, targetId, format, quality }) => safelyCdp(async () => {
   const state = await tabTarget({ profileName, tabId, targetId }, { reuseInventoryForBoundTab: true });
   const guard = await guardNavigation(state.target, { mutating: false });
   throwIfCancelled();

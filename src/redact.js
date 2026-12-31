@@ -31,6 +31,8 @@ const SECRET_KEY = /cvc|cvv|ccv|cvn|csc|security.?code|card.?number|cc[-_]?numbe
 const EXP_KEY = /^exp/i;
 const EXP_VALUE = /^\s*\d{1,2}\s*[\/-]\s*(?:\d{4}|\d{2})\s*$/;
 const SENSITIVE_FIELD = /(?<![a-z])(cvc|cvv|csc|cvn|security[\s_-]*code|card[\s_-]*number|cardnumber|cc[-_]?number|cc[-_]?csc|cc[-_]?exp|expir\w*|valid[\s_-]*thru|exp|mm\s*\/\s*yy(?:yy)?)(?![a-z])/i;
+// The fields a screenshot covers (screenshot-redact.js): there a wrong match only turns text into dots, so more names count.
+export const SCREENSHOT_FIELD = new RegExp(`${SENSITIVE_FIELD.source}|(?<![a-z])(?:ccv|pan|card[\\s_-]*verification|verification[\\s_-]*value|password|passwd|passphrase)(?![a-z])`, "i");
 // Attribute names whose values describe a field (CDP attribute lists and field descriptor objects).
 const FIELD_ATTRS = new Set(["name", "id", "autocomplete", "placeholder", "aria-label", "label", "title"]);
 

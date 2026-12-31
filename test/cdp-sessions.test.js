@@ -10,6 +10,7 @@ import { ownerContext } from '../src/session-owner.js';
 import { inventoryCall } from '../src/inventory-context.js';
 import { logContext } from '../src/toollog.js';
 import { createBridge } from '../src/server.js';
+import { maskReply } from './mask-fixture.js';
 
 const page = (id = 'T1') => ({ targetId: id, type: 'page', url: 'https://example.test/', webSocketDebuggerUrl: `ws://mock.test/devtools/page/${id}` });
 const ownerA = { pid: 4242, daemonStartedAt: '2026-12-19T00:00:00.000Z', sessionId: 'session-a' };
@@ -26,7 +27,8 @@ function fixture(t, { holdOpen = false, hang = new Set(), failing = new Set(), h
       if (holdOpen) opens.push(open); else queueMicrotask(open);
     }
     send(text) {
-      const { id, method, params } = JSON.parse(text);
+      const { id, method, params } = JSON.parse(text), masking = maskReply(method);
+      if (masking) { queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id, result: masking }) }))); return; }
       requests.push({ method, params, socket: this });
       if (hang.has(method) || hang.has(`${method} ${params?.enabled}`)) return;
       if (held.has(method)) { releases.push(() => this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id, result: {} }) }))); return; }

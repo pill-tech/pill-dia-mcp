@@ -12,6 +12,7 @@ import { createToolLogger, logContext, safeLine } from '../src/toollog.js';
 import { logReport } from '../src/log-report.js';
 import { rollupDay, rollupPending, ROLLUP_VERSION } from '../src/log-rollup.js';
 import { writeFileSync } from 'node:fs';
+import { maskReply } from './mask-fixture.js';
 
 const secret = 'PRIVATE_SCRIPT_PAGE_COOKIE';
 const date = new Date('2026-11-15T00:01:00Z');
@@ -255,7 +256,7 @@ for (const method of ['Runtime.evaluate', 'Page.captureScreenshot', 'DOM.getDocu
       const request = JSON.parse(text);
       queueMicrotask(() => {
         if (request.method === method) this.close();
-        else this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id: request.id, result: {} }) }));
+        else this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id: request.id, result: maskReply(request.method) || {} }) }));
       });
     }
   }
