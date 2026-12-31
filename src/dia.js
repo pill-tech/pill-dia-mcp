@@ -1240,24 +1240,24 @@ JSON.stringify({ profileName, response });
 }
 
 // confirmedAbsent: whether Dia no longer lists the window, asked in the same script after a
-// short settle for its closing animation. null when Dia would not say: the close itself
-// succeeded, so that never makes it look failed.
-export async function closeDiaWindow(windowId, { run = runAppleScript } = {}) {
-  const id = quoteAppleScript(windowId);
-  const listed = await changesInventory(() => run(`tell application id "${DIA_BUNDLE_ID}"
-  close window id ${id}
-  try
-    repeat 5 times
-      if not (exists window id ${id}) then return "gone"
-      delay 0.1
-    end repeat
-    if exists window id ${id} then return "listed"
-    return "gone"
-  on error
-    return "unknown"
-  end try
-end tell`, `close Dia window ${windowId}`, "close"));
-  return { windowId, closed: true, confirmedAbsent: listed === "gone" ? true : listed === "listed" ? false : null };
+// short settle for its closing animation. null when Dia never said: the close itself
+// succeeded, so that never makes it look failed. Asked as membership of the listed ids,
+// because Dia's windows do not answer AppleScript's "exists" (-1708).
+export async function closeDiaWindow(windowId, { run = runJxa } = {}) {
+  const source = `
+const Dia = Application(${quoteAppleScriptString(DIA_BUNDLE_ID)});
+const wanted = ${quoteAppleScriptString(String(windowId))};
+Dia.windows.byId(wanted).close();
+let confirmedAbsent = null;
+for (let read = 0; read < 6 && confirmedAbsent !== true; read++) {
+  if (read) delay(0.1);
+  // A failed read says nothing, so the last answer stands.
+  try { confirmedAbsent = !Dia.windows.id().map(String).includes(wanted); } catch (_) {}
+}
+JSON.stringify({ confirmedAbsent });
+`;
+  const result = await changesInventory(() => run(source, `close Dia window ${windowId}`, "close"));
+  return { windowId, closed: true, confirmedAbsent: typeof result?.confirmedAbsent === "boolean" ? result.confirmedAbsent : null };
 }
 
 // Fallback window creation through Dia's dictionary. The CDP route is preferred

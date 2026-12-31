@@ -4,7 +4,7 @@ import { PassThrough } from 'node:stream';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { closeDiaWindow, getDiaInventory, runOsascript, scriptFailureDetail } from '../src/dia.js';
+import { getDiaInventory, makeDiaWindow, runOsascript, scriptFailureDetail } from '../src/dia.js';
 import { createInventoryReader } from '../src/inventory.js';
 import { createToolLogger, instrumentTools, logContext, safeLine } from '../src/toollog.js';
 import { scriptFailureMetadata, wrappedScriptMetadata } from '../src/osascript-metadata.js';
@@ -316,8 +316,8 @@ test('wrapped JXA failure ended by an outside SIGTERM reports the signal, never 
 
 test('wrapped AppleScript failure with only a step marker reports the exit code, never the script source', async t => {
   standInOsascript(t, 'DIA_SCRIPT_STEP:find_window\n', 'exit 3');
-  await assert.rejects(closeDiaWindow('100'), error => {
-    assert.equal(error.message, 'Unable to close Dia window 100 through Dia scripting: osascript exited with code 3 without an error message');
+  await assert.rejects(makeDiaWindow(), error => {
+    assert.equal(error.message, 'Unable to create Dia window through Dia scripting: osascript exited with code 3 without an error message');
     assert.doesNotMatch(error.message, echoesScript);
     assert.equal(error.exitCode, 3); assert.equal(error.step, 'find_window'); return true;
   });
@@ -342,7 +342,7 @@ test('scriptFailureDetail keeps a native detail and non-exit messages, and never
 
 test('wrapped AppleScript failure message carries no step marker', async t => {
   standInOsascript(t, 'DIA_SCRIPT_STEP:find_window\nexecution error: Dia got an error: Can’t get window id "100". (-1728)\n');
-  await assert.rejects(closeDiaWindow('100'), error => {
+  await assert.rejects(makeDiaWindow(), error => {
     assert.match(error.message, /through Dia scripting: execution error: Dia got an error/);
     assert.doesNotMatch(error.message, /DIA_SCRIPT_STEP/);
     assert.equal(error.step, 'find_window'); assert.equal(error.errorNumber, -1728); assert.equal(error.errorClass, 'no_such_window'); return true;
@@ -365,8 +365,8 @@ for (const name of ['SIGBUS', 'SIGILL', 'SIGTRAP', 'SIGHUP', 'SIGQUIT', 'SIGPIPE
 
 test('wrapped AppleScript failure ended by SIGBUS names it, never the script source', async t => {
   standInOsascript(t, 'DIA_SCRIPT_STEP:find_window\n', 'ulimit -c 0; kill -BUS $$');
-  await assert.rejects(closeDiaWindow('100'), error => {
-    assert.equal(error.message, 'Unable to close Dia window 100 through Dia scripting: osascript was terminated by SIGBUS without an error message');
+  await assert.rejects(makeDiaWindow(), error => {
+    assert.equal(error.message, 'Unable to create Dia window through Dia scripting: osascript was terminated by SIGBUS without an error message');
     assert.doesNotMatch(error.message, echoesScript);
     assert.equal(error.signal, null); assert.equal(error.step, 'find_window'); return true;
   });

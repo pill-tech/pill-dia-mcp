@@ -23,6 +23,11 @@ test('window close projection accepts only enum labels and nonnegative integer c
     { knownTargets: 3, selectedTargets: 2, remainingTargets: 1 });
 });
 
+test('window close projection keeps whether Dia still lists the window, including that it never said', () => {
+  for (const confirmedAbsent of [true, false, null]) assert.deepEqual(line({ route: 'native', confirmedAbsent }).props, { route: 'native', confirmedAbsent });
+  for (const confirmedAbsent of ['PRIVATE', 0, {}, undefined]) assert.deepEqual(line({ route: 'native', confirmedAbsent }).props, { route: 'native' });
+});
+
 test('report counts native/CDP/deferred/legacy observations after origin filtering', async t => {
   const dir = fs.mkdtempSync(join(tmpdir(), 'dia-close-report-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

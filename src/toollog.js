@@ -348,6 +348,7 @@ export function safeLine(input, now = new Date(), { stamp = true } = {}) {
   }
   if (input.name === 'window.close') {
     if (input.props?.closedBy === 'peer_sweep') props.closedBy = 'peer_sweep';
+    if ([true, false, null].includes(input.props?.confirmedAbsent)) props.confirmedAbsent = input.props.confirmedAbsent;
     if (['native', 'cdp', 'deferred'].includes(input.props?.route)) props.route = input.props.route;
     if (['fresh', 'failed'].includes(input.props?.inventory)) props.inventory = input.props.inventory;
     for (const key of ['closedTargets', 'knownTargets', 'selectedTargets', 'remainingTargets']) {
@@ -700,6 +701,8 @@ export async function observed(component, name, fn, fields = {}) {
   try { const value = await fn(); emit(component, name, { kind: 'perf', ...fields,
     ...(name === 'inventory.read' ? { props: { ...fields.props, ...inventoryFallbackMetadata(value) } } : {}),
     ...(name === 'tab.focus' ? { props: { ...fields.props, ...focusOutcome(value) } } : {}),
+    // null: the close succeeded, but Dia never said whether it still lists the window.
+    ...(name === 'window.close' && value?.confirmedAbsent !== undefined ? { props: { ...fields.props, confirmedAbsent: value.confirmedAbsent } } : {}),
     ...(name === 'profile.lookup' ? { props: { ...fields.props, hit: true } } : {}), durationMs: performance.now() - started, ok: true }); return value; }
   catch (error) { emit(component, name, { ...fields, props: { ...fields.props, ...errorProps(error),
     ...(name === 'inventory.read' ? { ...inventoryFallbackMetadata(error), ...automationProcessMetadata(error) } : {}),

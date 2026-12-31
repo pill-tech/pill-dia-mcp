@@ -175,8 +175,49 @@ test('getDiaWindowInventory passes its own deadline on and quotes the id', async
   assert.deepEqual(rows, []); assert.equal(call[2], 'find_window'); assert.equal(call[3], 1234); assert.ok(call[0].includes('const wanted = "a\\"b";'));
 });
 
-for (const [output, confirmedAbsent] of [['gone', true], ['listed', false], ['unknown', null], ['', null]]) test(`closeDiaWindow reports Dia's "${output}" as confirmedAbsent=${confirmedAbsent}`, async () => {
-  const scripts = [], result = await closeDiaWindow('42', { run: async source => { scripts.push(source); return output; } });
-  assert.deepEqual(result, { windowId: '42', closed: true, confirmedAbsent }); assert.equal(scripts.length, 1, 'one script, no second osascript');
-  assert.ok(scripts[0].indexOf('close window id') < scripts[0].indexOf('exists window id'));
+// The real close script against a stand-in Dia. Each read answers with the next of `reads`,
+// then keeps giving the last: 'listed', 'gone', or an Apple Event error number to throw.
+function runClose(source, reads, { id = 'agent', closeError } = {}) {
+  const asked = [], delays = [];
+  const fail = number => { throw Object.assign(new Error('Apple Event failed'), { errorNumber: number }); };
+  const windows = {
+    // A specifier: like Dia's, it answers no exists() (-1708).
+    byId: wanted => ({ close: () => { asked.push(`close ${wanted}`); if (closeError) fail(closeError); }, exists: () => fail(-1708) }),
+    id: () => { asked.push('ids'); const answer = reads[Math.min(asked.filter(row => row === 'ids').length, reads.length) - 1];
+      return typeof answer === 'number' ? fail(answer) : ['user', ...(answer === 'listed' ? [id] : []), `${id}-2`]; }
+  };
+  const value = JSON.parse(vm.runInNewContext(source, { Application: bundle => { assert.equal(bundle, 'company.thebrowser.dia'); return { windows }; }, delay: seconds => delays.push(seconds) }));
+  return { value, asked, delays };
+}
+
+for (const [state, reads, confirmedAbsent, count] of [
+  ['is gone at once', ['gone'], true, 1],
+  ['is gone after its closing animation', ['listed', 'listed', 'gone'], true, 3],
+  ['stays listed', ['listed'], false, 6],
+  ['is gone once a failed read passes', [-1712, 'gone'], true, 2],
+  ['was listed before reads failed', ['listed', -1712], false, 6],
+  ['can never be read', [-1712], null, 6]
+]) test(`closeDiaWindow reports confirmedAbsent=${confirmedAbsent} for a window that ${state}`, async () => {
+  const runs = [], result = await closeDiaWindow('agent', { run: async (source, operation, step) => { const ran = runClose(source, reads); runs.push({ ...ran, operation, step }); return ran.value; } });
+  assert.deepEqual(result, { windowId: 'agent', closed: true, confirmedAbsent }); assert.equal(runs.length, 1, 'one script, no second osascript');
+  assert.deepEqual(runs[0].asked, ['close agent', ...Array(count).fill('ids')]); assert.deepEqual(runs[0].delays, Array(count - 1).fill(0.1));
+  assert.deepEqual([runs[0].operation, runs[0].step], ['close Dia window agent', 'close']);
+});
+
+test('closeDiaWindow passes the id on exactly, and still fails when Dia refuses the close', async () => {
+  const id = 'a"b\\c\n'; let ran;
+  assert.equal((await closeDiaWindow(id, { run: async source => (ran = runClose(source, ['listed'], { id })).value })).confirmedAbsent, false);
+  assert.equal(ran.asked[0], `close ${id}`);
+  await assert.rejects(closeDiaWindow('agent', { run: async source => runClose(source, ['gone'], { closeError: -1728 }).value }), { errorNumber: -1728 });
+});
+
+for (const output of [undefined, null, {}, { confirmedAbsent: 'gone' }]) test(`closeDiaWindow never claims an answer from ${JSON.stringify(output)}`, async () => {
+  assert.equal((await closeDiaWindow('agent', { run: async () => output })).confirmedAbsent, null);
+});
+
+for (const confirmedAbsent of [true, false, null]) test(`dia_window_close logs confirmedAbsent=${confirmedAbsent}`, async t => {
+  const f = fixture(t); f.confirmedAbsent = confirmedAbsent; const result = await f.call('dia_window_close');
+  assert.equal(result.closed, confirmedAbsent !== false); assert.equal('confirmedAbsent' in result, false);
+  const { ok, props } = f.logs.find(row => row?.name === 'window.close');
+  assert.deepEqual([ok, props.route, props.confirmedAbsent], [true, 'native', confirmedAbsent]);
 });
