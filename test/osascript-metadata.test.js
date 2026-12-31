@@ -4,7 +4,7 @@ import { PassThrough } from 'node:stream';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { getDiaInventory, makeDiaWindow, runOsascript, scriptFailureDetail } from '../src/dia.js';
+import { closeDiaWindow, getDiaInventory, makeDiaWindow, runOsascript, scriptFailureDetail } from '../src/dia.js';
 import { createInventoryReader } from '../src/inventory.js';
 import { createToolLogger, instrumentTools, logContext, safeLine } from '../src/toollog.js';
 import { scriptFailureMetadata, wrappedScriptMetadata } from '../src/osascript-metadata.js';
@@ -264,16 +264,26 @@ test('timed-out osascript failure keeps its own error without a stderr copy', as
   assert.equal(stderr.listenerCount('data'), 0);
 });
 
-function standInOsascript(t, stderr, exit = 'exit 1') {
+// Returns a reader for the arguments of the last call, one per line.
+function standInOsascript(t, stderr, exit = 'exit 1', { stdout = '' } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'dia-osascript-stub-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   writeFileSync(join(dir, 'stderr.txt'), stderr);
-  writeFileSync(join(dir, 'osascript'), `#!/bin/sh\ncat "${join(dir, 'stderr.txt')}" >&2\n${exit}\n`);
+  writeFileSync(join(dir, 'stdout.txt'), stdout);
+  writeFileSync(join(dir, 'osascript'), `#!/bin/sh\nprintf '%s\\n' "$@" > "${join(dir, 'args.txt')}"\ncat "${join(dir, 'stdout.txt')}"\ncat "${join(dir, 'stderr.txt')}" >&2\n${exit}\n`);
   chmodSync(join(dir, 'osascript'), 0o755);
   const path = process.env.PATH, running = process.env.DIA_ASSUME_RUNNING;
   process.env.PATH = `${dir}:${path}`; process.env.DIA_ASSUME_RUNNING = '1';
   t.after(() => { process.env.PATH = path; if (running === undefined) delete process.env.DIA_ASSUME_RUNNING; else process.env.DIA_ASSUME_RUNNING = running; });
+  return () => readFileSync(join(dir, 'args.txt'), 'utf8').split('\n');
 }
+
+// Every other success test injects run, so only this one covers the default runner.
+test('closeDiaWindow runs its script as JavaScript by default and reads the answer', async t => {
+  const args = standInOsascript(t, '', 'exit 0', { stdout: '{"confirmedAbsent":true}\n' });
+  assert.deepEqual(await closeDiaWindow('100'), { windowId: '100', closed: true, confirmedAbsent: true });
+  assert.deepEqual(args().slice(0, 3), ['-l', 'JavaScript', '-e']);
+});
 
 test('wrapped JXA inventory failure message carries no protocol markers and keeps bulk metadata', async t => {
   standInOsascript(t, identityStderr);
