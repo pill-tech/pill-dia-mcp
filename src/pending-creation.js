@@ -11,7 +11,7 @@ const same = (a, b) => a && b && a.seed === b.seed && a.pid === b.pid && a.creat
 // Losing a seed is not permission to close a page. Only an empty singleton,
 // with every baseline tab still in place and no competing claim, is disposable.
 export async function recoverPendingCreation(entry, { readInventory, readRegistry, getBrowserTargets,
-  registerWindow, registerPendingWindow, unregisterWindow, closeDiaWindow, closeTarget, getWindowForTarget }) {
+  registerWindow, registerPendingWindow, unregisterWindow, recordClosed = () => {}, closeDiaWindow, closeTarget, getWindowForTarget }) {
   const current = () => readRegistry().find(row => row.pending && row.seed === entry.seed);
   const releaseClaim = windowId => {
     const owner = readRegistry().find(row => !row.pending && row.windowId === windowId);
@@ -84,6 +84,8 @@ export async function recoverPendingCreation(entry, { readInventory, readRegistr
     const remaining = (await withinCall(readInventory({ retry: true }))).inventory;
     assertOwner();
     if (remaining.some(row => row.id === window.id)) throw new Error('Agent window cleanup not confirmed; no retry was started');
+    // Before its claim goes: an older snapshot may still list the window.
+    recordClosed({ ...owner, windowId: window.id });
     registerPendingWindow(entry.seed, { ...entry, state: 'closed', reason: 'empty_seed_gone_closed' });
     return { state: 'closed', reason: 'empty_seed_gone_closed' };
   } catch (error) {

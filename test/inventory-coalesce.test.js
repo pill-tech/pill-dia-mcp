@@ -772,6 +772,26 @@ test('five bridges on a hung Dia each report its timeout before their tool deadl
   assert.equal(reads, 10, 'one read and one retry each');
 });
 
+// The clock is the test's own, so these run at the real durations.
+for (const [name, { seconds, left, reads }] of Object.entries({
+  'two slow failures leave no room for a third read': { seconds: [24, 24, 24], left: 70, reads: 2 },
+  'two shorter ones do': { seconds: [15, 15, 15], left: 70, reads: 3 },
+  'quick failures keep every try late in a call': { seconds: [1, 1, 1], left: 10, reads: 3 },
+  'one slow failure late in a call is not tried again': { seconds: [24, 24, 24], left: 50, reads: 1 },
+  'a call without a deadline keeps every try': { seconds: [24, 24, 24], left: null, reads: 3 }
+})) test(`identity_changed retries stop when a read as slow would pass the deadline: ${name}`, async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const logs = [], errors = []; let count = 0;
+  const read = createInventoryReader({ file: null, hotMs: 0, log: row => logs.push(row), wait: async ms => t.mock.timers.tick(ms), read: async () => {
+    t.mock.timers.tick(seconds[count++] * 1000);
+    errors.push(new Error('Dia scripting: bulk_failed:identity_changed')); throw errors.at(-1);
+  } });
+  const deadlineAt = left === null ? undefined : Date.now() + left * 1000;
+  await inventoryCall.run({ deadlineAt }, () => assert.rejects(read({ retry: true }), error => error === errors[0]));
+  assert.equal(count, reads); if (deadlineAt) assert.ok(Date.now() < deadlineAt, 'it answers before the deadline');
+  assert.deepEqual(logs.map(row => [row.event, row.recovered, row.recovery]), [...Array(reads - 1).fill(['script_error', false, 'retry']), ['script_error', false, undefined]], 'each failure is logged once');
+});
+
 for (const failure of ['exits 75', 'exits 1', 'returns null']) test(`a waiting read guard whose helper ${failure} neither stops nor crashes the reader`, async t => {
   const f = peers(t), helper = join(f.file, '..', 'helper.sh'); let calls = 0;
   fs.writeFileSync(helper, `#!/bin/sh\nexit ${failure === 'exits 1' ? 1 : 75}\n`, { mode: 0o755 });

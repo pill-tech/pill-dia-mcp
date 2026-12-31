@@ -173,7 +173,11 @@ export async function recreateTab(args, { targets, inventory, readRegistry, clas
           result.closedOld = props.closedOld = true;
           for (const [tabId, binding] of bindings) if (binding.targetId === old.targetId) bindings.delete(tabId);
           if (await liveSibling(remaining)) return;
-          result.closedOldWindow = props.closedOldWindow = await closeEmptyWindow(entry, old);
+          const window = await closeEmptyWindow(entry, old);
+          result.closedOldWindow = props.closedOldWindow = window.closed === true;
+          // Dia still lists it (confirmedAbsent: false), and a close request is on record.
+          if (window.deferred) Object.assign(result, { oldWindowCloseDeferred: true,
+            hint: 'Dia was told to close the old window but still lists it; a later sweep will confirm or close it' });
         }));
         props.outcome = 'replaced';
       } catch (error) {

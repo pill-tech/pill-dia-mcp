@@ -863,7 +863,8 @@ ${JXA_WINDOW_BY_ID}
 ${JXA_WINDOW_ORDER}
 ${prelude}
 const targetWindowId = ${quoteAppleScriptString(windowId)};
-let windowIndex = 0, tabActive = null, windowUnconfirmed = false;
+// null: not read. Only a target window that is gone reads as 0 (jxaReadFocusTarget).
+let windowIndex = null, tabActive = null, windowUnconfirmed = false;
 const target = diaWindowById(targetWindowId, null);
 const found = target ? ${findTarget} : null;
 if (found) {
@@ -879,6 +880,10 @@ JSON.stringify({ windowIndex, tabActive });
 export const FOCUS_VERIFY_TIMEOUT_MS = 1_500;
 export const FOCUS_VERIFY_INTERVAL_MS = 50;
 export const FOCUS_RETRY_AFTER_POLLS = 2;
+// A retry that itself used up that timeout (open can take 2 s) still gets this long to
+// land, and at least this many polls.
+export const FOCUS_RETRY_GRACE_MS = 300;
+export const FOCUS_RETRY_MIN_POLLS = 2;
 const focusSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // Dia's own report cannot tell whether Dia is in front of other apps, so ask
@@ -898,31 +903,41 @@ const focusSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 // the focus script could not anchor by id while Dia was not already frontmost
 // (native.windowUnconfirmed): it skipped the positional read, and with no id
 // there is nothing to recheck.
-export async function verifyDiaFocus(native, { kind = "tab", frontmost = frontmostApp, activate = activateDiaApp, recheck = null, sleep = focusSleep, now = Date.now,
+// onRetry(outcome), when given, learns for the log how the activation retry went, once
+// polling has ended: "open", "fallback" (AppKit's request, which macOS may ignore),
+// "not_running" (nothing was sent) or "none" (no retry was made).
+export async function verifyDiaFocus(native, { kind = "tab", frontmost = frontmostApp, activate = activateDiaApp, recheck = null, onRetry, sleep = focusSleep, now = Date.now,
   timeoutMs = FOCUS_VERIFY_TIMEOUT_MS, intervalMs = FOCUS_VERIFY_INTERVAL_MS } = {}) {
   const read = async () => {
     if (!frontmost) return null;
     try { return await withinCall(frontmost()); } catch (_) { throwIfCancelled(); return null; }
   };
   const diaPid = Number.isSafeInteger(native?.diaPid) && native.diaPid > 0 ? native.diaPid : null;
-  const start = now(), deadline = start + timeoutMs;
-  let front = await read(), retried = false, polls = 0;
+  const start = now();
+  let deadline = start + timeoutMs, minPolls = 0;
+  let front = await read(), retry = "none", polls = 0;
   while (frontmost && !isDiaApp(front)) {
-    if (now() >= deadline) break;
+    if (now() >= deadline && polls >= minPolls) break;
     // macOS activates apps asynchronously, so Dia usually comes forward within a
     // poll or two. Only then pay for one more activation (a subprocess).
     // Under load a single frontmost read can outlast those polls (the JXA
     // fallback takes ~275 ms), so the same wait measured in time also counts.
     const waited = polls >= FOCUS_RETRY_AFTER_POLLS || now() - start >= FOCUS_RETRY_AFTER_POLLS * intervalMs;
-    if (!retried && waited && diaPid !== null && activate) {
-      retried = true;
-      try { await withinCall(activate(diaPid)); } catch (_) { throwIfCancelled(); }
+    if (retry === "none" && waited && diaPid !== null && activate) {
+      let sent = null;
+      try { sent = await withinCall(activate(diaPid)); } catch (_) { throwIfCancelled(); }
+      retry = sent?.skipped === "not_running" ? "not_running" : sent?.method === "open" ? "open" : "fallback";
+      if (retry !== "not_running") {
+        deadline = Math.max(deadline, now() + FOCUS_RETRY_GRACE_MS);
+        minPolls = polls + FOCUS_RETRY_MIN_POLLS;
+      }
     }
     await withinCall(sleep(intervalMs));
     throwIfCancelled();
     front = await read();
     polls++;
   }
+  onRetry?.(retry);
   let state = native;
   const nativeIndex = Number.isInteger(native?.windowIndex) ? native.windowIndex : null;
   // polls > 0: Dia came forward only after the focus script read the window order.
@@ -937,13 +952,16 @@ export async function verifyDiaFocus(native, { kind = "tab", frontmost = frontmo
     try { again = await withinCall(recheck()); } catch (_) { throwIfCancelled(); }
     // A window known by id whose order cannot be read again, or a recheck that
     // failed, is not confirmed in front when the focus script's read may be stale.
-    // A recheck made only for the tab keeps that script's trusted window order. An
-    // unreadable active tab never replaces the state already read: null counts as
-    // active below, and would report a tab known to be inactive as focused.
+    // A recheck made only for the tab keeps that script's trusted window order, and
+    // confirms the tab only together with an order it could read: else the tab stays
+    // inactive, as already read. An unreadable active tab never replaces that state
+    // either: null counts as active below, and would report a tab known to be
+    // inactive as focused.
     const unreadIndex = windowStale ? 0 : nativeIndex;
+    const orderRead = Number.isInteger(again?.windowIndex);
     state = again && typeof again === "object"
-      ? { ...native, windowIndex: Number.isInteger(again.windowIndex) ? again.windowIndex : unreadIndex,
-        tabActive: typeof again.tabActive === "boolean" ? again.tabActive : native?.tabActive }
+      ? { ...native, windowIndex: orderRead ? again.windowIndex : unreadIndex,
+        tabActive: typeof again.tabActive === "boolean" && (orderRead || windowStale) ? again.tabActive : native?.tabActive }
       : { ...native, windowIndex: unreadIndex };
     front = await read();
   }
@@ -1163,7 +1181,7 @@ ${JXA_TAB_IN_WINDOW}
 `;
 }
 
-export async function focusDiaTab(tabId, { run = runJxa, frontmost, activate, sleep, now, verifyTimeoutMs } = {}) {
+export async function focusDiaTab(tabId, { run = runJxa, frontmost, activate, onRetry, sleep, now, verifyTimeoutMs } = {}) {
   const source = `
 const Dia = Application(${quoteAppleScriptString(DIA_BUNDLE_ID)});
 ${diaTabLookupJxa(quoteAppleScriptString(tabId))}
@@ -1182,7 +1200,7 @@ JSON.stringify({ tabId: wanted, profile: profileName, windowId, windowIndex, tab
   const recheck = typeof native?.windowId === "string" ? () => changesInventory(() => run(jxaRecheckFocus(native.windowId, {
     prelude: `${JXA_TAB_IN_WINDOW}\nconst wanted = ${quoteAppleScriptString(String(native.tabId))};`,
     findTarget: "diaTabIn(target, wanted)", refocus: "found.tab.focus();", tabCheck: JXA_TAB_ACTIVE_CHECK }), `refocus tab ${tabId}`, "refocus")) : null;
-  const verified = await verifyDiaFocus(native, { kind: "tab", ...focusVerifier(run, { frontmost, activate }), recheck, sleep, now, timeoutMs: verifyTimeoutMs });
+  const verified = await verifyDiaFocus(native, { kind: "tab", ...focusVerifier(run, { frontmost, activate }), recheck, onRetry, sleep, now, timeoutMs: verifyTimeoutMs });
   return { tabId: native.tabId, profile: native.profile, ...verified };
 }
 

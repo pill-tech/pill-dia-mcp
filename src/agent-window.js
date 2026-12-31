@@ -15,7 +15,7 @@ import { recoverPendingCreation, pendingRecoveryHint } from './pending-creation.
 import { FAILED_RESTORE_MARK_TTL_MS } from './focus-intent.js';
 
 export function createAgentWindowFactory({ readInventory, readRegistry, sweepAgentWindows,
-  closeDiaWindow, createWindowTarget, closeTarget, getBrowserTargets, registerWindow, registerPendingWindow, unregisterPendingWindow, unregisterWindow = () => {}, requestWindowClose = () => null, resolvePendingWindows, getWindowForTarget, markUnrestored = () => () => {}, observeTargets = async () => ({ events: [], stop() {} }), findSeedWindows, wait = delay, attempts = Infinity, pollTimeoutMs = 15_000, seedLookupMs = 2000, now = () => performance.now() }) {
+  closeDiaWindow, createWindowTarget, closeTarget, getBrowserTargets, registerWindow, registerPendingWindow, unregisterPendingWindow, unregisterWindow = () => {}, requestWindowClose = () => null, recordClosed = () => {}, resolvePendingWindows, getWindowForTarget, markUnrestored = () => () => {}, observeTargets = async () => ({ events: [], stop() {} }), findSeedWindows, wait = delay, attempts = Infinity, pollTimeoutMs = 15_000, seedLookupMs = 2000, now = () => performance.now() }) {
   const timedWrite = fn => (...args) => windowPhase('registryWrite', () => fn(...args));
   registerWindow = timedWrite(registerWindow);
   registerPendingWindow = timedWrite(registerPendingWindow);
@@ -26,7 +26,7 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
     if (result) markWindowSweepChanged();
     return result;
   };
-  const recover = entry => recoverPendingCreation(entry, { readInventory, readRegistry, getBrowserTargets, registerWindow: registerRecovered, registerPendingWindow, unregisterWindow, closeDiaWindow, closeTarget, getWindowForTarget });
+  const recover = entry => recoverPendingCreation(entry, { readInventory, readRegistry, getBrowserTargets, registerWindow: registerRecovered, registerPendingWindow, unregisterWindow, recordClosed, closeDiaWindow, closeTarget, getWindowForTarget });
   // The seed is normally closed right after creation, so its CDP window ID must
   // be read while it is live. The create succeeds without it, so this lookup
   // never starts a Dia restart and never waits out the caller's own deadline.
@@ -186,6 +186,9 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
         cleanup: async identity => {
           if (creation.resource.recoveryManaged) throw new Error('Pending recovery owns cleanup; no duplicate close was sent');
           if (creation.resource.borrowed || preserveRecovery()) throw new Error("Recovered agent window preserved");
+          // The closed-window record goes first: an older snapshot may still list the
+          // window, and with no record of it would show it as the user's.
+          const forgetClosed = () => { recordClosed({ ...pending, windowId: identity.windowId }); unregisterWindow(identity.windowId); };
           // A cleanup request can stall until this process exits. Record recovery
           // identity before sending it, rather than waiting for a rejection.
           registerPendingWindow(seed, { ...pending, seedTargetId: identity.seedTargetId });
@@ -213,7 +216,7 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
                   const kept = readRegistry().find(entry => !entry.pending && entry.windowId === identity.windowId);
                   if (kept) requestWindowClose(kept);
                   identity.ownership = "close requested; Dia still lists the window";
-                } else unregisterWindow(identity.windowId);
+                } else forgetClosed();
                 unregisterPendingWindow(seed); return;
               }
               catch (error) { if (creation.resource.profileTabStarted) throw error; }
@@ -227,7 +230,7 @@ export function createAgentWindowFactory({ readInventory, readRegistry, sweepAge
                 registerWindow(identity.windowId, { ...pending, seed, seedTargetId: identity.seedTargetId, recoveredFromPending: true });
                 throw new Error("Seed closed but agent window still contains tabs; ownership retained");
               }
-              unregisterWindow(identity.windowId);
+              forgetClosed();
             } else if (remaining.some(window => !inventory.some(original => original.id === window.id))) {
               throw new Error("Seed closed but a new window remains; pending ownership retained");
             }

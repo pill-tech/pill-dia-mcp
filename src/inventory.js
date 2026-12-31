@@ -26,8 +26,11 @@ const IDENTITY_RETRY_MS = [100, 200];
 const TIMEOUT_RETRY_MS = [2000];
 // How long all reads of one call together may queue behind other bridges' reads. With it
 // a read and its retry (20 + 25 + 2 + 25 s) still end well inside the 90 s deadlines, so a
-// hung Dia is reported as its own timeout, never as the tool's.
+// hung Dia is reported as its own timeout, never as the tool's. A changed identity may be
+// read a third time, which this does not cover: see roomForRead.
 const READ_GUARD_WAIT_MS = 20_000;
+// Room kept for a read's own time: its retry's pause and some headroom.
+const READ_HEADROOM = 1.15;
 
 export const isCachedInventory = state => Boolean(state.inventoryStale || state.inventoryShared || state.inventoryReused);
 // A fresh native read made earlier in the same tool call, safe to map instead of reading again.
@@ -182,12 +185,17 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
     const queueForRead = async signal => {
       guardWait.leftMs ??= guardWaitMs;
       // 15% of each read's deadline covers the retry's pause and leaves headroom.
-      const spareMs = (call?.deadlineAt ?? Infinity) - Date.now() - readsLeft * nativeTimeoutMs * 1.15;
+      const spareMs = (call?.deadlineAt ?? Infinity) - Date.now() - readsLeft * nativeTimeoutMs * READ_HEADROOM;
       const began = performance.now();
       try {
         return await acquireInventoryReadGuard(file, readGuardFile, { signal, now, waitMs: Math.floor(Math.min(guardWait.leftMs, spareMs)), acquire: acquireGuard });
       } finally { guardWait.leftMs -= performance.now() - began; }
     };
+    // Whether another read as slow as the slowest that failed still ends before this
+    // call's deadline. A quick failure shows that Dia answers quickly, so only slow ones
+    // give up their next try, and the call then reports Dia's own error in time.
+    const roomForRead = (failed, pauseMs) =>
+      (call?.deadlineAt ?? Infinity) - Date.now() >= pauseMs + Math.max(...failed.map(row => row.durationMs)) * READ_HEADROOM;
     const fresh = async (flight = null, timing = { started: now() }) => {
       throwIfCancelled();
       const requested = now(), guard = readGuardFile ? await queueForRead(inventoryCall.getStore()?.signal) : { waited: false, release() {} };
@@ -299,7 +307,9 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
         // after it stale, and never moves lastFailed back past a newer failure.
         if (isScriptError(error) && !(lastFailed?.at > timing.started)) lastFailed = { at: timing.started, timeout: isScriptTimeout(error) };
         // What this call has already waited for, so it need not also wait for a window read.
+        // A changed identity is an answer: Dia is no longer silent.
         if (call && isScriptTimeout(error)) call.fullTimeoutAt = now();
+        else if (call && isBulkIdentityChanged(error)) call.fullTimeoutAt = undefined;
         // Not lastFresh: a read that just succeeded sets that only once its snapshot is saved.
         if (isScriptTimeout(error) && !(lastGood?.readAt > timing.started || lastAnswerAt > timing.started)) {
           lastTimeoutAt = now();
@@ -346,6 +356,7 @@ export function createInventoryReader({ read = getDiaInventory, now = Date.now, 
       let latest = first;
       for (const pauseMs of pauses) {
         if (latest !== first && !isBulkIdentityChanged(latest.error)) break;
+        if (isBulkIdentityChanged(latest.error) && !roomForRead(failed, pauseMs)) break;
         readsLeft = 1;
         try { await withinCall(wait(pauseMs)); latest = await attempt(); }
         catch (error) {

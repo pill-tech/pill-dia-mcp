@@ -115,6 +115,7 @@ const TAB_AGE_SOURCES = new Set(['agent_window', 'new_window']);
 const LONG_LIVED_MEMORY_REASONS = new Set(['frame_pid_mapping_missing', 'frame_window_mapping_missing', 'shared_renderer', 'renderer_identity_unavailable',
   'process_snapshot_unavailable', 'targets_changed', 'trace_byte_cap', 'trace_busy', 'trace_failed']);
 const FOCUS_OUTCOMES = ['focused', 'appFrontmost', 'windowFrontmost', 'tabActive'];
+const FOCUS_RETRIES = new Set(['open', 'fallback', 'not_running', 'none']);
 export function safeLine(input, now = new Date(), { stamp = true } = {}) {
   if (!EVENT_NAMES.has(input.name) || !components.has(input.component) || !['event', 'perf', 'error'].includes(input.kind)) return null;
   const line = { ts: now.toISOString(), tool: 'dia', component: input.component, kind: input.kind, name: input.name };
@@ -266,6 +267,7 @@ export function safeLine(input, now = new Date(), { stamp = true } = {}) {
   }
   if (input.name === 'tab.focus') {
     for (const key of FOCUS_OUTCOMES) if (typeof input.props?.[key] === 'boolean') props[key] = input.props[key];
+    if (FOCUS_RETRIES.has(input.props?.retry)) props.retry = input.props.retry;
     const bundleId = input.props?.frontmostBundleId;
     if (bundleId === null || (typeof bundleId === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(bundleId))) props.frontmostBundleId = bundleId;
   }

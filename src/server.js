@@ -500,7 +500,8 @@ loggedServer.tool("dia_tab_focus", "Focus a Dia tab (in any window, including ag
   await touchNative(tabId, inventory);
   const profiles = new Set(inventory.flatMap(window => window.profiles).filter(profile => profile.tabs.some(tab => tab.id === tabId)).map(profile => profile.name));
   if (profiles.size === 1) setLogProfile([...profiles][0]);
-  return observed("tabs", "tab.focus", () => focusOnPurpose(inventory.find(window => window.profiles.some(profile => profile.tabs.some(tab => tab.id === tabId)))?.id, () => focusDiaTab(tabId)), { ids: { tabId } }); }, "dia_tab_focus"));
+  const props = {}; // Logged only: how the activation retry went, also when the focus then fails.
+  return observed("tabs", "tab.focus", () => focusOnPurpose(inventory.find(window => window.profiles.some(profile => profile.tabs.some(tab => tab.id === tabId)))?.id, () => focusDiaTab(tabId, { onRetry: retry => { props.retry = retry; } })), { ids: { tabId }, props }); }, "dia_tab_focus"));
 
 loggedServer.tool("dia_tab_execute", "Execute JavaScript through Dia's supported AppleScript tab API. Prefer dia_evaluate for background CDP execution when the tab maps cleanly.", { tabId: z.string().min(1), javascript: z.string(), acknowledgeNavigation: acknowledgementParam }, async ({ tabId, javascript, acknowledgeNavigation }) => safely(async () => {
   const prepared = await prepareNativeTab(tabId);
@@ -639,7 +640,7 @@ async function keepFocus(fn) {
 }
 
 const createAgentWindow = createAgentWindowFactory({ readInventory, readRegistry, sweepAgentWindows: options => inventoryCall.getStore()?.tool === "dia_tab_recreate" ? Promise.resolve({ closed: [], changed: false, complete: true }) : sweeper.prepareCreate({ inventory: options.windows }),
-  closeDiaWindow, createWindowTarget, closeTarget, getBrowserTargets, getWindowForTarget, resolvePendingWindows, registerWindow, registerPendingWindow, unregisterPendingWindow, unregisterWindow, requestWindowClose,
+  closeDiaWindow, createWindowTarget, closeTarget, getBrowserTargets, getWindowForTarget, resolvePendingWindows, registerWindow, registerPendingWindow, unregisterPendingWindow, unregisterWindow, requestWindowClose, recordClosed,
   markUnrestored: focusRestore.mark, findSeedWindows, observeTargets: cdp.observeWindowTargets || (cdp.createWindowTarget ? undefined : cdpDefaults.observeWindowTargets) });
 
 // Records a tab this call just created in an agent window. The create itself proves
@@ -1000,7 +1001,7 @@ async function closeAgentWindow({ windowId, force = false, acknowledgeNavigation
       throwIfCancelled();
       if (latestTarget) await withinCall(closeTargetViaBrowser(latestTarget.targetId));
     }
-    const recovered = await recoverPendingCreation(current, { readInventory, readRegistry, getBrowserTargets, registerWindow, registerPendingWindow, unregisterWindow, closeDiaWindow, closeTarget: closeTargetViaBrowser, getWindowForTarget });
+    const recovered = await recoverPendingCreation(current, { readInventory, readRegistry, getBrowserTargets, registerWindow, registerPendingWindow, unregisterWindow, recordClosed, closeDiaWindow, closeTarget: closeTargetViaBrowser, getWindowForTarget });
     if (recovered.state === 'pending') throw new Error(`Pending recovery incomplete (${recovered.reason}); no new window was opened`);
     return { recordId: windowId, ...recovered, nextCreateReady: true };
   }
@@ -1227,7 +1228,7 @@ loggedServer.tool("dia_tab_recreate", "Explicitly replace a hung or unwakeable s
     const probe = await withinCall(callTarget(target, 'Runtime.evaluate', { expression: '1', returnByValue: true }));
     if (probe.exceptionDetails || probe.result?.value !== 1) throw new Error('Replacement did not answer');
   },
-  closeEmptyWindow: async (entry, old) => (await closeAgentWindow({ windowId: entry.windowId, emptyAfter: { entry, old } })).closed === true
+  closeEmptyWindow: (entry, old) => closeAgentWindow({ windowId: entry.windowId, emptyAfter: { entry, old } })
 }), 'dia_tab_recreate'));
 
 function assertOwnTarget(state, tabId) {

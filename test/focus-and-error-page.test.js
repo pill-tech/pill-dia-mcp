@@ -14,7 +14,7 @@ const guardedExecFile = mock.fn(forbidNative);
 guardedExecFile[promisify.custom] = forbidNative;
 childProcess.execFile = guardedExecFile;
 syncBuiltinESMExports();
-const { activateDiaApp, closeDiaTab, executeDiaJavascript, focusDiaTab, focusDiaProfile, verifyDiaFocus, OPEN_ACTIVATE_TIMEOUT_MS, FOCUS_VERIFY_TIMEOUT_MS, FOCUS_RETRY_AFTER_POLLS, FOCUS_RAISE_ATTEMPTS } = await import("../src/dia.js");
+const { activateDiaApp, closeDiaTab, executeDiaJavascript, focusDiaTab, focusDiaProfile, verifyDiaFocus, OPEN_ACTIVATE_TIMEOUT_MS, FOCUS_VERIFY_TIMEOUT_MS, FOCUS_RETRY_AFTER_POLLS, FOCUS_RETRY_GRACE_MS, FOCUS_RAISE_ATTEMPTS } = await import("../src/dia.js");
 const { inventoryCall } = await import("../src/inventory-context.js");
 const { SCRIPT_STEPS } = await import("../src/osascript-metadata.js");
 const { createBridge } = await import("../src/server.js");
@@ -106,6 +106,44 @@ test("verifyDiaFocus: slow frontmost reads still get the activation retry once t
   const c3 = clock(), late = mock.fn(async () => {});
   await verifyDiaFocus({ windowIndex: 1, diaPid: 4242 }, { frontmost: async () => { c3.sleep(FOCUS_VERIFY_TIMEOUT_MS + 100); c3.sleeps.pop(); return CHROME; }, activate: late, ...c3 });
   assert.equal(late.mock.callCount(), 0);
+});
+
+test("verifyDiaFocus: an activation retry that used up the timeout still gets its polls", async () => {
+  const native = { windowId: "w1", windowIndex: 1, tabActive: true, diaPid: 4242 };
+  // open takes 2 s, then macOS another 270 ms to switch apps.
+  const slow = async (landsAfter, outcome = { activated: true, method: "open" }, readMs = 0) => {
+    const c = clock(); let sentAt = null, after = 0;
+    const activate = mock.fn(async () => { await c.sleep(2_000); c.sleeps.pop(); sentAt = c.now(); return outcome; });
+    const frontmost = async () => { if (sentAt !== null) after++; const app = sentAt !== null && c.now() - sentAt >= landsAfter ? DIA : CHROME; if (readMs) { await c.sleep(readMs); c.sleeps.pop(); } return app; };
+    const result = await verifyDiaFocus(native, { frontmost, activate, ...c });
+    assert.equal(activate.mock.callCount(), 1); return { result, after, waited: c.now() - sentAt };
+  };
+  assert.equal((await slow(270)).result.focused, true);
+  // Bounded when Dia never comes forward.
+  const never = await slow(Infinity); assert.equal(never.result.focused, false); assert.equal(never.waited, FOCUS_RETRY_GRACE_MS);
+  // Reads slower than the grace period still get a second one.
+  const reads = await slow(300, undefined, 275); assert.equal(reads.result.focused, true); assert.equal(reads.after, 2);
+  // Nothing was sent to a Dia that is gone, so nothing is waited for.
+  assert.equal((await slow(Infinity, { activated: false, skipped: "not_running" })).after, 1);
+});
+
+test("verifyDiaFocus reports how the activation retry went, once", async () => {
+  const native = { windowId: "w1", windowIndex: 1, tabActive: true, diaPid: 4242, diaWasFrontmost: true };
+  const retries = async (activate, apps = [CHROME], state = native, options = {}) => { const seen = []; await verifyDiaFocus(state, { frontmost: fronts(...apps).frontmost, activate, onRetry: retry => seen.push(retry), ...clock(), ...options }); return seen; };
+  const through = options => pid => activateDiaApp(pid, { execute: async () => ({}), alive: () => true, ...options });
+  assert.deepEqual(await retries(through()), ["open"]);
+  assert.deepEqual(await retries(through({ alive: () => false })), ["not_running"]);
+  for (const fallback of [async () => ({ activated: true }), async () => ({ activated: false }), async () => { throw new Error("AppKit failed"); }]) {
+    assert.deepEqual(await retries(through({ execute: async () => { throw new Error("open failed"); }, fallback })), ["fallback"]);
+  }
+  assert.deepEqual(await retries(through(), [DIA]), ["none"]); assert.deepEqual(await retries(through(), [CHROME, DIA]), ["none"]);
+  assert.deepEqual(await retries(through(), [CHROME], { ...native, diaPid: null }), ["none"]);
+  assert.deepEqual(await retries(null), ["none"]);
+  // A focus cancelled during the retry does not know how it went.
+  const controller = new AbortController(), seen = [];
+  await assert.rejects(inventoryCall.run({ signal: controller.signal }, () => verifyDiaFocus(native, { frontmost: fronts(CHROME).frontmost, onRetry: retry => seen.push(retry), ...clock(),
+    activate: async () => { controller.abort(new Error("cancelled")); return new Promise(() => {}); } })), /cancelled/);
+  assert.deepEqual(seen, []);
 });
 
 test("verifyDiaFocus: an activation retry that lands 650 ms later is still seen before the deadline", async () => {
@@ -226,17 +264,17 @@ function workspace(bundleId) {
 // declare const Dia.
 // frontmostBefore: the bundle id NSWorkspace reports as frontmost before the
 // focus script activates Dia; null makes that read fail.
-function jxaFixture({ objc = true, activateFn = true, windowIndex = 2, activeTabAfterFocus = true, focusTakes = () => activeTabAfterFocus, activeTabReadable = () => true, indexReadable = true, frontmostBefore = DIA.bundleId } = {}) {
+function jxaFixture({ objc = true, activateFn = true, windowIndex = 2, activeTabAfterFocus = true, focusTakes = () => activeTabAfterFocus, activeTabReadable = () => true, indexReadable = () => true, listed = () => true, frontmostBefore = DIA.bundleId } = {}) {
   const calls = [];
   let index = windowIndex, active = "t1";
   const tabs = ["t1", "t2"].map(id => ({ id: () => id, focus: () => { calls.push(["focus", id]); if (focusTakes()) active = id; } }));
   const profile = { name: () => "Alpha", tabs: () => tabs, focus: () => calls.push(["profileFocus"]) };
   const window = { id: () => "win-1", profiles: () => [profile], activeTab: () => { if (!activeTabReadable()) throw Object.assign(new Error("AppleEvent timed out."), { errorNumber: -1712 }); return tabs.find(tab => tab.id() === active); } };
   Object.defineProperty(window, "index", {
-    get: () => Object.assign(() => { if (!indexReadable) throw new Error("Can't get index."); return index; }, {}),
+    get: () => Object.assign(() => { if (!indexReadable()) throw new Error("Can't get index."); return index; }, {}),
     set: value => { calls.push(["index", value]); index = value; }
   });
-  const windows = Object.assign(() => [window], { profiles: { tabs: { id: () => [[tabs.map(tab => tab.id())]] } }, 0: window });
+  const windows = Object.assign(() => listed() ? [window] : [], { profiles: { tabs: { id: () => [[tabs.map(tab => tab.id())]] } }, 0: window });
   windows[0].profiles[0] = profile;
   const Dia = { windows };
   if (activateFn) Dia.activate = () => calls.push(["activate"]);
@@ -464,7 +502,7 @@ test("the post-activation raise is bounded and honest when the target never come
 });
 
 test("the post-activation raise leaves a window whose order cannot be read alone", async () => {
-  const j = jxaFixture({ indexReadable: false });
+  const j = jxaFixture({ indexReadable: () => false });
   const result = await focusDiaTab("t2", { run: j.run, frontmost: fronts(DIA).frontmost, ...clock() });
   assert.deepEqual(j.calls.filter(call => call[0] === "focus"), [["focus", "t2"]], "no blind re-focus");
   assert.equal(result.appFrontmost, true);
@@ -589,7 +627,7 @@ test("verifyDiaFocus: an inactive tab in an already-front window is rechecked, a
   assert.equal(recovered.result.warning, undefined);
   // Still inactive, unreadable, or a recheck that failed: not focused. The window
   // order was already trusted, so the tab is what the answer blames.
-  const answers = [{ windowIndex: 1, tabActive: false }, { windowIndex: 1, tabActive: null }, { windowIndex: 1, tabActive: undefined }, { windowIndex: null, tabActive: null }, null, new Error("osascript failed")];
+  const answers = [{ windowIndex: 1, tabActive: false }, { windowIndex: 1, tabActive: null }, { windowIndex: 1, tabActive: undefined }, { windowIndex: null, tabActive: null }, { windowIndex: null, tabActive: true }, null, new Error("osascript failed")];
   for (const answer of answers) {
     const { result, calls } = await verify(answer), what = answer instanceof Error ? "throws" : JSON.stringify(answer);
     assert.equal(calls, 1, what); assert.equal(result.windowFrontmost, true, what); assert.equal(result.tabActive, false, what); assert.equal(result.focused, false, what);
@@ -644,6 +682,21 @@ test("focusDiaTab stays not focused when the recheck cannot read the active tab 
   assert.deepEqual(answers.map(({ windowIndex, tabActive }) => ({ windowIndex, tabActive })), [{ windowIndex: 1, tabActive: false }, { windowIndex: 1, tabActive: null }]);
   assert.equal(result.windowFrontmost, true); assert.equal(result.tabActive, false); assert.equal(result.focused, false);
   assert.match(result.warning, /this tab did not become the active tab/);
+});
+
+test("a tab-only recheck blames the window only when it closed, not when its order cannot be read", async () => {
+  for (const [name, options, answer, windowFrontmost, warning] of [
+    ["unreadable order", second => ({ indexReadable: () => !second() }), { windowIndex: null, tabActive: false }, true, /this tab did not become the active tab/],
+    ["closed window", second => ({ listed: () => !second() }), { windowIndex: 0, tabActive: false }, false, /this window did not become its front window/]
+  ]) {
+    let scripts = 0; const answers = [];
+    const j = jxaFixture({ windowIndex: 1, activeTabAfterFocus: false, ...options(() => scripts >= 2) });
+    const run = async source => { scripts++; const value = await j.run(source); answers.push(value); return value; };
+    const result = await focusDiaTab("t2", { run, frontmost: fronts(DIA).frontmost, ...clock() });
+    assert.equal(scripts, 2, name); assert.deepEqual(answers[1], answer, name);
+    assert.equal(result.windowFrontmost, windowFrontmost, name); assert.equal(result.tabActive, false, name); assert.equal(result.focused, false, name);
+    assert.match(result.warning, warning, name);
+  }
 });
 
 test("an activation retry through open -b that brings the user's window forward is followed by a re-raise of the target", async () => {

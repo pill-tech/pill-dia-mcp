@@ -24,7 +24,7 @@ function fixture({ owner = 'this_session', failNew = false, keepOpen = false, cl
     create: async args => { created.push(args); pages = [...pages, { ...old, targetId: newId }]; return { tabId: 'def0', targetId: newId, windowId: '5678', keepOpen: args.keepOpen }; },
     check: async replacement => { methods.push('Runtime.evaluate:new'); assert.equal(replacement.targetId, newId); if (failNew) throw new Error('page never answered'); },
     closeTarget: async id => { closed.push(id); if (closeFails) return { success: false }; pages = pages.filter(page => page.targetId !== id); return { success: true }; },
-    closeEmptyWindow: async current => { assert.equal(current, entry); return true; }
+    closeEmptyWindow: async current => { assert.equal(current, entry); return { closed: true }; }
   };
   return { deps, methods, logs, created, closed, bindings, registry, navigateOld: url => { pages=pages.map(page=>page.targetId===oldId?{...page,url}:page); },
     run: args => logContext.run({ write: line => logs.push(safeLine(line)) }, () => recreateTab({ targetId: oldId, ...args }, deps)) };
@@ -278,6 +278,18 @@ for (const stall of ['inventory', 'closeTarget', 'closeEmptyWindow']) test(`clea
   assert.deepEqual(destroyed, [], 'a later deadline never destroys it');
 });
 
+for (const [name, answer, deferred] of [
+  ['still listed, with a close request', { closed: false, closeRequested: true, deferred: true, reason: 'window_still_listed' }, true],
+  ['still listed, with no record of the request', { closed: false, reason: 'window_still_listed' }, false],
+  ['not empty', { closed: false }, false]
+]) test(`an old window ${name} ${deferred ? 'is said to close in a later sweep' : 'carries no such note'}`, async () => {
+  const f = fixture(); f.deps.closeEmptyWindow = async () => answer; const result = await f.run();
+  assert.deepEqual([result.closedOld, result.closedOldWindow, result.cleanupFailed], [true, false, undefined]);
+  assert.equal(result.oldWindowCloseDeferred, deferred ? true : undefined);
+  if (deferred) assert.match(result.hint, /still lists it; a later sweep will confirm or close it/); else assert.equal(result.hint, undefined);
+  assert.equal(f.logs.find(line => line.name === 'tab.recreate').props.closedOldWindow, false);
+});
+
 test('no time left for the cleanup keeps the old tab and still returns the replacement', async () => {
   for (const options of [{ deadlineAt: Date.now() - 1, toolTimeoutMs: 90_000 }, { deadlineAt: Date.now() + 4000, toolTimeoutMs: 90_000 }]) {
     const f = fixture(), result = await inCall(f, options);
@@ -294,7 +306,7 @@ for (const [name, url, windowId, expected] of [['a live sibling', 'https://sibli
   f.deps.targets = async () => [...await targets(), sibling]; f.deps.inventory = async () => { reads++; return inventory(); };
   f.deps.getWindowForTarget = async id => ({ windowId: id === oldId ? 1 : windowId });
   f.deps.bindings.set('sibling-tab', { targetId: sibling.targetId, windowId: '1234' });
-  f.deps.closeEmptyWindow = async () => { asked++; return true; };
+  f.deps.closeEmptyWindow = async () => { asked++; return { closed: true }; };
   const result = await f.run();
   assert.equal(result.closedOld, true); assert.equal(result.closedOldWindow, expected); assert.equal(asked, expected ? 1 : 0); assert.equal(reads, 2);
   assert.equal(f.logs.find(line => line.name === 'tab.recreate').props.outcome, 'replaced');

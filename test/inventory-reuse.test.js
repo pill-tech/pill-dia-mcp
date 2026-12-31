@@ -193,6 +193,21 @@ for (const shared of [false, true]) test(`an older read that finishes last does 
   assert.equal((await again).inventory.length, 3);
 });
 
+test("an older read that finishes last stays out of the stale fallback also after another process's snapshot replaced the newer one", async t => {
+  const { file, replies, clock, read, timeout } = ordered(t, { shared: true });
+  const older = read(); markInventoryChanged(); const newer = read();
+  replies[1].resolve(windows(1)); await newer;
+  fs.writeFileSync(file, JSON.stringify({ ...inventorySnapshot(windows(3), 6000, 5000), pid: 1 }), { mode: 0o600 });
+  clock.now = 7000;
+  assert.equal(read.staleSnapshot().source, 'shared_file', 'the other process\'s snapshot was loaded');
+  replies[0].resolve(windows(2)); assert.equal((await older).inventory.length, 2);
+  assert.equal(loadInventorySnapshot(file).inventory.length, 3);
+  clock.now = 8000;
+  const failed = read({ allowStale: true }); replies[2].reject(timeout());
+  const { inventory, inventoryStale, inventoryAgeMs } = await failed;
+  assert.deepEqual({ inventory, inventoryStale, inventoryAgeMs }, { inventory: windows(3), inventoryStale: true, inventoryAgeMs: 2000 });
+});
+
 test('an older read that finishes during a timed-out one still shows that Dia answers', async t => {
   const { replies, clock, read, timeout } = ordered(t);
   const older = read(); markInventoryChanged(); const newer = read();

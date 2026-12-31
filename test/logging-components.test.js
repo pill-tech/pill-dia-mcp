@@ -236,9 +236,25 @@ test('tab.focus logs whether the focus took and the front app bundle id, never n
   const odd = await focus({ focused: 'SECRET', appFrontmost: 1, windowFrontmost: null });
   for (const key of ['focused', 'appFrontmost', 'windowFrontmost', 'tabActive']) assert.equal(key in odd, false, key);
   assert.equal('frontmostBundleId' in (await focus(undefined) || {}), false);
+  // How the activation retry went is one of four fixed values.
+  const retried = (retry, name = 'tab.focus') => safeLine({ component: 'tabs', name, kind: 'perf', ok: true, props: { retry } }).props?.retry;
+  for (const retry of ['open', 'fallback', 'not_running', 'none']) assert.equal(retried(retry), retry);
+  for (const retry of ['OPEN', 'SECRET', true, null, undefined]) assert.equal(retried(retry), undefined, String(retry));
   // Only tab.focus carries these fields.
+  assert.equal(retried('open', 'tab.close'), undefined);
   const other = safeLine({ component: 'tabs', name: 'tab.close', kind: 'perf', ok: true, props: { ...taken, frontmostBundleId: 'com.google.Chrome' } });
   for (const key of [...Object.keys(taken), 'frontmostBundleId']) assert.equal(key in (other.props || {}), false, key);
+});
+test('dia_tab_focus logs its activation retry, also when the focus then fails, and never returns it', async () => {
+  for (const fails of [false, true]) for (const retry of ['open', undefined]) {
+    const rows = [], handlers = new Map();
+    createBridge({ logger: row => rows.push(safeLine(row)), server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) }, readInventory: async () => ({ inventory: native() }),
+      windows: { readRegistry: () => [], resolvePendingWindows: async () => ({ registry: [], targets: [] }) },
+      dia: { focusDiaTab: async (tabId, { onRetry }) => { if (retry) onRetry(retry); if (fails) throw new Error('recheck failed'); return { tabId, focused: false }; } } });
+    const result = await handlers.get('dia_tab_focus')({ tabId: '101' });
+    assert.equal(Boolean(result.isError), fails, result.content[0].text); assert.doesNotMatch(result.content[0].text, /retry/);
+    const { props = {} } = rows.find(row => row.name === 'tab.focus'); assert.equal(props.retry, retry);
+  }
 });
 test('90 second default deadline is recorded even when handler is abandoned; sink failure preserves reply', async t => {
   const handlers=new Map();

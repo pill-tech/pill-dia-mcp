@@ -111,7 +111,7 @@ async function recreateWithTransport(t, boundary, change) {
       return { targetId: newId, tabId: 'def0', windowId: '5678', keepOpen: false };
     },
     check: async () => {}, closeTarget: (id, options) => closeTargetViaBrowser(id, { ...options, waitForDestroyed: true }),
-    closeEmptyWindow: async () => false
+    closeEmptyWindow: async () => ({ closed: false })
   })));
   return { result, methods, pages, oldId, newId };
 }

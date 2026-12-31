@@ -289,6 +289,14 @@ for (const known of [true, false]) test(`a call whose own full read timed out do
   f.events.length = 0; assert.equal((await f.evaluate()).isError, false); assert.deepEqual(f.events, ['one agent'], 'but the next call does');
 });
 
+test('a full read that timed out and then failed with a changed identity still lets the call read the window', async t => {
+  const f = fixture(t); await f.expire(); let reads = 0;
+  f.onFull = () => { f.fullError = ++reads === 1 ? timeoutError() : new Error('Dia scripting: bulk_failed:identity_changed'); };
+  const result = await f.call('dia_tab_execute', { javascript: '1+1' });
+  assert.deepEqual(f.events, ['full', 'full', 'one agent']);
+  assert.equal(result.isError, false); assert.equal(result.inventory, undefined, 'fresh evidence, no stale note'); assert.equal(f.executed, 1);
+});
+
 test('the cooldown outlasts the full read that follows a timed-out refresh', async t => {
   const f = fixture(t), all = f.inventory; f.inventory = [native('user', ['u1'])]; await f.expire(); f.inventory = all;
   f.oneError = f.fullError = timeoutError(); f.onRead = () => f.age(10_000); f.onFull = () => f.age(25_000);
@@ -397,6 +405,19 @@ test("a call's own full timeout skips the window read until something newer answ
   const f = store(), refresh = call => inventoryCall.run(call, () => f.snapshots.refresh('agent'));
   assert.deepEqual(await refresh({ fullTimeoutAt: 1000 }), { timeout: true, cooldown: true, durationMs: 0 }); assert.equal(f.reads, 0);
   await refresh({}); assert.equal(f.reads, 1); f.full = { inventory: [], readAt: 1001 }; await refresh({ fullTimeoutAt: 1000 }); assert.equal(f.reads, 2);
+});
+
+test('a full timeout whose retry fails with a changed identity no longer counts as silence', async () => {
+  for (const [name, failures, silent] of [['timeout, then identity', ['timeout', 'identity'], false], ['timeout twice', ['timeout', 'timeout'], true], ['identity, then timeout', ['identity', 'timeout'], true]]) {
+    const f = store(), call = {}, left = [...failures];
+    const read = createInventoryReader({ hotMs: 0, file: null, now: () => f.at, log() {}, wait: async () => {}, read: async () => {
+      throw left.shift() === 'timeout' ? timeoutError() : new Error('Dia scripting: bulk_failed:identity_changed'); } });
+    await inventoryCall.run(call, async () => {
+      await assert.rejects(read({ retry: true })); assert.equal(left.length, 0, name);
+      assert.equal(Boolean((await f.snapshots.refresh('agent')).cooldown), silent, name);
+    });
+    assert.equal(f.reads, silent ? 0 : 1, name);
+  }
 });
 
 test('only a full timeout of the same call extends the cooldown, and only while Dia stays silent', async () => {

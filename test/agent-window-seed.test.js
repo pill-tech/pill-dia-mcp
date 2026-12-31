@@ -1329,6 +1329,53 @@ test('a window whose cleanup failed after creation keeps its anchor', async t =>
   assert.equal(agentEntry(f).recoveredFromPending, true); assert.equal(agentEntry(f).cdpWindowId, 2);
 });
 
+// What a snapshot from before the close would still show of a window.
+const fromOlderSnapshot = (f, id, closed) => windows.classifyWindows([page(id, 'about:blank')], f.registry.readRegistry(), { closedWindows: closed.active() })[0].owner;
+for (const [name, closeDiaWindow, recorded] of [
+  ['closes the window', undefined, true],
+  ['closes the window by its seed after the native close failed', async () => { throw Error('native close failed'); }, true],
+  ['leaves the window listed', async id => ({ windowId: id, closed: true, confirmedAbsent: false }), false],
+  ['fails', async () => { throw Error('native close failed'); }, false]
+]) test(`a failed create whose cleanup ${name} ${recorded ? 'records it as closed first' : 'records nothing'}`, async t => {
+  const f = fixture(t, { nativeUrl: 'seed' }), closed = windows.createClosedWindows(), order = [];
+  const created = await quietly({ ...f.deps, ...(closeDiaWindow ? { closeDiaWindow } : {}), ...(name === 'fails' ? { closeTarget: async () => ({ success: false }) } : {}),
+    recordClosed: entry => { order.push(`record ${entry.windowId}`); closed.record(entry); },
+    unregisterWindow: id => { order.push(`unregister ${id}`); f.registry.unregisterWindow(id); } });
+  if (name === 'fails') await assert.rejects(created.creation.close()); else await created.creation.close();
+  assert.deepEqual(order, recorded ? ['record agent', 'unregister agent'] : []);
+  assert.equal(fromOlderSnapshot(f, 'agent', closed), 'this_session'); assert.equal(Boolean(agentEntry(f)), !recorded);
+});
+
+for (const closeFails of [false, true]) test(`pending recovery ${closeFails ? 'that cannot confirm the close records nothing' : 'records the empty window it closed'}`, async t => {
+  const f = goneFixture(t, { closeFails }), closed = windows.createClosedWindows();
+  const running = quietly({ ...f.deps, recordClosed: entry => closed.record(entry) });
+  if (closeFails) await assert.rejects(running, /cleanup not confirmed/); else await running;
+  assert.deepEqual([...closed.active().keys()], closeFails ? [] : ['agent-1']);
+  if (!closeFails) assert.equal(fromOlderSnapshot(f, 'agent-1', closed), 'this_session');
+});
+
+for (const path of ['failed create', 'pending recovery']) test(`the bridge never shows a window closed by ${path} as the user's`, async t => {
+  const f = fixture(t, { nativeUrl: 'seed' }), handlers = new Map(), id = path === 'failed create' ? 'agent' : 'empty';
+  const bridge = createBridge({ sweepOptions: isolatedSweep(), lifecycleOptions: isolatedLifecycle(), logger: () => {},
+    server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) }, windows: f.registry, readInventory: f.readInventory,
+    dia: { frontmostApp: async () => null, closeDiaWindow: async window => { await f.deps.closeDiaWindow(window); f.inventory = f.inventory.filter(row => row.id !== window); } },
+    cdp: { getBrowserTargets: f.targets, getWindowForTarget: f.deps.getWindowForTarget, createWindowTarget: f.deps.createWindowTarget, closeTarget: f.deps.closeTarget, closeTargetViaBrowser: f.deps.closeTarget },
+    tabs: { createMappedTab: async () => { throw Error('no profile tab'); } } });
+  t.after(() => bridge.stopSweeps());
+  if (path === 'failed create') assert.match((await handlers.get('dia_window_create')({ profileName: 'Alpha', url: 'about:blank' })).content[0].text, /no profile tab; agent window closed/);
+  else {
+    f.inventory.push({ id, profiles: [{ name: 'Alpha', tabs: [] }] });
+    f.registry.registerPendingWindow('about:blank#dia-agent-window-recovery-call', { profileName: 'Alpha', seedTargetId: 'dead-target', beforeWindowIds: ['owner'],
+      beforeTabIds: ['owner-tab'], beforeTabsByWindow: [{ id: 'owner', tabIds: ['owner-tab'] }], beforeTargetIds: ['owner-target'] });
+    assert.equal(JSON.parse((await handlers.get('dia_window_close')({ windowId: 'pending-recovery-call', force: false })).content[0].text).state, 'closed');
+  }
+  assert.ok(f.closed.includes(id)); assert.equal(f.registry.readRegistry().length, 0);
+  // Listed first, as an older snapshot would still have it.
+  f.seed = null; f.inventory = [page(id, 'about:blank'), page('owner', 'https://owner.test/')];
+  const listed = JSON.parse((await handlers.get('dia_windows')({ detail: 'full' })).content[0].text);
+  assert.equal(listed.windows.find(row => row.id === id).owner, 'this_session'); assert.equal(listed.mainWindowId, 'owner');
+});
+
 const scriptlessClose = async (f, created) => {
   await created.closeSeed(); f.closed.length = 0;
   f.extraTargets = [{ type: 'page', targetId: 'own', url: 'https://own.test/' }, { type: 'page', targetId: 'foreign', url: 'https://foreign.test/' }];
