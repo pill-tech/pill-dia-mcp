@@ -1671,8 +1671,10 @@ async function queueCapture(targetId, timeoutMs, run) {
 function sendCapture(socket, target, params, timeoutMs, track) {
   const method = 'Page.captureScreenshot', dialog = openDialog(target.targetId);
   if (dialog) throw modalDialogError(dialog, method, { sent: false });
+  socket.setMaxListeners?.(0); // the frames of a page are masked at the same time, each command with its own listeners
   return captureMasked({
     timeoutMs,
+    beyondViewport: Boolean(params?.captureBeyondViewport || params?.clip),
     send: (name, args, { always = false, sessionId, timeoutMs: ms }) => {
       const send = () => cdpCall(socket, name, args, ms, { closeOnAbort: false, diagnoseFailure: !always && !sessionId, sessionId });
       return always ? inventoryCall.run({ ...inventoryCall.getStore(), signal: undefined }, send) : send();
@@ -1686,7 +1688,8 @@ function sendCapture(socket, target, params, timeoutMs, track) {
       socket.addEventListener('message', receive);
       return () => socket.removeEventListener('message', receive);
     },
-    onDetach: () => noteTargetDetach(target.targetId)
+    onDetach: () => noteTargetDetach(target.targetId),
+    onUnclean: () => pooledSockets.delete(socket) // closed after this call, never lent to another
   }, () => cdpCall(socket, method, params, timeoutMs, { closeOnAbort: false, track }));
 }
 

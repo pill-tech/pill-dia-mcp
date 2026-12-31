@@ -5,11 +5,14 @@ import { SCREENSHOT_FIELD } from './redact.js';
 // covered in the page for as long as it takes. Checkout providers draw them as plain text inputs, mostly in iframes of
 // another origin. Each such iframe is a DevTools target of its own, reached through a child session on the capture's
 // own connection: a second connection would clear emulation when it left (see trackVolatile in cdp.js).
-// A field that cannot be covered is never captured: its iframe is hidden, or the capture fails.
+// A field that cannot be covered, or whose cover is not known to have been drawn, is never captured: its iframe is
+// hidden, or the capture fails.
 const WORLD = 'pill-screenshot-mask';
 const MAX_CHILD_SESSIONS = 16, MAX_DEPTH = 3;
 const CHILD_STEP_MS = 1500, CHILD_BUDGET_MS = 6000, CLEAR_STEP_MS = 2000;
-const PAINT_MS = 250;
+// How long a document may take to draw its cover. A busy one draws only between its tasks.
+const PAINT_MS = 4000, CHILD_PAINT_MS = 2500;
+const MAX_CAPTURES = 3;
 // The page takes the mask off by itself if this process dies or loses the tab first. Longer than any capture may run.
 const RESTORE_MS = 120_000;
 // Hidden, these would look like a checkout with no card form, so the caller is told instead.
@@ -21,11 +24,11 @@ export function isPaymentHost(url) {
 
 // Runs in the page, in an isolated world, from its own source text: it can use nothing outside itself. It answers with
 // counts only, as a field's value must never leave the page.
-export function fieldMask(action, { token, fieldNames, hideNested = false, restoreMs, paintMs }) {
+export function fieldMask(action, { token, fieldNames, hideNested = false, restoreMs, paintMs, whetherShown = false, beyondViewport = false }) {
   const MASKED = 'data-pill-screenshot-masked', OPAQUE = 'data-pill-screenshot-masked-opaque', HIDDEN = 'data-pill-screenshot-hidden';
   const masks = globalThis.__pillScreenshotMasks ||= new Map();
   // Repeated ids that no element has: more specific than a page's own !important rule.
-  const strong = ':not(#pill_#pill_#pill_)';
+  const strong = `:not(${`#pill_${token}`.repeat(3)})`;
   const clear = '-webkit-text-fill-color: transparent !important; text-shadow: none !important;';
   // A page's transition would fade the digits out while they are captured.
   const css = `[${MASKED}="1"]${strong} { -webkit-text-security: disc !important; text-security: disc !important; transition: none !important; }
@@ -33,6 +36,7 @@ export function fieldMask(action, { token, fieldNames, hideNested = false, resto
 [${OPAQUE}="1"]${strong}::selection { color: transparent !important; ${clear} }
 [${HIDDEN}="1"]${strong} { visibility: hidden !important; transition: none !important; }`;
 
+  const FIELDS = 'input, textarea, select', FRAMES = 'iframe, frame, object, embed, fencedframe';
   const NO_TEXT = new Set(['hidden', 'button', 'submit', 'reset', 'image', 'checkbox', 'radio', 'file', 'range', 'color']);
   const DISCS = new Set(['text', 'search', 'tel', 'url', 'email', 'password', 'number']);
   const AUTOCOMPLETE = new Set(['cc-number', 'cc-csc', 'cc-exp', 'cc-exp-month', 'cc-exp-year', 'current-password', 'new-password']);
@@ -41,7 +45,7 @@ export function fieldMask(action, { token, fieldNames, hideNested = false, resto
   const isNamed = text => {
     if (!text) return false;
     const cut = text.slice(0, 200);
-    return names.test(cut) || names.test(cut.replace(/([a-z0-9])([A-Z])/g, '$1_$2')); // creditCardNumber
+    return names.test(cut) || names.test(cut.replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2').replace(/([a-z0-9])([A-Z])/g, '$1_$2')); // CVVCode, creditCardNumber
   };
   const luhn = digits => {
     let sum = 0;
@@ -67,6 +71,7 @@ export function fieldMask(action, { token, fieldNames, hideNested = false, resto
     || (field.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/).some(part => AUTOCOMPLETE.has(part))
     || ATTRIBUTES.some(name => isNamed(field.getAttribute(name)))
     || [...field.labels || []].some(label => isNamed(label.textContent.trim()))
+    || (field.getAttribute('aria-labelledby') || '').split(/\s+/).some(id => id && isNamed(field.getRootNode().getElementById?.(id)?.textContent.trim()))
     || (field.localName !== 'select' && holdsCard(field.value));
 
   const rootsOf = (root, found = []) => {
@@ -74,11 +79,13 @@ export function fieldMask(action, { token, fieldNames, hideNested = false, resto
     for (const element of root.querySelectorAll('*')) if (element.shadowRoot instanceof ShadowRoot) rootsOf(element.shadowRoot, found);
     return found;
   };
-  const sensitiveFields = root => [...root.querySelectorAll('input, textarea, select')].filter(field => !NO_TEXT.has(field.type) && isSensitive(field));
+  const sensitiveFields = root => [...root.querySelectorAll(FIELDS)].filter(field => !NO_TEXT.has(field.type) && isSensitive(field));
   const isCovered = field => {
     const style = getComputedStyle(field);
     return (style.webkitTextSecurity === 'disc' && (field.localName === 'textarea' || (field.localName === 'input' && DISCS.has(field.type))))
-      || (field.hasAttribute(OPAQUE) && style.webkitTextFillColor === 'rgba(0, 0, 0, 0)');
+      // An inline !important style still wins over the rules above.
+      || (field.hasAttribute(OPAQUE) && style.webkitTextFillColor === 'rgba(0, 0, 0, 0)' && style.textShadow === 'none'
+        && (style.webkitTextStrokeWidth === '0px' || style.webkitTextStrokeColor === 'rgba(0, 0, 0, 0)'));
   };
   const isHidden = frame => getComputedStyle(frame).visibility === 'hidden';
 
@@ -99,7 +106,9 @@ export function fieldMask(action, { token, fieldNames, hideNested = false, resto
     if (!mask) return;
     masks.delete(token);
     clearTimeout(mask.timer);
+    mask.observer.disconnect();
     for (const root of mask.roots) root.adoptedStyleSheets = [...root.adoptedStyleSheets].filter(sheet => sheet !== mask.sheet);
+    if (mask.pulse) document.adoptedStyleSheets = [...document.adoptedStyleSheets].filter(sheet => sheet !== mask.pulse);
     // Another server's capture of the same page may still need them.
     const inUse = root => [...root.adoptedStyleSheets || []].some(sheet => sheet.cssRules[0]?.selectorText?.includes(MASKED));
     for (const element of [...mask.fields, ...mask.frames]) {
@@ -107,31 +116,83 @@ export function fieldMask(action, { token, fieldNames, hideNested = false, resto
     }
   };
 
-  // The second frame starts once the first, which has the mask, was drawn. A page that is not shown draws none until it
-  // is captured. Asking it for one anyway can leave Chromium unable to finish that capture, or the ones after it.
-  const drawn = state => document.visibilityState === 'hidden' ? { ...state, painted: false } : new Promise(resolve => {
-    setTimeout(() => resolve({ ...state, painted: false }), paintMs);
-    requestAnimationFrame(() => requestAnimationFrame(() => resolve({ ...state, painted: true })));
+  // Chromium finishes the capture of a tab in the background only once it draws again after it was asked, which a page
+  // that was just drawn may never do. So a dot is animated meanwhile, too faint to change a pixel of the image. That makes a
+  // capture that never ends much rarer, but does not rule it out. Without any opacity, or in a transparent color, the dot
+  // would not be drawn at all. An !important rule overrides an animation, so the opacity has none, and the dot is taken
+  // out again where a rule of the page's own gives it another.
+  const pulse = () => {
+    const free = ['::after', '::before'].find(name => ['none', 'normal'].includes(getComputedStyle(document.documentElement, name).content));
+    if (!free) return undefined;
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(`@keyframes pill_${token} { from { opacity: 0.0002; } to { opacity: 0.0015; } }
+:root${strong}${free} { all: initial; content: "" !important; display: block !important; visibility: visible !important; position: fixed !important; inset: auto 0 0 auto !important; width: 2px !important; height: 2px !important;
+  background: #000 !important; pointer-events: none !important; z-index: 2147483647 !important; animation: pill_${token} 0.5s linear infinite !important; }`);
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+    if (Number(getComputedStyle(document.documentElement, free).opacity) < 0.002) return sheet;
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets].filter(other => other !== sheet);
+    return undefined;
+  };
+
+  // The second frame starts once the first, which has the mask, was drawn. A page that is not shown draws none. Asking it
+  // for one anyway can leave Chromium unable to finish its capture, or the ones after it, so this waits until it is shown.
+  if (action === 'drawn') return new Promise(resolve => {
+    const start = () => {
+      if (document.visibilityState === 'hidden') return;
+      document.removeEventListener('visibilitychange', start);
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve({ uncovered: 0, painted: true })));
+    };
+    setTimeout(() => { document.removeEventListener('visibilitychange', start); resolve({ uncovered: 0, painted: false }); }, paintMs);
+    document.addEventListener('visibilitychange', start);
+    start();
   });
 
-  if (action === 'hide') return drawn({ covered: 1, uncovered: masks.has(token) && hide(masks.get(token), this) ? 0 : 1 });
+  if (action === 'pulse') {
+    const mask = masks.get(token);
+    if (mask) mask.pulse = pulse();
+    return { uncovered: 0 };
+  }
+
+  if (action === 'hide') {
+    if (!this.isConnected) return { covered: 0, uncovered: 0, shown: false };
+    if (this.ownerDocument !== document) return { wrongDocument: true, uncovered: 0 }; // its own document must hide it
+    const state = { covered: 1, uncovered: masks.has(token) && hide(masks.get(token), this) ? 0 : 1 };
+    if (!whetherShown) return state;
+    // Whether the image would have had it: not when it is scrolled away, or in a closed part of the page.
+    return new Promise(resolve => {
+      const answer = shown => { observer.disconnect(); resolve({ ...state, shown }); };
+      const observer = new IntersectionObserver(entries => answer(entries.at(-1).isIntersecting), beyondViewport ? { rootMargin: '1000000px' } : {});
+      setTimeout(answer, paintMs, true);
+      observer.observe(this);
+    });
+  }
 
   if (action === 'unmask') {
     const mask = masks.get(token);
     if (!mask) return { uncovered: 1 };
     try {
-      // What the page drew, or uncovered, while it was captured.
-      const fields = rootsOf(document).flatMap(sensitiveFields).filter(field => field.value && !(mask.fields.has(field) && isCovered(field)));
-      const frames = [...mask.frames].filter(frame => frame.isConnected && !isHidden(frame));
-      return { uncovered: fields.length + frames.length };
+      // What the page added, drew or uncovered while it was captured, also if it took it out again. A frame put back in
+      // the page loads its document again.
+      mask.note(mask.observer.takeRecords());
+      const roots = rootsOf(document), added = [...mask.added].flatMap(element => [...rootsOf(element), ...element.shadowRoot instanceof ShadowRoot ? rootsOf(element.shadowRoot) : []]);
+      const fields = new Set(roots.flatMap(sensitiveFields).filter(field => field.value && !(mask.fields.has(field) && isCovered(field))));
+      const others = [...mask.added, ...added.flatMap(root => [...root.querySelectorAll(`${FIELDS}, ${FRAMES}`)])];
+      for (const field of others) if (field.matches(FIELDS) && !NO_TEXT.has(field.type) && field.value && !mask.fields.has(field) && isSensitive(field)) fields.add(field);
+      const frames = new Set([...mask.frames].filter(frame => frame.isConnected && !isHidden(frame)));
+      for (const frame of roots.flatMap(root => [...root.querySelectorAll(FRAMES)])) if (!mask.known.has(frame)) frames.add(frame);
+      for (const frame of others) if (frame.matches(FRAMES)) frames.add(frame);
+      return { uncovered: fields.size + frames.size };
     } finally { restore(); }
   }
 
-  const mask = { sheet: new CSSStyleSheet(), roots: new Set(), fields: new Set(), frames: new Set(), timer: setTimeout(restore, restoreMs) };
+  const note = records => { for (const { addedNodes } of records) for (const node of addedNodes) if (node.nodeType === Node.ELEMENT_NODE) mask.added.add(node); };
+  const mask = { sheet: new CSSStyleSheet(), roots: new Set(), fields: new Set(), frames: new Set(), known: new Set(), added: new Set(),
+    note, observer: new MutationObserver(note), timer: setTimeout(restore, restoreMs) };
   mask.sheet.replaceSync(css);
   masks.set(token, mask);
   let uncovered = 0;
   for (const root of rootsOf(document)) {
+    mask.observer.observe(root, { childList: true, subtree: true });
     for (const field of sensitiveFields(root)) {
       cover(mask, root);
       mask.fields.add(field);
@@ -139,11 +200,13 @@ export function fieldMask(action, { token, fieldNames, hideNested = false, resto
       if (!isCovered(field)) field.setAttribute(OPAQUE, '1');
       if (!isCovered(field)) uncovered++;
     }
-    // Those of another origin. A fenced frame is never named to the caller, so it is hidden at any depth.
-    for (const frame of root.querySelectorAll(hideNested ? 'iframe, frame, object, embed, fencedframe' : 'fencedframe')) if (!frame.contentDocument && !hide(mask, frame)) uncovered++;
+    for (const frame of root.querySelectorAll(FRAMES)) {
+      mask.known.add(frame);
+      // Those of another origin. A fenced frame is never named to the caller, so it is hidden at any depth.
+      if ((hideNested || frame.localName === 'fencedframe') && !frame.contentDocument && !hide(mask, frame)) uncovered++;
+    }
   }
-  const covered = mask.fields.size + mask.frames.size;
-  return covered ? drawn({ covered, uncovered }) : { covered, uncovered, painted: true };
+  return { covered: mask.fields.size + mask.frames.size, uncovered, asleep: document.visibilityState === 'hidden' };
 }
 
 // Never quotes the page. Its words must not read as a lost connection either (see isStaleCdpError and errorTag).
@@ -162,138 +225,235 @@ async function settleAll(promises) {
   return settled.map(({ value }) => value);
 }
 
-const framesOf = tree => tree?.frame?.id ? [{ id: tree.frame.id, url: tree.frame.url }, ...(tree.childFrames || []).flatMap(framesOf)] : [];
+const framesOf = (tree, parentId) => tree?.frame?.id
+  ? [{ id: tree.frame.id, loaderId: tree.frame.loaderId, url: tree.frame.url, parentId }, ...(tree.childFrames || []).flatMap(child => framesOf(child, tree.frame.id))] : [];
 
-function createMask({ send, onEvent, timeoutMs }) {
+function createMask({ send, onEvent, timeoutMs, beyondViewport = false }) {
   const token = randomUUID();
   let deadline; // for all iframe sessions together, from when the page itself is covered
-  const top = { id: undefined, depth: 0, frames: [], parent: null, gone: false };
+  let asleep = false, awake = false;
+  // A session's `frames` are the documents its process holds, `hidden` the ids of those its page hides.
+  const top = { id: undefined, depth: 0, frames: [], hidden: new Set(), parent: null, gone: false, out: false };
   const children = new Map();
   const stopEvents = onEvent(({ method, params, sessionId }) => {
     if (method === 'Target.attachedToTarget' && params?.targetInfo?.type === 'iframe') {
       const parent = sessionId ? children.get(sessionId) : top;
       if (!parent || children.has(params.sessionId)) return;
-      const child = { id: params.sessionId, frameId: params.targetInfo.targetId, url: params.targetInfo.url, parent, depth: parent.depth + 1, frames: [], gone: false, hidden: false, started: false };
+      const child = { id: params.sessionId, frameId: params.targetInfo.targetId, url: params.targetInfo.url, parent, depth: parent.depth + 1, frames: [], hidden: new Set(), gone: false, out: false, started: false };
       // Chromium does not answer what it still had to do for a session that ended.
       child.left = new Promise((_, reject) => { child.leave = () => { child.gone = true; reject(unmaskedError('a frame')); }; });
       child.left.catch(() => {});
       children.set(child.id, child);
     } else if (method === 'Target.detachedFromTarget') children.get(params?.sessionId)?.leave();
   });
-
-  const command = (session, method, params, { hiding = false } = {}) => {
-    if (session === top) return send(method, params, { timeoutMs: hiding ? CLEAR_STEP_MS : timeoutMs });
-    const left = hiding ? CHILD_STEP_MS : Math.max(1, Math.min(CHILD_STEP_MS, deadline - performance.now()));
-    return Promise.race([send(method, params, { sessionId: session.id, timeoutMs: left }), session.left]);
+  // In an iframe that is hidden, so nothing in it can be in the image.
+  const isOut = session => session !== null && (session.out || isOut(session.parent));
+  const isFrameOut = (session, id) => {
+    for (let at = id; at; at = session.frames.find(frame => frame.id === at)?.parentId) if (session.hidden.has(at)) return true;
+    return isOut(session);
   };
-  const run = async (session, action, where, options) => {
+
+  const command = (session, method, params, { ms } = {}) => {
+    if (session === top) return send(method, params, { timeoutMs: Math.min(timeoutMs, ms ?? Infinity) });
+    return Promise.race([send(method, params, { sessionId: session.id, timeoutMs: ms ?? Math.max(1, Math.min(CHILD_STEP_MS, deadline - performance.now())) }), session.left]);
+  };
+  const run = async (session, action, where, options, ms) => {
     const reply = await command(session, 'Runtime.callFunctionOn', { functionDeclaration: fieldMask.toString(), ...where,
-      arguments: [{ value: action }, { value: { token, fieldNames: SCREENSHOT_FIELD.source, restoreMs: RESTORE_MS, paintMs: PAINT_MS, ...options } }],
-      returnByValue: true, awaitPromise: true, silent: true }, { hiding: action === 'hide' });
+      arguments: [{ value: action }, { value: { token, fieldNames: SCREENSHOT_FIELD.source, ...options } }],
+      returnByValue: true, awaitPromise: true, silent: true }, { ms });
     const state = reply?.exceptionDetails ? null : reply?.result?.value;
     if (state?.uncovered !== 0) throw unmaskedError('the page');
     return state;
   };
   const attach = (session, autoAttach) => command(session, 'Target.setAutoAttach', { autoAttach, waitForDebuggerOnStart: false, flatten: true, ...(autoAttach ? { filter: [{ type: 'iframe' }] } : {}) });
 
-  async function maskFrame(session, { id }) {
+  async function maskFrame(session, { id, loaderId, url, parentId }) {
     for (let attempt = 0; ; attempt++) {
       try {
         const world = await command(session, 'Page.createIsolatedWorld', { frameId: id, worldName: WORLD, grantUniveralAccess: false });
         const executionContextId = world?.executionContextId;
         if (!Number.isInteger(executionContextId)) throw unmaskedError('the page');
-        const frame = { executionContextId, covered: false };
+        const frame = { id, loaderId, url, parentId, executionContextId, covered: false, undrawn: false };
         session.frames.push(frame); // before it runs: one that is given up on may still have covered fields
-        const state = await run(session, 'mask', { executionContextId }, { hideNested: session.depth === MAX_DEPTH });
+        const state = await run(session, 'mask', { executionContextId }, { restoreMs: RESTORE_MS, hideNested: session.depth === MAX_DEPTH });
         frame.covered = true;
-        return state;
+        frame.undrawn = state.covered > 0;
+        if (session === top && state.asleep) asleep = true;
+        return;
       } catch (error) {
         if (attempt || !isReloaded(error)) throw error; // it loaded another document meanwhile
       }
     }
   }
 
-  // From the document that holds the iframe, which answers when the iframe's own process does not.
-  async function hideFrame(parent, frameId) {
-    const { backendNodeId } = await command(parent, 'DOM.getFrameOwner', { frameId }, { hiding: true });
-    for (const { executionContextId } of parent.frames) {
+  // From the document that holds the iframe, which answers when the iframe's own process does not. Whether it is shown.
+  async function hideFrame(parent, frameId, whetherShown) {
+    const ms = parent === top ? CLEAR_STEP_MS : CHILD_STEP_MS;
+    const { backendNodeId } = await command(parent, 'DOM.getFrameOwner', { frameId }, { ms });
+    for (const frame of parent.frames.filter(({ covered }) => covered)) {
+      const { executionContextId } = frame;
       let object;
-      try { ({ object } = await command(parent, 'DOM.resolveNode', { backendNodeId, executionContextId }, { hiding: true })); }
+      try { ({ object } = await command(parent, 'DOM.resolveNode', { backendNodeId, executionContextId }, { ms })); }
       catch (error) { if (error?.cdpProtocolError) continue; throw error; } // not this document's
-      if (object?.objectId) return run(parent, 'hide', { objectId: object.objectId });
+      if (!object?.objectId) continue;
+      const state = await run(parent, 'hide', { objectId: object.objectId }, { whetherShown, beyondViewport, paintMs: ms / 2 }, ms);
+      if (state.wrongDocument) continue; // Chromium hands a node to any document of the same process
+      parent.hidden.add(frameId);
+      frame.undrawn = true;
+      return state.shown !== false;
     }
     throw unmaskedError('a frame');
   }
   async function hideOrFail(parent, { id, url }, error) {
     if (!isFrameProblem(error)) throw error;
-    if (isPaymentHost(url)) throw unmaskedError(`the payment frame of ${new URL(url).hostname}`, error);
-    try { await hideFrame(parent, id); }
+    const payment = isPaymentHost(url);
+    let shown;
+    if (payment) await wake(); // or its page cannot tell
+    try { shown = await hideFrame(parent, id, payment); }
     catch (failure) {
       if (isGone(failure)) return;
-      throw isFrameProblem(failure) ? unmaskedError('a frame of the page', failure) : failure;
+      if (!isFrameProblem(failure)) throw failure;
+      if (!payment) throw unmaskedError('a frame of the page', failure);
+      shown = true;
     }
+    if (payment && shown) throw unmaskedError(`the payment frame of ${new URL(url).hostname}`, error);
   }
 
   async function maskSession(session) {
     const [main, ...nested] = framesOf((await command(session, 'Page.getFrameTree'))?.frameTree);
     if (!main) throw unmaskedError('the page');
     session.url = main.url || session.url;
+    session.main = main.id;
     const watch = async () => {
       if (session.depth === MAX_DEPTH) return;
       // Off first: Chromium does not name again the iframes a mask that was cut short left attached.
       await settleAll([attach(session, false), attach(session, true)]);
     };
-    const [state] = await settleAll([maskFrame(session, main), watch()]);
-    await settleAll(nested.map(async frame => {
-      try { await maskFrame(session, frame); }
-      catch (error) { if (!isGone(error)) await hideOrFail(session, frame, error); }
-    }));
-    return state;
+    await settleAll([maskFrame(session, main), watch()]);
+    // A document before those in it, as it is the one that can hide them.
+    for (let within = [main.id], left = nested; left.length;) {
+      const next = left.filter(({ parentId }) => within.includes(parentId));
+      left = left.filter(frame => !next.includes(frame));
+      within = next.map(({ id }) => id);
+      await settleAll(next.map(async frame => {
+        if (isFrameOut(session, frame.parentId)) return;
+        try { await maskFrame(session, frame); }
+        catch (error) { if (!isGone(error)) await hideOrFail(session, frame, error); }
+      }));
+    }
   }
 
   let started = 0;
+  async function hideChild(child, error) {
+    if (child.gone || isGone(error)) return;
+    await hideOrFail(child.parent, { id: child.frameId, url: child.url }, error);
+    child.out = true;
+  }
   async function maskChild(child) {
-    if (child.gone) return;
-    if (child.parent.hidden) { child.hidden = true; return; }
+    if (child.gone || isOut(child)) return;
     try {
       if (++started > MAX_CHILD_SESSIONS) throw unmaskedError('a frame');
       await maskSession(child);
-    } catch (error) {
-      if (child.gone || isGone(error)) return;
-      await hideOrFail(child.parent, { id: child.frameId, url: child.url }, error);
-      child.hidden = true;
+    } catch (error) { await hideChild(child, error); }
+  }
+  async function maskChildren() {
+    for (;;) {
+      deadline ??= performance.now() + CHILD_BUDGET_MS;
+      const next = [...children.values()].filter(child => !child.started);
+      if (!next.length) return;
+      next.sort((a, b) => isPaymentHost(b.url) - isPaymentHost(a.url)); // so that ads never use up their sessions
+      await settleAll(next.map(child => { child.started = true; return maskChild(child); }));
     }
+  }
+
+  // A tab in the background draws nothing until it is told that it is in front, which no one sees.
+  async function wake() {
+    if (!asleep || awake) return;
+    awake = true;
+    try { await command(top, 'Emulation.setFocusEmulationEnabled', { enabled: true }); }
+    catch (error) { if (!isFrameProblem(error)) throw error; } // so nothing will be drawn
+  }
+  // Chromium captures what a document drew last, and a busy one may not have drawn since it was covered.
+  async function drawFrame(session, frame) {
+    frame.undrawn = false;
+    const ms = session === top ? PAINT_MS : CHILD_PAINT_MS;
+    try {
+      const { painted } = await run(session, 'drawn', { executionContextId: frame.executionContextId }, { paintMs: Math.min(timeoutMs, ms) }, ms + 500);
+      if (!painted) throw unmaskedError(session === top ? 'the page, which was too busy to draw,' : 'a frame');
+    } catch (error) {
+      if (session.gone || isGone(error) || isReloaded(error)) return; // clear() finds what replaced it
+      if (frame.id !== session.main) await hideOrFail(session, { id: frame.id, url: frame.url }, error);
+      else if (session === top) throw error;
+      else await hideChild(session, error);
+    }
+  }
+
+  // See pulse in fieldMask. Without it the image comes less often, but what comes is as covered.
+  async function keepDrawing() {
+    const { executionContextId } = top.frames.findLast(({ id, covered }) => covered && id === top.main);
+    try { await run(top, 'pulse', { executionContextId }, {}, CLEAR_STEP_MS); }
+    catch (error) { if (!isFrameProblem(error)) throw error; }
+  }
+
+  // Whether each document that may be in the image is one that was covered, and still was.
+  async function verify(always) {
+    const sessions = [top, ...children.values()].filter(session => !session.gone);
+    const ask = async (session, method, params) => {
+      try { return { reply: await Promise.race([send(method, params, { ...always, sessionId: session.id }), ...session === top ? [] : [session.left]]) }; }
+      catch (error) { return { error }; }
+    };
+    const read = await Promise.all(sessions.map(async session => {
+      const answers = session.frames.map(async frame => {
+        const { reply } = await ask(session, 'Runtime.callFunctionOn', { functionDeclaration: fieldMask.toString(), executionContextId: frame.executionContextId,
+          arguments: [{ value: 'unmask' }, { value: { token, fieldNames: SCREENSHOT_FIELD.source } }], returnByValue: true, silent: true });
+        return { frame, kept: frame.covered && reply?.result?.value?.uncovered === 0 };
+      });
+      // One that is hidden was not captured, and may not answer now either.
+      if (isOut(session)) return true;
+      const [tree, ...frames] = await Promise.all([ask(session, 'Page.getFrameTree'),
+        ...answers.filter((_, i) => session.frames[i].covered && !isFrameOut(session, session.frames[i].id))]);
+      if (session.gone) return true; // looked for below
+      const now = session.now = framesOf(tree.reply?.frameTree), out = new Set(session.hidden);
+      for (const { id, parentId } of now) if (out.has(parentId)) out.add(id);
+      return now.length > 0 && now.every(({ id, loaderId }) => out.has(id) || frames.some(({ frame, kept }) => kept && frame.id === id && frame.loaderId === loaderId));
+    }));
+    if (!read.every(Boolean)) return false;
+    // An iframe whose session ended was taken out of the page, or shows another document that must have been covered.
+    const left = [...children.values()].filter(child => child.gone && !child.parent.gone && !isOut(child));
+    const covered = await Promise.all(left.map(async ({ parent, frameId }) => {
+      if (parent.now.some(({ id }) => id === frameId) || [...children.values()].some(child => !child.gone && child.frameId === frameId)) return true;
+      const { error } = await ask(parent, 'DOM.getFrameOwner', { frameId });
+      return error !== undefined && isGone(error);
+    }));
+    return covered.every(Boolean);
   }
 
   return {
     async apply() {
-      try { await maskSession(top); }
-      catch (error) { throw error?.cdpProtocolError === true ? unmaskedError('the page', error) : error; }
-      for (;;) {
-        deadline ??= performance.now() + CHILD_BUDGET_MS;
-        const next = [...children.values()].filter(child => !child.started);
-        if (!next.length) return;
-        next.sort((a, b) => isPaymentHost(b.url) - isPaymentHost(a.url)); // so that ads never use up their sessions
-        await settleAll(next.map(child => { child.started = true; return maskChild(child); }));
-      }
+      try {
+        await maskSession(top);
+        for (;;) {
+          await maskChildren();
+          const undrawn = [top, ...children.values()].filter(session => !session.gone).flatMap(session => session.frames.filter(frame => frame.undrawn && !isFrameOut(session, frame.id)).map(frame => [session, frame]));
+          if (!undrawn.length) break;
+          await wake();
+          await settleAll(undrawn.map(([session, frame]) => drawFrame(session, frame)));
+        }
+        if (asleep) await keepDrawing();
+      } catch (error) { throw error?.cdpProtocolError === true ? unmaskedError('the page', error) : error; }
     },
     // Whether every field stayed covered until now. Runs whatever became of the capture, or of the call it was for.
     async clear() {
-      stopEvents();
       const always = { timeoutMs: CLEAR_STEP_MS, always: true };
-      const uncover = async (session, { executionContextId }) => {
-        try {
-          const reply = await send('Runtime.callFunctionOn', { functionDeclaration: fieldMask.toString(), executionContextId,
-            arguments: [{ value: 'unmask' }, { value: { token, fieldNames: SCREENSHOT_FIELD.source } }], returnByValue: true, silent: true }, { ...always, sessionId: session.id });
-          return reply?.result?.value?.uncovered === 0;
-        } catch (error) { return !isReloaded(error); } // a document that replaced it was not covered
-      };
-      const asked = [top, ...children.values()].filter(session => !session.gone).flatMap(session => session.frames.map(frame => [frame, uncover(session, frame)]));
-      // One that never said it was covered is hidden or was not captured, and may not answer now either.
-      const cleared = await Promise.all(asked.filter(([frame]) => frame.covered).map(([, answer]) => answer));
-      try { await send('Target.setAutoAttach', { autoAttach: false, waitForDebuggerOnStart: false, flatten: true }, always); }
-      catch { /* The next mask, or the end of the connection, detaches them. */ }
-      return { covered: cleared.every(Boolean), attached: children.size > 0 };
+      let covered = false, clean = true;
+      try { covered = await verify(always); } catch { /* Not known to be covered. */ }
+      const undo = async (method, params) => { try { await send(method, params, always); } catch { clean = false; } };
+      if (awake) await undo('Emulation.setFocusEmulationEnabled', { enabled: false });
+      await undo('Target.setAutoAttach', { autoAttach: false, waitForDebuggerOnStart: false, flatten: true });
+      stopEvents();
+      // One that came up to now may have been in the image, and was not covered.
+      if ([...children.values()].some(child => !child.started && !isOut(child))) covered = false;
+      return { covered, clean, attached: children.size > 0 };
     }
   };
 }
@@ -301,9 +461,10 @@ function createMask({ send, onEvent, timeoutMs }) {
 // Runs `capture` with the page's card and password fields covered, and gives its result only if they stayed so.
 // `page.send(method, params, { sessionId, timeoutMs, always })` sends one command on the capture's own connection
 // (`always`: also once the call was cancelled), `page.onEvent(listener)` hands on its events until the function it
-// returns is called, and `page.onDetach()` hears that sessions of its iframes ended.
+// returns is called, `page.beyondViewport` says that the image may hold more than the tab shows, `page.onDetach()` hears
+// that sessions of its iframes ended, and `page.onUnclean()` that the connection was not left as it was.
 export async function captureMasked(page, capture) {
-  for (let attempt = 0; ; attempt++) {
+  for (let attempt = 1; ; attempt++) {
     const mask = createMask(page);
     let result, state;
     try {
@@ -312,8 +473,9 @@ export async function captureMasked(page, capture) {
     } finally {
       state = await mask.clear();
       if (state.attached) page.onDetach?.();
+      if (!state.clean) page.onUnclean?.();
     }
     if (state.covered) return result;
-    if (attempt) throw unmaskedError('the page, which kept changing,');
+    if (attempt === MAX_CAPTURES) throw unmaskedError('the page, which kept changing,');
   }
 }

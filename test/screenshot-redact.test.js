@@ -6,6 +6,7 @@ import { callTarget, closeDownloadSubscriptions, isStaleCdpError, screenshotTarg
 import { fieldMask, isPaymentHost } from '../src/screenshot-redact.js';
 import { SCREENSHOT_FIELD } from '../src/redact.js';
 import { inventoryCall } from '../src/inventory-context.js';
+import { ownerContext } from '../src/session-owner.js';
 import { errorTag } from '../src/toollog.js';
 import { createBridge } from '../src/server.js';
 
@@ -13,12 +14,19 @@ const target = { targetId: 'T1', id: 'T1', type: 'page', url: 'https://shop.test
 const IMAGE = 'iVBORw0KGgo=', SECRET = '4111111111111111';
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-// frames: { id, url, session (of its own when out of process), parent, depth }. `on(request)` may answer in place of the page:
-// { result }, { error }, 'hang' or 'detach'.
+// frames: { id, url, loader, session (of its own when out of process), parent }. `on(request)` may answer in place of the page:
+// { result }, { error } or 'hang'. `add` and `remove` change the page's frames as Chromium reports it.
 function browser(t, { frames = [], on = () => undefined } = {}) {
   const sent = [], sockets = [];
   const all = [{ id: 'MAIN', url: target.url, session: undefined }, ...frames];
   const contexts = new Map(); // execution context -> frame
+  let watcher; // the connection that hears of the page's iframes
+  const attached = child => watcher.emit({ method: 'Target.attachedToTarget', sessionId: child.parentSession, params: { sessionId: child.session, targetInfo: { targetId: child.id, type: 'iframe', url: child.url }, waitingForDebugger: false } });
+  const add = child => { all.push(child); if (child.session && watcher) attached(child); };
+  const remove = child => {
+    all.splice(all.indexOf(child), 1);
+    if (child.session) watcher?.emit({ method: 'Target.detachedFromTarget', sessionId: child.parentSession, params: { sessionId: child.session } });
+  };
   class Socket extends EventTarget {
     readyState = 0;
     constructor(url) { super(); this.url = url; sockets.push(this); queueMicrotask(() => { this.readyState = 1; this.dispatchEvent(new Event('open')); }); }
@@ -31,23 +39,22 @@ function browser(t, { frames = [], on = () => undefined } = {}) {
       sent.push(request);
       const answer = on(request);
       if (answer === 'hang') return;
-      if (answer === 'detach') { this.emit({ method: 'Target.detachedFromTarget', params: { sessionId } }); return; }
       if (answer) return this.emit({ id, sessionId, ...answer });
       const reply = result => this.emit({ id, sessionId, result });
       const own = all.find(frame => (frame.session || frame.id === 'MAIN') && frame.session === sessionId);
+      if (!own) return this.emit({ id, ...protocolError('Session with given id not found.') });
       if (method === 'Page.getFrameTree') {
-        const tree = frame => ({ frame: { id: frame.id, url: frame.url }, childFrames: all.filter(child => child.parent === frame.id && !child.session).map(tree) });
+        const tree = frame => ({ frame: { id: frame.id, url: frame.url, loaderId: frame.loader || 'FIRST' }, childFrames: all.filter(child => child.parent === frame.id && !child.session).map(tree) });
         return reply({ frameTree: tree(own) });
       }
       if (method === 'Target.setAutoAttach') {
-        if (params.autoAttach) for (const child of all.filter(frame => frame.session && frame.parentSession === sessionId)) {
-          this.emit({ method: 'Target.attachedToTarget', sessionId, params: { sessionId: child.session, targetInfo: { targetId: child.id, type: 'iframe', url: child.url }, waitingForDebugger: false } });
-        }
+        if (!sessionId) watcher = params.autoAttach ? this : undefined;
+        if (params.autoAttach) all.filter(frame => frame.session && frame.parentSession === sessionId).forEach(attached);
         return reply({});
       }
       if (method === 'Page.createIsolatedWorld') { const context = contexts.size + 1; contexts.set(context, all.find(frame => frame.id === params.frameId)); return reply({ executionContextId: context }); }
       if (method === 'Runtime.callFunctionOn') return reply({ result: { type: 'object', value: { covered: 1, uncovered: 0, painted: true } } });
-      if (method === 'DOM.getFrameOwner') return reply({ backendNodeId: 5 });
+      if (method === 'DOM.getFrameOwner') return all.some(frame => frame.id === params.frameId) ? reply({ backendNodeId: 5 }) : this.emit({ id, sessionId, ...protocolError('Frame with the given id was not found.') });
       if (method === 'DOM.resolveNode') return reply({ object: { objectId: 'iframe-element' } });
       if (method === 'Page.captureScreenshot') return reply({ data: IMAGE });
       return reply({});
@@ -60,7 +67,7 @@ function browser(t, { frames = [], on = () => undefined } = {}) {
   const actions = action => sent.filter(request => request.action === action).map(({ frame }) => frame);
   const at = predicate => sent.findIndex(predicate);
   const captured = () => sent.filter(({ method }) => method === 'Page.captureScreenshot').length;
-  return { sent, sockets, actions, at, captured };
+  return { sent, sockets, actions, at, captured, add, remove };
 }
 
 const STRIPE = { id: 'CARD', url: 'https://js.stripe.com/v3/elements-inner-card.html', session: 'S-CARD', parentSession: undefined };
@@ -161,8 +168,12 @@ test('a frame that can be neither covered nor hidden fails the capture', async t
 });
 
 test('a frame that is already gone is skipped, whether Chromium answers for it or not', async t => {
-  for (const frame of [AD, STRIPE, LOCAL]) for (const how of frame.session ? ['error', 'detach'] : ['error']) {
-    const f = browser(t, { frames: [frame], on: request => request.method === 'Page.createIsolatedWorld' && request.frame === frame.id ? how === 'detach' ? 'detach' : protocolError('No frame for given id found') : undefined });
+  for (const frame of [AD, STRIPE, LOCAL]) for (const how of frame.session ? ['error', 'hang'] : ['error']) {
+    const f = browser(t, { frames: [frame], on: request => {
+      if (request.method !== 'Page.createIsolatedWorld' || request.frame !== frame.id) return undefined;
+      f.remove(frame);
+      return how === 'hang' ? 'hang' : protocolError('No frame for given id found');
+    } });
     assert.equal(await screenshotTarget(target), IMAGE, `${frame.id} ${how}`);
     assert.deepEqual(f.actions('hide'), []);
     closeDownloadSubscriptions(); t.mock.restoreAll();
@@ -176,14 +187,149 @@ test('a frame that loads another document meanwhile is covered again', async t =
   assert.deepEqual(f.actions('mask').filter(frame => frame === 'CARD').length, 2);
 });
 
-test('an image during which a field was uncovered is never returned: it is taken once more, then refused', async t => {
-  for (const times of [1, 9]) {
-    let seen = 0;
-    const f = browser(t, { on: ({ action }) => action === 'unmask' && seen++ < times ? { result: { result: { value: { uncovered: 1 } } } } : undefined });
-    if (times === 1) assert.equal(await screenshotTarget(target), IMAGE);
-    else await assert.rejects(screenshotTarget(target), /which kept changing/);
-    assert.equal(f.captured(), 2);
-    closeDownloadSubscriptions(); t.mock.restoreAll();
+// What the page answers for one action in one frame, the first `times` times.
+const answers = (action, frame, value, times = Infinity) => request => request.action === action && request.frame === frame && times-- > 0
+  ? typeof value === 'object' && !value.error ? { result: { result: { value } } } : value : undefined;
+const reset = t => { closeDownloadSubscriptions(); t.mock.restoreAll(); };
+
+test('an image that is not known to have stayed covered is never returned: it is taken again, twice, then refused', async t => {
+  const cases = { 'a field was uncovered': { uncovered: 1 }, 'no answer': 'hang', 'an error': protocolError('Internal error'), 'another document': protocolError('Cannot find context with specified id'),
+    'no session, though it was not said to have ended': protocolError('Session with given id not found') };
+  for (const [name, answer] of Object.entries(cases)) for (const frame of ['MAIN', 'CARD']) for (const times of answer === 'hang' ? [1] : [1, 9]) {
+    const f = browser(t, { frames: [STRIPE], on: answers('unmask', frame, answer, times) });
+    if (times === 1) assert.equal(await screenshotTarget(target), IMAGE, name);
+    else await assert.rejects(screenshotTarget(target), /which kept changing/, name);
+    assert.equal(f.captured(), times === 1 ? 2 : 3, `${name} ${frame}`);
+    reset(t);
+  }
+  const f = browser(t, { on: ({ method }) => method === 'Page.getFrameTree' && f.captured() ? protocolError('Internal error') : undefined });
+  await assert.rejects(screenshotTarget(target), /No screenshot was taken/, 'the frames it had are not known');
+});
+
+test('a frame that comes, or shows another document, while the image is taken is covered for the next one, or refused', async t => {
+  const SAME = { ...LOCAL, id: 'LATE' }, SWAPPED = { ...STRIPE, session: 'S-OTHER' };
+  const cases = {
+    'a payment iframe comes': [[], f => f.add(STRIPE), 'CARD'],
+    'a frame of the page comes': [[], f => f.add(SAME), 'LATE'],
+    'an iframe comes in an iframe': [[STRIPE], f => f.add(NESTED), 'NESTED'],
+    'an iframe is swapped for one of another process': [[STRIPE], f => { f.remove(STRIPE); f.add(SWAPPED); }, 'CARD'],
+    'an iframe is now a frame of the page': [[STRIPE], f => { f.remove(STRIPE); f.add({ ...SAME, id: 'CARD' }); }, 'CARD'],
+    'a frame loads another document': [[LOCAL], f => { f.remove(LOCAL); f.add({ ...LOCAL, loader: 'NEXT' }); }, 'LOCAL'],
+    'a frame is put in the place of another': [[LOCAL], f => { f.remove(LOCAL); f.add(SAME); }, 'LATE']
+  };
+  for (const [name, [frames, change, late]] of Object.entries(cases)) {
+    let changed = false;
+    const f = browser(t, { frames, on: ({ method }) => { if (method === 'Page.captureScreenshot' && !changed) { changed = true; change(f); } } });
+    assert.equal(await screenshotTarget(target), IMAGE, name);
+    assert.equal(f.captured(), 2, name);
+    const captures = f.sent.flatMap(({ method }, index) => method === 'Page.captureScreenshot' ? [index] : []);
+    assert.ok(f.sent.some(({ action, frame }, index) => action === 'mask' && frame === late && index > captures[0] && index < captures[1]), `${name}: covered before the second image`);
+    reset(t);
+  }
+  // One that comes anew each time, and one that came and left.
+  for (const leaves of [false, true]) {
+    let n = 0;
+    const f = browser(t, { on: ({ method }) => {
+      if (method !== 'Page.captureScreenshot') return;
+      const next = { ...STRIPE, id: `CARD${++n}`, session: `S${n}` };
+      f.add(next); if (leaves) f.remove(next);
+    } });
+    await assert.rejects(screenshotTarget(target), /which kept changing/);
+    assert.equal(f.captured(), 3);
+    reset(t);
+  }
+});
+
+test('a frame that is only taken out while the image is taken does not spoil it', async t => {
+  for (const frame of [STRIPE, LOCAL]) {
+    const f = browser(t, { frames: [frame], on: ({ method }) => { if (method === 'Page.captureScreenshot') f.remove(frame); } });
+    assert.equal(await screenshotTarget(target), IMAGE);
+    assert.equal(f.captured(), 1);
+    reset(t);
+  }
+});
+
+test('a frame that is not known to have drawn its cover is hidden, and one that may not be hidden fails the capture', async t => {
+  const undrawn = (frame, times) => answers('drawn', frame, { uncovered: 0, painted: false }, times);
+  for (const [frame, answer] of [[AD, undrawn('AD')], [LOCAL, undrawn('LOCAL')], [AD, answers('drawn', 'AD', 'hang')], [AD, answers('drawn', 'AD', protocolError('Internal error'))]]) {
+    const f = browser(t, { frames: [frame], on: answer });
+    assert.equal(await screenshotTarget(target), IMAGE);
+    const hidden = f.at(({ action }) => action === 'hide'), capture = f.at(({ method }) => method === 'Page.captureScreenshot');
+    assert.ok(hidden > 0 && hidden < capture);
+    assert.ok(f.sent.some(({ action, frame }, index) => action === 'drawn' && frame === 'MAIN' && index > hidden && index < capture), 'the page drew itself without it');
+    assert.equal(f.captured(), 1, 'what is hidden need not be covered');
+    reset(t);
+  }
+  let hidden = false;
+  const cases = {
+    'the page': [[], undrawn('MAIN'), /too busy to draw/],
+    'the page, without the iframe': [[AD], request => { hidden ||= request.action === 'hide'; return undrawn('AD')(request) || (hidden && undrawn('MAIN')(request)) || undefined; }, /too busy to draw/],
+    'a payment iframe': [[STRIPE], undrawn('CARD'), /the payment frame of js\.stripe\.com/],
+    'a payment iframe in view': [[STRIPE], request => undrawn('CARD')(request) || answers('hide', 'iframe-element', { uncovered: 0, shown: true })(request), /the payment frame of js\.stripe\.com/]
+  };
+  for (const [name, [frames, on, message]] of Object.entries(cases)) {
+    const f = browser(t, { frames, on });
+    await assert.rejects(screenshotTarget(target), message, name);
+    assert.equal(f.captured(), 0, name);
+    assert.ok(f.actions('unmask').includes('MAIN'), name);
+    reset(t);
+  }
+  // Chromium does not draw an iframe that is scrolled away, and it is not in the image either.
+  const f = browser(t, { frames: [STRIPE], on: request => undrawn('CARD')(request) || answers('hide', 'iframe-element', { uncovered: 0, shown: false })(request) });
+  assert.equal(await callTarget(target, 'Page.captureScreenshot', { captureBeyondViewport: true }).then(({ data }) => data), IMAGE);
+  const [{ params }] = f.sent.filter(({ action }) => action === 'hide');
+  assert.equal(params.arguments[1].value.whetherShown, true); assert.equal(params.arguments[1].value.beyondViewport, true);
+});
+
+test('a page in the background is woken only to draw a cover, and only until its image is taken', async t => {
+  const focus = f => f.sent.flatMap(({ method, params, sessionId }, index) => method === 'Emulation.setFocusEmulationEnabled' ? [[params.enabled, sessionId, index]] : []);
+  const mask = value => answers('mask', 'MAIN', { uncovered: 0, ...value });
+  for (const value of [{ covered: 0, asleep: true }, { covered: 1, asleep: false }]) {
+    const f = browser(t, { on: mask(value) });
+    assert.equal(await screenshotTarget(target), IMAGE);
+    assert.deepEqual(focus(f), [], JSON.stringify(value));
+    assert.deepEqual(f.actions('pulse'), value.asleep ? ['MAIN'] : [], 'kept drawing only in the background');
+    reset(t);
+  }
+  for (const fails of [false, true]) {
+    const f = browser(t, { on: request => request.method === 'Page.captureScreenshot' && fails ? protocolError('Unable to capture screenshot') : mask({ covered: 1, asleep: true })(request) });
+    await screenshotTarget(target).catch(() => {});
+    const [[on, , before], [off, , after], ...more] = focus(f), capture = f.at(({ method }) => method === 'Page.captureScreenshot');
+    assert.deepEqual([on, off, more.length], [true, false, 0]);
+    assert.ok(before < f.at(({ action }) => action === 'drawn') && before < capture && after > capture);
+    assert.ok(after > f.at(({ action }) => action === 'unmask'), 'uncovered while it can still draw');
+    const pulse = f.at(({ action }) => action === 'pulse');
+    assert.ok(pulse > f.sent.findLastIndex(({ action }) => action === 'drawn') && pulse < capture, 'kept drawing from when it was drawn');
+    reset(t);
+  }
+  // It only helps the image to come, so the image is not refused without it.
+  for (const answer of [protocolError('Internal error'), { result: { result: { type: 'object' }, exceptionDetails: { text: SECRET } } }]) {
+    const f = browser(t, { on: request => request.action === 'pulse' ? answer : mask({ covered: 1, asleep: true })(request) });
+    assert.equal(await screenshotTarget(target), IMAGE);
+    assert.equal(f.captured(), 1);
+    reset(t);
+  }
+});
+
+test('an iframe within a frame of the page is hidden by that frame, which is covered before what is in it', async t => {
+  const INNER = { ...LOCAL, id: 'INNER', parent: 'LOCAL' };
+  const f = browser(t, { frames: [INNER, LOCAL, AD], on: request => {
+    if (request.method === 'Page.createIsolatedWorld' && request.frame === 'AD') return protocolError('Could not create isolated world');
+    if (request.method === 'DOM.resolveNode') return { result: { object: { objectId: `iframe-for-${request.params.executionContextId}` } } }; // as Chromium: for any document of the process
+    if (request.action === 'hide') return { result: { result: { value: request.params.objectId === 'iframe-for-2' ? { covered: 1, uncovered: 0 } : { wrongDocument: true, uncovered: 0 } } } };
+  } });
+  assert.equal(await screenshotTarget(target), IMAGE);
+  assert.deepEqual(f.actions('mask').filter(frame => frame !== 'AD'), ['MAIN', 'LOCAL', 'INNER']);
+  assert.equal(f.actions('hide').at(-1), 'iframe-for-2');
+});
+
+test('a connection that could not be left as it was is not used again', async t => {
+  for (const fails of [true, false]) { // the last one stays open for the next call
+    const f = browser(t, { on: ({ method, params }) => fails && method === 'Target.setAutoAttach' && !params.autoAttach && f.captured() ? protocolError('Internal error') : undefined });
+    await ownerContext.run({ sessionId: `mask-${fails}` }, () => screenshotTarget(target));
+    const socket = f.sent.find(({ method }) => method === 'Page.captureScreenshot').socket;
+    assert.equal(socket.readyState, fails ? 3 : 1);
+    reset(t);
   }
 });
 
@@ -206,8 +352,8 @@ test('iframes nested deeper than three processes are hidden by the last one cove
 });
 
 test('the names of card and password fields', () => {
-  const named = text => SCREENSHOT_FIELD.test(text) || SCREENSHOT_FIELD.test(text.replace(/([a-z0-9])([A-Z])/g, '$1_$2'));
-  for (const name of ['cvc', 'cvv2', 'cardCvv', 'creditCardNumber', 'card-number', 'cardnumber', 'cc_number', 'encryptedSecurityCode', 'cardExpiry', 'MM / YY', 'expiration-year',
+  const named = text => SCREENSHOT_FIELD.test(text) || SCREENSHOT_FIELD.test(text.replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2').replace(/([a-z0-9])([A-Z])/g, '$1_$2'));
+  for (const name of ['cvc', 'cvv2', 'cardCvv', 'creditCardNumber', 'card-number', 'cardnumber', 'cc_number', 'encryptedSecurityCode', 'cardExpiry', 'CVVCode', 'CVCField', 'CCExpiry', 'MM / YY', 'expiration-year',
     'verification_value', 'ccv', 'user[password]']) assert.equal(named(name), true, name);
   for (const name of ['email', 'first_name', 'search', 'export', 'experience', 'company', 'discard', 'postal-code']) assert.equal(named(name), false, name);
 });
