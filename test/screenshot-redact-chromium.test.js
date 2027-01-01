@@ -121,6 +121,7 @@ after(async () => {
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const list = async () => (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+const major = async () => Number((await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()).Browser.match(/\/(\d+)/)[1]);
 const iframes = async () => (await list()).filter(({ type }) => type === 'iframe').length;
 // Closed after each test, also one that failed: a busy page would slow down those after it.
 const opened = [];
@@ -718,19 +719,34 @@ test('a payment iframe that cannot be covered gives no PDF, wherever it is in th
 
 // Chromium leaves an empty style attribute where a page takes its own inline style back.
 const STATE = `document.documentElement.outerHTML.replaceAll(' style=""', '') + document.adoptedStyleSheets.length`;
-// The PDFs of a page that differ only in the digits typed into it must be the same, or refused. Gives how they ended.
+// Chromium tells a page that the media changed back only when it next draws it, which may be after the PDF was handed over.
+async function isLeftAs(page, before) {
+  for (let i = 0; i < 100 && await evaluate(page, STATE) !== before; i++) await sleep(100);
+  assert.equal(await evaluate(page, STATE), before, 'nothing is left in the page');
+}
+// The PDFs of a page that differ only in the digits typed into it must be the same, or refused. Gives how they ended, and how
+// often the page counted that it changed something. A page that was refused may not be printed again, so the other digits
+// are then typed into a new one.
 async function pdfsOf(path, script, params, make = pdf) {
-  const page = await open(path), made = [], raws = [];
-  await evaluate(page, `{ ${script} } 1`);
-  const before = await evaluate(page, STATE);
+  const made = [], raws = [];
+  let page, before, changed = 0;
+  const count = async () => { changed += await evaluate(page, 'globalThis.changed || 0'); };
   for (const values of [FIRST, SECOND]) {
+    if (!page || !made[0].startsWith('%PDF')) {
+      if (page) await count();
+      page = await open(path);
+      await evaluate(page, `{ ${script} } 1`);
+      before = await evaluate(page, STATE);
+    }
     await fill(page, values);
     raws.push(await rawPdf(page));
+    await isLeftAs(page, before);
     made.push(await make(page, params).catch(error => error.message));
-    assert.equal(await evaluate(page, STATE), before, 'nothing is left in the page');
+    await isLeftAs(page, before);
   }
+  await count();
   assert.ok(made[0] === made[1], 'other digits, same PDF');
-  return { text: made[0], showsDigits: raws[0] !== raws[1], page };
+  return { text: made[0], showsDigits: raws[0] !== raws[1], page, changed };
 }
 const CHANGES = /^No PDF was made: the card and password fields in the page, whose own script shows, changes or takes them out when it is printed/;
 
@@ -802,13 +818,13 @@ const LATE = {
 };
 for (const [what, [change, back, then = '']] of Object.entries(LATE)) for (const later of [false, true]) for (const path of what.startsWith('the style sheets') ? ['/local', '/list'] : ['/local']) {
   test(`digits are not in a PDF when the page changes its field as it is printed: ${what}${later ? ', added late' : ''}, ${path}`, options, async t => {
-    const { text, showsDigits, page } = await pdfsOf(path, `const field = document.querySelector('input, select'); let marks, copy, text, sheets, media, second;
+    const { text, showsDigits, changed } = await pdfsOf(path, `const field = document.querySelector('input, select'); let marks, copy, text, sheets, media, second;
       const rules = new CSSStyleSheet(); rules.replaceSync('@layer page { .shown, .shown input { -webkit-text-security: none !important; visibility: visible !important; } }'); document.adoptedStyleSheets = [rules];
       const before = () => { media = matchMedia('print'); media.onchange = ({ matches }) => { if (matches) { globalThis.changed = (globalThis.changed || 0) + 1; ${change}; } }; second = matchMedia('print'); second.onchange = ({ matches }) => { if (matches) { ${then}; } }; }, after = () => { ${back}; };
       ${later ? `new MutationObserver(() => { if (field.hasAttribute('data-pill-screenshot-masked')) addEventListener('beforeprint', before); else removeEventListener('beforeprint', before); }).observe(field, { attributes: true });` : `addEventListener('beforeprint', before);`}
       addEventListener('afterprint', () => { if (media) { media.onchange = second.onchange = null; after(); } media = undefined; });`);
     assert.ok(showsDigits, 'the digits are in it without the mask');
-    assert.ok(await evaluate(page, 'globalThis.changed') >= 2, 'it was changed each time');
+    assert.ok(changed >= 2, 'it was changed each time');
     t.diagnostic(text.startsWith('%PDF') ? 'made' : 'refused');
     assert.ok(text.startsWith('%PDF') || CHANGES.test(text), text.slice(0, 200));
   });
@@ -821,12 +837,31 @@ for (const [what, change, back, made] of [
   ['adds another field', `copy = document.createElement('input'); copy.name = 'cvc'; copy.value = field.value; field.after(copy)`, `copy.remove()`, true],
   ['puts its text in its place', `text = document.createTextNode(field.value); field.replaceWith(text)`, `text.replaceWith(field)`, false]
 ]) test(`a page that ${what} in a listener it had before gives ${made ? 'a PDF without the digits' : 'no PDF'}, and is left as it was`, options, async () => {
-  const { text, showsDigits, page } = await pdfsOf('/local', `const field = document.querySelector('input'), media = matchMedia('print'); let copy, text; window.keep = media;
+  const { text, showsDigits, changed } = await pdfsOf('/local', `const field = document.querySelector('input'), media = matchMedia('print'); let copy, text; window.keep = media;
     media.onchange = ({ matches }) => { if (matches) { globalThis.changed = (globalThis.changed || 0) + 1; ${change}; } else { ${back}; } };`);
   assert.ok(showsDigits, 'the digits are in it without the mask');
-  assert.equal(await evaluate(page, 'globalThis.changed >= 4'), true, 'it was changed each time');
+  assert.ok(changed >= 4, 'it was changed each time');
   assert.match(text, made ? /^%PDF/ : CHANGES);
 });
+
+// Chromium never tells a tab in the background that the print is over, so the page keeps the digits as text. Nor do some pages
+// put the field back at all. Then there is no field left to cover, so the page is not printed again until it is loaded anew.
+for (const background of [false, true]) for (const back of ['text.replaceWith(field)', '']) {
+  test(`a page that puts the text of its field in its place gives no PDF however often it is asked, ${background ? 'in the background' : 'in front'}${back ? '' : ', and never puts it back'}`, options, async () => {
+    const script = `{ const field = document.querySelector('input'); let text; window.keep = matchMedia('print');
+      keep.onchange = ({ matches }) => { if (matches) { globalThis.changed = (globalThis.changed || 0) + 1; text = document.createTextNode(field.value); field.replaceWith(text); } else { ${back}; } }; } 1`;
+    const page = await open('/local');
+    if (background) await open('/blank');
+    await evaluate(page, script);
+    await fill(page, FIRST);
+    for (let i = 0; i < 3; i++) await assert.rejects(pdf(page), error => CHANGES.test(error.message), `time ${i + 1}`);
+    assert.equal(await evaluate(page, 'globalThis.changed'), 1, 'it was printed once');
+    await evaluate(page, 'location.reload(); 1');
+    await sleep(1000);
+    await fill(page, FIRST);
+    assert.match(await pdf(page), /^%PDF/, 'made again once it was loaded anew');
+  });
+}
 
 test('a page that changes other things as it is printed still gives its PDF', options, async () => {
   const { text } = await pdfsOf('/print', `const p = document.querySelector('p'), media = matchMedia('print');
@@ -892,29 +927,36 @@ for (const [media, owner] of [['screen', 'the caller'], ['print', 'the caller'],
   ['a moment after it is told of the print', `const space = document.createElement('p'), place = document.createElement('div'); let printing; space.style.height = '9000px'; document.body.append(space, place);
     const picture = () => { place.innerHTML = '<img loading="lazy" src="/picture" width="9" height="9">'; }; picture();
     addEventListener('beforeprint', () => { printing = true; setTimeout(() => { if (printing) swap(); }); }); addEventListener('afterprint', () => { printing = false; text?.replaceWith(field); text = undefined; picture(); });`]
-]) test(`a page that puts the text of its field in its place ${when} gives no PDF with the media type ${media} set by ${owner}`, options, async () => {
+]) test(`a page that puts the text of its field in its place ${when} gives no PDF with the media type ${media} set by ${owner}`, options, async t => {
   const session = `swap-${media}-${owner}`;
   const make = async page => {
     await ownerContext.run({ sessionId: owner === 'the caller' ? session : 'swap-other' }, () => cdp.callTarget(page, 'Emulation.setEmulatedMedia', { media }, undefined, { persistSession: true }));
     return ownerContext.run({ sessionId: session }, () => pdf(page));
   };
-  const { text, showsDigits, page } = await pdfsOf('/local', LISTENER + script, undefined, make);
+  const { text, showsDigits, page, changed } = await pdfsOf('/local', LISTENER + script, undefined, make);
   assert.ok(showsDigits, 'the digits are in it without the mask');
   assert.equal(await evaluate(page, `matchMedia('${media}').matches`), true);
-  assert.ok(await evaluate(page, 'globalThis.changed') >= 2, 'it was changed each time');
+  // Chrome 151 prints without waiting for a picture, a style sheet or an iframe, so no task of the page's runs between the time
+  // it is told of the print and the PDF: not a timer, a message, an animation frame or a resize. Nothing can be changed then.
+  if (when.startsWith('a moment') && !changed && await major() === 151) {
+    assert.match(text, /^%PDF/);
+    t.skip('Chrome 151 runs no task of the page while it is printed, so the page cannot change then');
+    return;
+  }
+  assert.ok(changed >= 2, 'it was changed each time');
   assert.match(text, CHANGES);
 });
 
 for (const media of ['', 'screen']) test(`an event of the page's own does not pass for the end of the print${media && `, with the media type ${media} set`}`, options, async () => {
   await ownerContext.run({ sessionId: `own-event-${media}` }, async () => {
     const show = `globalThis.changed = (globalThis.changed || 0) + 1; dispatchEvent(new Event('afterprint')); field.style.cssText = '-webkit-text-security: none !important; visibility: visible !important';`;
-    const { text, showsDigits, page } = await pdfsOf('/local', `${LISTENER} let print; late(() => { ${media ? show : `print = matchMedia('print'); print.onchange = ({ matches }) => { if (matches) { ${show} } };`} });
+    const { text, showsDigits, changed } = await pdfsOf('/local', `${LISTENER} let print; late(() => { ${media ? show : `print = matchMedia('print'); print.onchange = ({ matches }) => { if (matches) { ${show} } };`} });
       addEventListener('afterprint', ({ isTrusted }) => { if (!isTrusted) return; if (print) print.onchange = null; field.removeAttribute('style'); });`, undefined, async page => {
       if (media) await cdp.callTarget(page, 'Emulation.setEmulatedMedia', { media }, undefined, { persistSession: true });
       return pdf(page);
     });
     assert.ok(showsDigits, 'the digits are in it without the mask');
-    assert.ok(await evaluate(page, 'globalThis.changed') >= 2, 'it was changed each time');
+    assert.ok(changed >= 2, 'it was changed each time');
     assert.match(text, CHANGES);
   });
 });

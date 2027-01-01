@@ -936,6 +936,43 @@ test('the error tells a page that shows its fields in print from one that keeps 
   }
 });
 
+// What it put in the place of a field is text by then, which nothing covers.
+test('a document that took a filled field out as it was printed, or did not tell in time, is not printed again until it is loaded anew', async t => {
+  const unmasked = { uncovered: 1, shownInPrint: true, taken: true, addresses: [[target.url, 'Checkout']] };
+  for (const [what, answer, text] of [
+    ['taken', { result: { result: { type: 'object', value: unmasked } } }, /whose own script shows, changes or takes them out when it is printed,/],
+    ['late', 'hang', /which did not answer in time once it was printed,.* Load the page again and try again/]
+  ]) {
+    let loaderId = `${what}-1`, first = true;
+    const f = browser(t, { on: ({ method, action, sessionId }) => {
+      if (method === 'Page.getFrameTree' && !sessionId) return { result: { frameTree: { frame: { id: 'MAIN', url: target.url, loaderId } } } };
+      if (action === 'unmask' && first) { first = false; return answer; }
+      return undefined;
+    } });
+    for (let i = 0; i < 2; i++) {
+      const reply = await print();
+      assert.equal(reply.isError, true, what); assert.match(reply.content[0].text, text);
+      assert.equal(JSON.stringify(reply).includes(IMAGE), false);
+    }
+    assert.equal(printed(f), 1, 'not tried again');
+    loaderId = `${what}-2`;
+    assert.ok(!(await print()).isError, 'another document');
+    closeDownloadSubscriptions(); t.mock.restoreAll();
+  }
+});
+
+test('an iframe that took a filled field out as it was printed is hidden from then on', async t => {
+  let first = true;
+  const frame = { ...AD, id: 'AD-TAKEN', loader: 'AD-TAKEN' };
+  const f = browser(t, { frames: [frame], on: ({ action, frame: id }) => {
+    if (action !== 'unmask' || id !== frame.id || !first) return undefined;
+    first = false;
+    return { result: { result: { type: 'object', value: { uncovered: 1, shownInPrint: true, taken: true } } } };
+  } });
+  for (let i = 1; i <= 2; i++) { assert.ok(!(await print()).isError); assert.equal(f.actions('hide').length, i); }
+  assert.equal(printed(f), 3);
+});
+
 test('the page is told of a media type only when the caller set one for it', async t => {
   const f = browser(t), call = tools(), told = () => f.sent.filter(({ action }) => action === 'unmask').at(-1).params.arguments[1].value.emulated;
   const steps = [[undefined, false], [{ media: 'screen' }, true], [{ media: 'print' }, true], [{ media: '' }, false], [{ features: [{ name: 'prefers-color-scheme', value: 'dark' }] }, false]];
