@@ -679,6 +679,20 @@ for (const [what, [change, back, then = '']] of Object.entries(LATE)) for (const
   });
 }
 
+// Here the page is told of the change of media before the mask is, as it asked first. What it did is covered then, as no
+// one is told of the print after that.
+for (const [what, change, back, made] of [
+  ['shows its field', `field.style.cssText = '-webkit-text-security: none !important; visibility: visible !important'`, `field.removeAttribute('style')`, true],
+  ['adds another field', `copy = document.createElement('input'); copy.name = 'cvc'; copy.value = field.value; field.after(copy)`, `copy.remove()`, true],
+  ['puts its text in its place', `text = document.createTextNode(field.value); field.replaceWith(text)`, `text.replaceWith(field)`, false]
+]) test(`a page that ${what} in a listener it had before gives ${made ? 'a PDF without the digits' : 'no PDF'}, and is left as it was`, options, async () => {
+  const { text, showsDigits, page } = await pdfsOf('/local', `const field = document.querySelector('input'), media = matchMedia('print'); let copy, text; window.keep = media;
+    media.onchange = ({ matches }) => { if (matches) { globalThis.changed = (globalThis.changed || 0) + 1; ${change}; } else { ${back}; } };`);
+  assert.ok(showsDigits, 'the digits are in it without the mask');
+  assert.equal(await evaluate(page, 'globalThis.changed >= 4'), true, 'it was changed each time');
+  assert.match(text, made ? /^%PDF/ : CHANGES);
+});
+
 test('a page that changes other things as it is printed still gives its PDF', options, async () => {
   const { text } = await pdfsOf('/print', `const p = document.querySelector('p'), media = matchMedia('print');
     addEventListener('beforeprint', () => { document.body.className = 'printing'; p.style.color = 'red'; });
