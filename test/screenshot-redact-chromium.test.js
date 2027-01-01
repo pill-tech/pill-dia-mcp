@@ -940,6 +940,27 @@ test('a style of its own on a field or iframe is put back after a PDF, also when
     return states.join();`)), '0,0,0,0,true,true,0,0,0,0,true,true');
 });
 
+// Else a payment iframe would pass for one that the page does not show, and be left out without an error.
+test('an iframe that a PDF hides in its own style is told as the page has it', options, async () => {
+  const page = await open('/blank');
+  const run = script => evaluate(page, inPage(`document.body.innerHTML = '<iframe></iframe>'; const frame = document.querySelector('iframe'), other = { ...options, token: 'other', print: true };
+    const turn = () => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 50))), isHidden = () => getComputedStyle(frame).visibility === 'hidden';
+    const hide = own => fieldMask.call(frame, 'hide', { ...own, whetherShown: true, paintMs: 3000 });
+    ${script}`));
+  for (const print of [false, true]) for (const [style, shown] of [['', true], ['visibility: visible !important', true], ['visibility: hidden', false], ['visibility: hidden !important', false]]) {
+    assert.equal(await run(`frame.style.cssText = '${style}'; const before = frame.outerHTML, own = { ...options, print: ${print} }; await turn();
+      fieldMask('mask', other); fieldMask.call(frame, 'hide', other);
+      fieldMask('mask', own); const reply = await hide(own), states = [reply.uncovered, reply.shown, isHidden()];
+      fieldMask('unmask', own); states.push(isHidden()); fieldMask('unmask', other);
+      return [...states, frame.outerHTML === before].join();`), `0,${shown},true,true,true`, `${style}, ${print}`);
+  }
+  // One that the page shows only later. The page was not printed here, which counts as one as well.
+  for (const [later, uncovered] of [['', 1], [`frame.className = '';`, 2]]) assert.equal(await run(`const sheet = new CSSStyleSheet(), own = { ...options, print: true }; sheet.replaceSync('.away { visibility: hidden; }');
+    document.adoptedStyleSheets = [sheet]; frame.className = 'away'; await turn();
+    fieldMask('mask', own); const { shown } = await hide(own); await turn(); ${later} await turn();
+    const reply = [shown, fieldMask('unmask', own).uncovered].join(); document.adoptedStyleSheets = []; return reply;`), `false,${uncovered}`);
+});
+
 test('what only one of two servers covered is seen again once both are done, whichever ends first', options, async () => {
   const page = await open('/blank');
   const ended = await evaluate(page, inPage(`const states = [], add = html => { document.body.insertAdjacentHTML('beforeend', html); return document.body.lastElementChild; };

@@ -759,6 +759,31 @@ test('a PDF and a screenshot of one tab are made one after the other', async t =
   assert.deepEqual([(await pdf).data, await image], [IMAGE, IMAGE]);
 });
 
+test('a PDF that a dialog holds up, before it is made or while it is checked, is told of by its own name', async t => {
+  const show = f => f.sockets[0].emit({ method: 'Page.javascriptDialogOpening', params: { type: 'alert', message: 'Hello', url: target.url } });
+  const make = timeoutMs => callTarget(target, 'Page.printToPDF', {}, timeoutMs, { useOwnerSession: true });
+  const told = error => error.tag === 'modal_dialog' && error.commandSent === false && /Page\.printToPDF/.test(error.message);
+  for (const checked of [false, true]) {
+    const f = browser(t, { on: ({ method, action }) => {
+      if (checked && action === 'unmask') { show(f); return 'hang'; }
+      return !checked && method === 'Page.printToPDF' ? 'hang' : undefined;
+    } });
+    await ownerContext.run({ sessionId: `pdf-dialog-${checked}` }, async () => {
+      await callTarget(target, 'Page.enable', {}, undefined, { persistSession: true });
+      if (!checked) {
+        await assert.rejects(make(40), /Timed out after 40ms/);
+        await assert.rejects(make(40), /waiting for an earlier capture of this tab to finish; CDP Page\.printToPDF was not sent/);
+      }
+      const waiting = assert.rejects(make(5000), told);
+      await settle();
+      if (!checked) show(f);
+      await waiting;
+      assert.equal(printed(f), 1);
+    });
+    closeDownloadSubscriptions(); t.mock.restoreAll();
+  }
+});
+
 test('a PDF is never left in a stream, which another connection could read before it is known to be covered', async t => {
   for (const transferMode of ['ReturnAsStream', 'returnAsStream', '', null, 1]) {
     const f = browser(t), reply = await print({ transferMode });
