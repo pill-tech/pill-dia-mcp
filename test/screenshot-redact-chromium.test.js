@@ -991,6 +991,7 @@ test('text replies that hold what is in the fields past the redaction are refuse
   t.after(() => socket.terminate());
   await new Promise(resolve => socket.addEventListener('open', resolve));
   const raw = (method, params = {}) => cdp.cdpCall(socket, method, params), left = async (method, params) => JSON.stringify(redactValue(await raw(method, params)));
+  await raw('DOM.enable'); // DOM.getFlattenedDocument needs it
   const { result: { objectId } } = await raw('Runtime.evaluate', { expression: 'document.querySelector("[name=cvc]")' });
   const replies = {
     'DOMSnapshot.captureSnapshot': [{ computedStyles: [] }, ['typed-hunter', '8362']],
@@ -1029,6 +1030,12 @@ test('text replies that hold what is in the fields past the redaction are refuse
     assert.match(reply.content[0].text, /user-agent/, method);
     assert.doesNotMatch(reply.content[0].text, /hunter|8362/, method);
     if (method === 'DOM.getDocument') assert.match(reply.content[0].text, /Order 42/);
+    // Asked for alone, a part of a field comes without that root, so its id is not given.
+    const parts = node => [...(node.shadowRoots || []).filter(root => root.shadowRootType === 'user-agent'), ...[...node.children || [], ...node.shadowRoots || []].flatMap(parts)];
+    const { root, node = root } = await raw(method, params), ids = parts(node).flatMap(part => [part, ...part.children || []]).map(part => part.backendNodeId);
+    assert.ok(ids.length > 1, method);
+    assert.match(reply.content[0].text, new RegExp(`"backendNodeId": ?${node.backendNodeId}\\b`), 'others keep theirs');
+    for (const id of ids) assert.doesNotMatch(reply.content[0].text, new RegExp(`"backendNodeId": ?${id}\\b`), method);
   }
   // What the error says to use instead works, and leaves the fields out.
   const text = await call('dia_evaluate', { expression: 'document.body.innerText', awaitPromise: true, returnByValue: true });

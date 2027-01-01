@@ -1073,7 +1073,8 @@ test("the text in a field's own shadow root is masked, and the page's is not", (
   const masked = redactValue({ root: { children: [text("Order 42"), host("user-agent", inner, host("open", text("8362")))] } });
   const [page, field] = masked.root.children, [part, nested] = field.shadowRoots[0].children;
   assert.equal(page.nodeValue, "Order 42");
-  assert.deepEqual(part, { ...inner, attributes: ["pseudo", "-webkit-datetime-edit-month-field", "aria-valuetext", "[redacted]", "aria-label", ""], children: [text("[redacted]"), text("")] });
+  assert.deepEqual(part, { ...inner, attributes: ["pseudo", "-webkit-datetime-edit-month-field", "aria-valuetext", "[redacted]", "aria-label", ""], children: [{ nodeName: "#text", nodeValue: "[redacted]" }, { nodeName: "#text", nodeValue: "" }] }, "without ids to ask for it alone");
+  assert.equal(page.nodeId, 9);
   assert.equal(nested.shadowRoots[0].children[0].nodeValue, "[redacted]", "all below it");
   assert.equal(inner.children[0].nodeValue, "hunter-typed", "the reply itself is not changed");
   for (const type of ["open", "closed"]) assert.deepEqual(redactValue(host(type, text("Pay now"))), host(type, text("Pay now")));

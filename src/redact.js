@@ -648,13 +648,14 @@ function maskSecret(item) {
 }
 
 // Chromium draws what a field holds in a shadow root of its own, which DOM.getDocument and DOM.describeNode return with
-// `pierce`. Nothing in there names the field, so all its text goes, and attributes such as a month's aria-valuetext. The
-// tree and what the parts are called stay.
-const PART_NAMES = new Set(["pseudo", "id", "class", "part", "type"]);
+// `pierce`. Nothing in there names the field, so all its text goes, and attributes such as a month's aria-valuetext. Their
+// ids go too: asked for alone by one, a part comes without the root that tells what it is. The tree and what the parts are
+// called stay.
+const PART_NAMES = new Set(["pseudo", "id", "class", "part", "type"]), PART_IDS = new Set(["nodeId", "backendNodeId", "parentId"]);
 function hideFieldParts(node) {
   if (Array.isArray(node)) return node.map(hideFieldParts);
   if (!node || typeof node !== "object") return node;
-  return Object.fromEntries(Object.entries(node).map(([key, item]) => [key,
+  return Object.fromEntries(Object.entries(node).filter(([key]) => !PART_IDS.has(key)).map(([key, item]) => [key,
     key === "nodeValue" || key === "value" ? maskFilled(item) :
     key === "attributes" && Array.isArray(item) ? item.map((part, i) => i % 2 === 0 || PART_NAMES.has(item[i - 1]) ? part : maskFilled(part)) :
     hideFieldParts(item)]));
