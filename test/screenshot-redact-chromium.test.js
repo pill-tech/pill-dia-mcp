@@ -1072,6 +1072,24 @@ test('text replies that hold what is in the fields past the redaction are refuse
   assert.equal(await found(raw, { includeUserAgentShadowDOM: true }), 1);
   assert.equal(await found(ask, {}), 0);
   assert.equal((await ask('DOM.performSearch', { query: 'Order 42' })).resultCount, 1, 'the page is still searched');
+  // These give them without being told to.
+  await raw('CSS.enable');
+  await raw('CSS.trackComputedStyleUpdates', { propertiesToTrack: [{ name: 'color', value: 'rgb(1, 2, 3)' }] });
+  const recolor = () => evaluate(page, `document.querySelector('[name=note]').style.color = 'rgb(1, 2, 3)'`), path = (node, name) => {
+    if (node.attributes?.includes(name)) return [];
+    for (const [index, child] of (node.children || []).entries()) { const rest = path(child, name); if (rest) return [index, child.nodeName, ...rest]; }
+  };
+  for (const [method, paramsFor, typed, meanwhile] of [
+    ['DOM.pushNodeByPathToFrontend', ({ root }) => ({ path: [...path(root, 'cvc'), 'u', '#document-fragment', 0, 'DIV'].join() }), TYPED.cvc],
+    ['CSS.takeComputedStyleUpdates', () => ({}), TYPED.note, recolor] // answers once a style changes
+  ]) {
+    const params = paramsFor(await raw('DOM.getDocument', inside));
+    const [{ nodeId, nodeIds: ids = [nodeId] }] = await Promise.all([raw(method, params), meanwhile?.()]);
+    assert.match(JSON.stringify(redactValue(JSON.parse(await shown(raw, nodeIds(ids))))), typed, `${method} leads to it`);
+    const refused = await call('dia_cdp', { method, params });
+    assert.equal(refused.isError, true, method);
+    assert.ok(refused.content[0].text.includes(`dia_cdp refuses ${method}: its reply can lead to`), refused.content[0].text);
+  }
   // What the error says to use instead works, and leaves the fields out.
   const text = await call('dia_evaluate', { expression: 'document.body.innerText', awaitPromise: true, returnByValue: true });
   assert.ok(!text.isError, JSON.stringify(text));

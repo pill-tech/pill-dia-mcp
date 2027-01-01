@@ -387,6 +387,8 @@ const refusedCdpError = (method, message) => Object.assign(new Error(`dia_cdp re
 // cuts it from DOM.getDocument and DOM.describeNode, where it is inside); and Page.captureSnapshot breaks
 // the lines of its MHTML anywhere, also within a value, iframes included.
 // Accessibility.enable and disable return nothing, so they stay.
+// And two give the ids of the nodes inside a field, whatever their params (see FIELD_PART_FLAGS for those that do with an
+// option): a path can go through the root of a field, and the style updates are of every node, those inside included.
 const PROFILE_COOKIE_METHODS = new Set(['Storage.getCookies', 'Storage.setCookies', 'Storage.clearCookies']);
 const TARGET_HINTS = new Map([
   ['Target.createTarget', 'Chromium can open the new tab in the last used profile instead of the selected tab\'s, and newer versions reject browserContextId here. Use dia_tab_create or dia_window_create.'],
@@ -412,6 +414,10 @@ const TEXT_HINT = 'its reply can hold what is in card and password fields, in a 
 const ACCESSIBILITY_SWITCHES = new Set(['Accessibility.enable', 'Accessibility.disable']);
 const FIELD_TEXT_METHODS = new Set(['Page.captureSnapshot', 'DOM.getFlattenedDocument']);
 const holdsFieldText = method => method.startsWith('DOMSnapshot.') || FIELD_TEXT_METHODS.has(method) || (method.startsWith('Accessibility.') && !ACCESSIBILITY_SWITCHES.has(method));
+const FIELD_PART_HINTS = new Map([
+  ['CSS.takeComputedStyleUpdates', 'Use CSS.getComputedStyleForNode for the style of a node.'],
+  ['DOM.pushNodeByPathToFrontend', 'Use DOM.querySelector to find a node.']
+]);
 export function refusedCdpMethodError(method) {
   if (typeof method !== 'string') return null;
   const refused = message => refusedCdpError(method, message);
@@ -427,6 +433,7 @@ export function refusedCdpMethodError(method) {
   if (PICTURE_DOMAINS.some(domain => method.startsWith(domain)) || PICTURE_METHODS.has(method)) return refused(PICTURE_HINT);
   if (method === 'Page.getAnnotatedPageContent') return refused('its reply is encoded, so what card and password fields hold could not be cut from it. Use dia_page_state to read the page.');
   if (holdsFieldText(method)) return refused(TEXT_HINT);
+  if (FIELD_PART_HINTS.has(method)) return refused(`its reply can lead to what is in card and password fields, by the ids of the nodes inside them. ${FIELD_PART_HINTS.get(method)}`);
   if (REFUSED_MEMORY_HINTS.has(method)) return refused(REFUSED_MEMORY_HINTS.get(method));
   if (!method.startsWith('Fetch.') && method !== 'Network.setRequestInterception' && method !== 'Security.setOverrideCertificateErrors') return null;
   return refused('it sends one command and returns its reply, with no event stream to answer paused requests or certificate errors, so the tab would stall. To block requests use Network.setBlockedURLs, to add headers Network.setExtraHTTPHeaders, and to accept bad certificates Security.setIgnoreCertificateErrors.');

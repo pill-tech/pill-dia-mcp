@@ -821,6 +821,20 @@ test('a command that can give the ids of the nodes inside a field is refused wit
   });
 });
 
+test('commands that can give the ids of the nodes inside a field without any option are refused before anything is sent', async t => {
+  const f = browser(t), call = tools();
+  for (const [method, instead] of [['CSS.takeComputedStyleUpdates', 'CSS.getComputedStyleForNode'], ['DOM.pushNodeByPathToFrontend', 'DOM.querySelector']]) {
+    for (const params of [{}, { path: '1,HTML,1,BODY' }]) {
+      const reply = await call('dia_cdp', { method, params });
+      assert.equal(reply.isError, true, method);
+      assert.ok(reply.content[0].text.includes(`dia_cdp refuses ${method}: its reply can lead to what is in card and password fields, by the ids of the nodes inside them. Use ${instead} `), reply.content[0].text);
+    }
+    assert.equal(refusedCdpMethodError(method).tag, 'cdp_method_refused', method);
+    assert.equal(refusedCdpMethodError(instead), null, instead);
+  }
+  assert.equal(f.sent.length, 0);
+});
+
 test('commands that draw, record or mirror the page with its fields as they are are refused before anything is sent', async t => {
   const f = browser(t), call = tools();
   for (const method of ['LayerTree.enable', 'LayerTree.makeSnapshot', 'LayerTree.loadSnapshot', 'LayerTree.replaySnapshot', 'LayerTree.snapshotCommandLog', 'LayerTree.futureCommand',
