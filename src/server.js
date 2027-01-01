@@ -36,7 +36,7 @@ import * as diaDefaults from "./dia.js";
 import * as windowsDefaults from "./windows.js";
 import * as tabsDefaults from "./tabs.js";
 import { dialogHint } from "./page-dialogs.js";
-import { redactLeftAddress, redactNavigationHistory, redactStart, redactTargetAddress, redactValue, safeErrorMessage } from "./redact.js";
+import { historyEnvelope, redactLeftAddress, redactNavigationHistory, redactStart, redactValue, safeErrorMessage } from "./redact.js";
 import { loadContextMemory, rememberProfileContexts } from "./context-memory.js";
 import { DETAILS, OWNER_FILTERS, pageBytes, pageReuseMs, shapeProfiles, shapeWindows, wantsFull } from "./listing.js";
 import { createFocusIntent, createFocusRestore, isFailedRestore, sharedFocusIntent, sharedFocusRestore, FAILED_RESTORE_MARK_TTL_MS } from "./focus-intent.js";
@@ -244,12 +244,6 @@ async function guardNavigation(target, { binding, acknowledgeNavigation, mutatin
     } : {}), navigatedOutsideSession } };
   }
   return passed;
-}
-
-// The guard info and target of a raw history reply, cut as the history beside them is, so they don't repeat what it hides.
-function historyEnvelope(info, target) {
-  const cut = Object.entries(info).map(([key, change]) => [key, { ...change, to: redactLeftAddress(change.to) }]);
-  return { info: Object.fromEntries(cut), target: redactTargetAddress(target) };
 }
 
 // preparedState is the fresh inventory this tool call already read (prepareNativeTab):
@@ -1401,7 +1395,7 @@ loggedServer.tool("dia_cdp", "Send an arbitrary Chrome DevTools Protocol command
     const options = isSessionScopedCdpMethod(method) ? { persistSession: true } : usesOwnerCdpSession(method) ? { useOwnerSession: true } : undefined;
     const reply = await callTarget(state.target, method, sentParams, undefined, options);
     const history = method === "Page.getNavigationHistory", target = replyTarget(state.target);
-    const envelope = history ? historyEnvelope(guard.info, target) : { info: guard.info, target };
+    const envelope = history ? historyEnvelope(guard.info, target, reply?.entries?.[reply.currentIndex]) : { info: guard.info, target };
     return { ...envelope.info, profileName, diaTabId: state.tab?.id || null, target: envelope.target, method, result: history ? redactNavigationHistory(reply) : reply };
   }
   // Raw captures can allocate beyond-viewport GPU surfaces (#93: +1.35 GiB each);

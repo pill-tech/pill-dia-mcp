@@ -103,7 +103,9 @@ const MASK = /\[redacted\]|•{3,4}|••\/••/;
 export const heldMask = text => MASK.exec(text)?.[0] ?? null;
 const PREVIEW_PARAM = /(?:^|[^a-z0-9])_token$/;
 // Whatever comes before the word: new_password, accountPassword, repassword. After it, only what still names a password:
-// password_confirmation, password2, and a form's password[new] read as password_new, but not password_hint.
+// password_confirmation, password2, and a form's password[new] read as password_new, but not password_hint. A bare
+// `pass` (`?pass=`, `user[pass]`, `pass1`) is left out on purpose: it is an everyday word (?pass=2, a boarding pass), so
+// the name alone would hide too many ordinary values. A field with type=password is masked whatever its name.
 const PASSWORD = "[a-z0-9_-]*(?:password|passwd|pwd|pass[_-]?phrase)" +
   "(?:[_-]?(?:new|old|current|confirm|confirmation|repeat|retype|verify|again|first|second|[0-9]))?";
 // Named prefixes only, so pageToken and nextToken stay.
@@ -376,6 +378,9 @@ export function redactUrlSecrets(text) {
 // where something marks the address as a callback.
 const OAUTH_CALLBACK_PARAM = /^(?:code|state|oauth[_-]?verifier|session[_-]?state)$/;
 const CALLBACK_SEGMENT = /^(?:oauth2?|oidc|auth|sso|cb|callback)(?:\.[a-z0-9]+)?$|oauth|callback|(?<![a-z])oidc/i;
+// `/myOidcReturn`, `/signInOIDC`: a capital starts the word where the rule above, which ignores case, sees a letter before it.
+const CAMEL_OIDC = /[a-z](?:Oidc|OIDC)/;
+const isCallbackSegment = segment => CALLBACK_SEGMENT.test(segment) || CAMEL_OIDC.test(segment);
 const LOOPBACK_HOST = /^(?:(?:.+\.)?localhost|127(?:\.\d{1,3}){3}|\[::1\]|\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\])\.?$/i;
 
 // The value at `at` of a parameter whose value a server picks, so it may hold a comma or a bracket: whether there is one,
@@ -406,17 +411,20 @@ function cutCallbackParams(text) {
 
 // The address `text` is, or null. Chromium titles an untitled page with its address, which may lack its scheme (read as
 // `scheme`, as `localhost:8080/` alone would parse as one) and hold plain spaces after its path. An app's own scheme may
-// be followed by one slash: `com.example.app:/done`.
+// be followed by one slash: `com.example.app:/done`. One named after a domain may have no path at all
+// (`com.example.app:?code=`), as no browser writes a host with an empty port.
 function parseAddress(text, scheme = "https:") {
-  text = text.replace(/^view-source:(?=https?:)/i, "");
+  text = text.replace(/^(?:view-source:)+(?=https?:)/i, "");
   if (/\s/.test(text.split(/[?#]/, 1)[0])) return null;
-  for (const address of /^[a-z][a-z0-9+.-]*:\//i.test(text) ? [text] : [`${scheme}//${text}`, text]) {
+  for (const address of /^[a-z][a-z0-9+.-]*:\/|^[a-z][a-z0-9+-]*\.[a-z0-9+.-]*:[?#]/i.test(text) ? [text] : [`${scheme}//${text}`, text]) {
     try { return new URL(address); } catch (_) { /* Not an address written this way. */ }
   }
   return null;
 }
 
 const isWeb = url => /^https?:$/.test(url.protocol);
+// A URL parser decodes and lowercases a web address's host, but leaves an app scheme's as it was written.
+const plainHost = host => decode(host, 0, host.length);
 const plainPath = url => decode(url.pathname, 0, url.pathname.length).replace(/\/{2,}/g, "/").replace(/\/$/, "");
 
 function isCallback(text, names) {
@@ -424,10 +432,11 @@ function isCallback(text, names) {
   if (names.has("oauthverifier") || names.has("sessionstate")) return true;
   const url = parseAddress(text);
   if (!url) return false;
-  if (LOOPBACK_HOST.test(url.hostname) || plainPath(url).split("/").some(segment => CALLBACK_SEGMENT.test(segment))) return true;
+  const host = plainHost(url.hostname);
+  if (LOOPBACK_HOST.test(host) || plainPath(url).split("/").some(isCallbackSegment)) return true;
   // An app claims a scheme named after its domain to be sent its sign-ins (RFC 8252), and `myapp://callback` has its
   // path's first segment where a web address has its host.
-  return !isWeb(url) && (url.protocol.includes(".") || CALLBACK_SEGMENT.test(url.hostname));
+  return !isWeb(url) && (url.protocol.includes(".") || isCallbackSegment(host));
 }
 
 // Whether the page at `current` took the callback parameter out of `earlier`, the address it was opened at or is titled
@@ -436,7 +445,7 @@ function isScrubbed(earlier, names, current) {
   const kept = cutCallbackParams(current).names;
   if ([...names].every(name => kept.has(name))) return false;
   const to = parseAddress(current), from = parseAddress(earlier, to && isWeb(to) ? to.protocol : undefined);
-  if (!from || !to || from.host !== to.host || plainPath(from) !== plainPath(to)) return false;
+  if (!from || !to || plainHost(from.host).toLowerCase() !== plainHost(to.host).toLowerCase() || plainPath(from) !== plainPath(to)) return false;
   // Chromium may open what was typed as http: over https:.
   return from.protocol === to.protocol || (from.protocol === "http:" && to.protocol === "https:");
 }
@@ -446,6 +455,8 @@ function redactCallback(text, current) {
   if (!names.size) return text;
   return isCallback(text, names) || (typeof current === "string" && isScrubbed(text, names, current)) ? cut : text;
 }
+
+const cutAddress = (url, current) => typeof url === "string" ? redactCallback(url, current) : url;
 
 function redactHistoryEntry(entry) {
   if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
@@ -459,10 +470,23 @@ function redactHistoryEntry(entry) {
 }
 
 // The address of a page a tab has left, with its OAuth callback parameters cut.
-export const redactLeftAddress = url => typeof url === "string" ? redactCallback(url) : url;
+export const redactLeftAddress = url => cutAddress(url);
 
-// A copy of a target with the OAuth callback parameters in its address and title cut.
-export const redactTargetAddress = redactHistoryEntry;
+// The guard info and target of a raw history reply, cut as the history beside them is, so they don't repeat what it hides.
+// Both were read before the history was, so they are also judged by `entry`, its current one: the page may have taken a
+// parameter out of its address since, and only the entry keeps the address first opened.
+export function historyEnvelope(info, target, entry) {
+  const cutEntry = redactHistoryEntry(entry), current = entry?.url;
+  const cutInfo = Object.entries(info).map(([key, change]) =>
+    [key, change && typeof change === "object" && "to" in change ? { ...change, to: cutAddress(change.to, current) } : change]);
+  const { url, title } = target, out = { ...target };
+  if (typeof url === "string") out.url = cutAddress(url, current);
+  if (typeof title === "string") {
+    const isCut = out.url !== url || cutEntry?.userTypedURL !== entry?.userTypedURL || cutEntry?.url !== current;
+    out.title = isCut ? cutCallbackParams(title).cut : cutAddress(cutAddress(title, url), current);
+  }
+  return { info: Object.fromEntries(cutInfo), target: out };
+}
 
 // Everyday names that a reply keeps (?key=PROJ-1) but that hold a credential too often to be written to disk. With those
 // always cut (token, secret, password, auth), they are the names reopenTabs in gone-windows.js drops a query for.
