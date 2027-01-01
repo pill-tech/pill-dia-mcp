@@ -1079,3 +1079,14 @@ test("the text in a field's own shadow root is masked, and the page's is not", (
   assert.equal(inner.children[0].nodeValue, "hunter-typed", "the reply itself is not changed");
   for (const type of ["open", "closed"]) assert.deepEqual(redactValue(host(type, text("Pay now"))), host(type, text("Pay now")));
 });
+
+test("roots of fields within one another are each read once", () => {
+  let reads = 0, node = { get nodeName() { reads++; return "#text"; }, nodeValue: "hunter-typed" };
+  redactValue(node);
+  const once = reads;
+  for (let i = 0; i < 50; i++) node = { shadowRootType: "user-agent", attributes: ["class", "a", "title", "hunter-typed"], children: [node] };
+  reads = 0;
+  const masked = JSON.stringify(redactValue(node));
+  assert.equal(reads, once);
+  assert.doesNotMatch(masked, /hunter/);
+});

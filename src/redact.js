@@ -652,47 +652,48 @@ function maskSecret(item) {
 // ids go too: asked for alone by one, a part comes without the root that tells what it is. The tree and what the parts are
 // called stay.
 const PART_NAMES = new Set(["pseudo", "id", "class", "part", "type"]), PART_IDS = new Set(["nodeId", "backendNodeId", "parentId"]);
-function hideFieldParts(node) {
-  if (Array.isArray(node)) return node.map(hideFieldParts);
-  if (!node || typeof node !== "object") return node;
-  return Object.fromEntries(Object.entries(node).filter(([key]) => !PART_IDS.has(key)).map(([key, item]) => [key,
-    key === "nodeValue" || key === "value" ? maskFilled(item) :
-    key === "attributes" && Array.isArray(item) ? item.map((part, i) => i % 2 === 0 || PART_NAMES.has(item[i - 1]) ? part : maskFilled(part)) :
-    hideFieldParts(item)]));
-}
 
-function redactArray(arr) {
+// `isFilled` tells which items, by their place, hold what was typed into a field, whatever they are called.
+function redactArray(arr, inFieldPart, isFilled = () => false) {
+  const redact = (item, i) => isFilled(i) ? maskFilled(item) : redactIn(item, inFieldPart);
   const isPairs = arr.length >= 2 && arr.length % 2 === 0 && arr.every(x => typeof x === "string");
-  if (!isPairs) return arr.map(redactValue);
+  if (!isPairs) return arr.map(redact);
   const sensitive = isSensitiveField(arr.filter((_, i) => i % 2 === 1 && FIELD_ATTRS.has(arr[i - 1])));
   const valuesOf = key => arr.filter((_, i) => i % 2 === 1 && arr[i - 1] === key);
   const secret = secretKeys(valuesOf("name"), valuesOf("id"), valuesOf("type"));
   return arr.map((item, i) => {
-    if (i % 2 === 0) return redactValue(item);
+    if (i % 2 === 0) return redact(item, i);
     if (sensitive && arr[i - 1] === "value") return maskSecret(item);
-    return holdsFieldSecret(secret, arr[i - 1], item) ? maskFilled(item) : redactValue(item);
+    return holdsFieldSecret(secret, arr[i - 1], item) ? maskFilled(item) : redact(item, i);
   });
 }
 
-export function redactValue(value) {
+// `inFieldPart`: whether `value` is inside a field's own shadow root.
+function redactIn(value, inFieldPart) {
   if (typeof value === "string") return redactText(value);
-  if (Array.isArray(value)) return redactArray(value);
+  if (Array.isArray(value)) return redactArray(value, inFieldPart);
   if (value && typeof value === "object") {
-    if (value.shadowRootType === "user-agent") value = hideFieldParts(value);
+    const inPart = inFieldPart || value.shadowRootType === "user-agent";
     const sensitive = isSensitiveField(Object.entries(value).filter(([k]) => FIELD_ATTRS.has(k)).map(([, v]) => v));
     const secret = secretKeys([value.name], [value.id], [value.type]);
     const out = {}, keyFor = cutKeys(value, out);
     for (const [key, item] of Object.entries(value)) {
+      if (inPart && PART_IDS.has(key)) continue;
       const name = keyFor(key);
       if (SECRET_KEY.test(key)) out[name] = maskSecret(item);
       else if (EXP_KEY.test(key) && typeof item === "string" && EXP_VALUE.test(item)) out[name] = "[redacted]";
       else if (sensitive && key === "value") out[name] = maskSecret(item);
-      else if (holdsFieldSecret(secret, key, item)) out[name] = maskFilled(item);
-      else out[name] = redactValue(item);
+      else if (holdsFieldSecret(secret, key, item) || (inPart && (key === "nodeValue" || key === "value"))) out[name] = maskFilled(item);
+      else if (inPart && key === "attributes" && Array.isArray(item)) out[name] = redactArray(item, inPart, i => i % 2 === 1 && !PART_NAMES.has(item[i - 1]));
+      else out[name] = redactIn(item, inPart);
     }
     return out;
   }
   return value;
+}
+
+export function redactValue(value) {
+  return redactIn(value, false);
 }
 
 export function safeErrorMessage(error) {

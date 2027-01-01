@@ -439,6 +439,15 @@ export function streamedPdfError(method, params) {
   return refusedCdpError(method, 'a PDF is only handed on once its card and password fields are known to have been covered, and a stream could be read before that. Leave transferMode out: the reply then holds the PDF as base64.');
 }
 
+// With these set, a command also gives the ids of the nodes inside a field, without the root that tells redact.js what they
+// are, so the next command could read what was typed by one. A search with it even tells whether a text was typed.
+const FIELD_PART_FLAGS = new Map([['DOM.getNodesForSubtreeByStyle', 'pierce'], ['DOM.getNodeForLocation', 'includeUserAgentShadowDOM'], ['DOM.performSearch', 'includeUserAgentShadowDOM']]);
+export function fieldPartsError(method, params) {
+  const flag = FIELD_PART_FLAGS.get(method);
+  if (!flag || [undefined, false].includes(params?.[flag])) return null;
+  return refusedCdpError(method, `with ${flag} its reply can lead to what is in card and password fields. Leave ${flag} out: the reply then holds the page's own nodes only.`);
+}
+
 // These act on a whole browser context (profile). Without browserContextId Chromium
 // runs them on its default profile, whichever tab they were sent to, and it finds an id
 // only among the contexts Target.getBrowserContexts lists: another regular Dia profile
@@ -1787,7 +1796,7 @@ function sendCapture(socket, target, method, params, timeoutMs, track, entry) {
 
 async function sendToTarget(target, method, params, timeoutMs, { measurePhases = false, reuseSession = false, persistSession = false, useOwnerSession = false, evaluateCapture, track } = {}) {
   // The tools refuse this before they look anything up; here it holds for every caller.
-  const refused = method === 'Page.navigate' ? refusedNavigationUrlError(params?.url) : streamedPdfError(method, params);
+  const refused = method === 'Page.navigate' ? refusedNavigationUrlError(params?.url) : streamedPdfError(method, params) || fieldPartsError(method, params);
   if (refused) throw refused;
   if (method === HANDLE_DIALOG) {
     setLogTarget(target);

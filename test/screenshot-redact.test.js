@@ -796,6 +796,31 @@ test('a PDF is never left in a stream, which another connection could read befor
   assert.ok(!(await print({ transferMode: 'ReturnAsBase64' })).isError);
 });
 
+test('a command that can give the ids of the nodes inside a field is refused with the option for it, and sent without', async t => {
+  const f = browser(t), call = tools();
+  t.after(() => f.sockets.forEach(socket => socket.terminate()));
+  await ownerContext.run({ sessionId: 'field-parts' }, async () => {
+    for (const [method, flag] of [['DOM.getNodesForSubtreeByStyle', 'pierce'], ['DOM.getNodeForLocation', 'includeUserAgentShadowDOM'], ['DOM.performSearch', 'includeUserAgentShadowDOM']]) {
+      const before = f.sent.length;
+      for (const value of [true, 'true', 'false', '', 0, 1, null, {}]) {
+        const reply = await call('dia_cdp', { method, params: { [flag]: value } });
+        assert.equal(reply.isError, true, method);
+        assert.ok(reply.content[0].text.includes(`dia_cdp refuses ${method}: with ${flag} its reply can lead to what is in card and password fields. Leave ${flag} out`), reply.content[0].text);
+        await assert.rejects(async () => callTarget(target, method, { [flag]: value }), { tag: 'cdp_method_refused' });
+      }
+      assert.equal(f.sent.length, before, 'nothing is sent');
+      for (const params of [{}, { [flag]: false }]) {
+        const reply = await call('dia_cdp', { method, params });
+        assert.ok(!reply.isError, JSON.stringify(reply));
+        assert.deepEqual(f.sent.filter(request => request.method === method).at(-1).params, params);
+      }
+      assert.equal(f.sent.filter(request => request.method === method).length, 2, method);
+    }
+    // Not theirs, so left to Chromium.
+    assert.ok(!(await call('dia_cdp', { method: 'DOM.getDocument', params: { pierce: true } })).isError);
+  });
+});
+
 test('commands that draw, record or mirror the page with its fields as they are are refused before anything is sent', async t => {
   const f = browser(t), call = tools();
   for (const method of ['LayerTree.enable', 'LayerTree.makeSnapshot', 'LayerTree.loadSnapshot', 'LayerTree.replaySnapshot', 'LayerTree.snapshotCommandLog', 'LayerTree.futureCommand',

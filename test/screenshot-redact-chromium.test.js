@@ -85,7 +85,7 @@ const PAGES = {
   '/list': `<!doctype html><select name="exp_month"><option>2031-04<option>2038-11</select><script nonce="n">function fill(d) { document.querySelector('select').value = d.month; } ${setter}</script>`,
   '/other': `<!doctype html><input name="cvc"><script nonce="n">document.querySelector('input').value = '${SECOND.card}';</script>`,
   // What its fields hold as it loads, and what is typed into them. Only the first is in an MHTML file.
-  '/texts': `<!doctype html><p>Order 42</p><input type="password" name="password"><input name="cvc" aria-label="Security code"><input type="password" value="static-hunter-main">
+  '/texts': `<!doctype html><p>Order 42</p><input type="password" name="password"><input name="cvc" aria-label="Security code"><input type="password" value="static-hunter-main"><textarea name="note"></textarea><input type="date" name="day">
     <iframe src="http://pay.test:PORT/texts-framed"></iframe>`,
   '/texts-framed': `<!doctype html>${Array.from({ length: 76 }, (_, i) => `<p>${'x'.repeat(i)}</p><input type="password" value="static-hunter-framed">`).join('')}`,
   '/blank': '<!doctype html><title>Other tab</title>'
@@ -993,12 +993,14 @@ test('text replies that hold what is in the fields past the redaction are refuse
   const raw = (method, params = {}) => cdp.cdpCall(socket, method, params), left = async (method, params) => JSON.stringify(redactValue(await raw(method, params)));
   await raw('DOM.enable'); // DOM.getFlattenedDocument needs it
   // Not in a script of the page, whose text is in these replies too.
-  await evaluate(page, `document.querySelector('[name=password]').value = 'typed-hunter'; document.querySelector('[name=cvc]').value = '8362'`);
+  await evaluate(page, `document.querySelector('[name=password]').value = 'typed-hunter'; document.querySelector('[name=cvc]').value = '8362';
+    document.querySelector('[name=note]').value = 'typed-note'; document.querySelector('[name=day]').value = '4831-04-17'`);
+  const TYPED = { password: /typed-hunter/, cvc: /8362/, note: /typed-note/, day: /\b4831\b/ }, ANY = /hunter|8362|typed-note|\b4831\b/;
   const { result: { objectId } } = await raw('Runtime.evaluate', { expression: 'document.querySelector("[name=cvc]")' });
   const replies = {
     'DOMSnapshot.captureSnapshot': [{ computedStyles: [] }, ['typed-hunter', '8362']],
     'DOMSnapshot.getSnapshot': [{ computedStyleWhitelist: [] }, ['typed-hunter', '8362']],
-    'DOM.getFlattenedDocument': [{ depth: -1, pierce: true }, ['typed-hunter', '8362']],
+    'DOM.getFlattenedDocument': [{ depth: -1, pierce: true }, ['typed-hunter', '8362', 'typed-note', '4831']],
     'Accessibility.getFullAXTree': [{}, ['8362']],
     'Accessibility.getPartialAXTree': [{ objectId }, ['8362']],
     'Accessibility.queryAXTree': [{ objectId }, ['8362']]
@@ -1021,28 +1023,58 @@ test('text replies that hold what is in the fields past the redaction are refuse
     const reply = await call('dia_cdp', { method, params });
     assert.equal(reply.isError, true, method);
     assert.match(reply.content[0].text, /its reply can hold what is in card and password fields/, method);
-    assert.doesNotMatch(JSON.stringify(reply), /hunter|8362/, method);
+    assert.doesNotMatch(JSON.stringify(reply), ANY, method);
   }
   // The page's nodes are still there, without what was typed. It is in the reply that Chromium gives.
   const inside = { depth: -1, pierce: true };
-  const { node: { backendNodeId } } = await raw('DOM.describeNode', { objectId }); // dia_cdp has a session of its own, where objectId is unknown
-  for (const [method, params] of [['DOM.getDocument', inside], ['DOM.describeNode', { backendNodeId, ...inside }]]) {
-    assert.match(JSON.stringify(await raw(method, params)), /8362/, method);
+  // dia_cdp has a session of its own, where an objectId of this one is unknown.
+  const fieldId = async name => (await raw('DOM.describeNode', { objectId: (await raw('Runtime.evaluate', { expression: `document.querySelector('[name=${name}]')` })).result.objectId })).node.backendNodeId;
+  const fields = await Promise.all(Object.entries(TYPED).map(async ([name, typed]) => ['DOM.describeNode', { backendNodeId: await fieldId(name), ...inside }, [typed]]));
+  for (const [method, params, typed] of [['DOM.getDocument', inside, Object.values(TYPED)], ...fields]) {
+    for (const text of typed) assert.match(JSON.stringify(await raw(method, params)), text, method);
     const reply = await call('dia_cdp', { method, params });
     assert.ok(!reply.isError, JSON.stringify(reply));
     assert.match(reply.content[0].text, /user-agent/, method);
-    assert.doesNotMatch(reply.content[0].text, /hunter|8362/, method);
+    assert.doesNotMatch(reply.content[0].text, ANY, method);
     if (method === 'DOM.getDocument') assert.match(reply.content[0].text, /Order 42/);
     // Asked for alone, a part of a field comes without that root, so its id is not given.
-    const parts = node => [...(node.shadowRoots || []).filter(root => root.shadowRootType === 'user-agent'), ...[...node.children || [], ...node.shadowRoots || []].flatMap(parts)];
-    const { root, node = root } = await raw(method, params), ids = parts(node).flatMap(part => [part, ...part.children || []]).map(part => part.backendNodeId);
-    assert.ok(ids.length > 1, method);
+    const within = node => [node, ...[...node.children || [], ...node.shadowRoots || []].flatMap(within)];
+    const { root, node = root } = await raw(method, params), parts = within(node).filter(({ shadowRootType }) => shadowRootType === 'user-agent').flatMap(within), ids = parts.map(part => part.backendNodeId);
+    assert.ok(parts.some(({ nodeName }) => nodeName === '#text'), 'down to the text');
     assert.match(reply.content[0].text, new RegExp(`"backendNodeId": ?${node.backendNodeId}\\b`), 'others keep theirs');
     for (const id of ids) assert.doesNotMatch(reply.content[0].text, new RegExp(`"backendNodeId": ?${id}\\b`), method);
   }
+  // These give the ids of the parts when told to, by which the text can be read. Without it, they give the page's own nodes.
+  const ask = async (method, params) => { const reply = await call('dia_cdp', { method, params }); assert.ok(!reply.isError, JSON.stringify(reply)); return JSON.parse(reply.content[0].text).result; };
+  const spot = await evaluate(page, `(() => { const { left, top, width, height } = document.querySelector('[name=cvc]').getBoundingClientRect(); return { x: Math.round(left + width / 2), y: Math.round(top + height / 2) }; })()`);
+  const styled = async send => ({ nodeId: (await send('DOM.getDocument', {})).root.nodeId, computedStyles: [{ name: 'display', value: 'block' }] });
+  const shown = async (send, ids) => JSON.stringify(await Promise.all(ids.map(async id => [await send('DOM.describeNode', { ...id, depth: -1 }), await send('DOM.getOuterHTML', id)])));
+  const nodeIds = ids => ids.map(nodeId => ({ nodeId }));
+  for (const [method, flag, paramsFor, idsIn, typed] of [
+    ['DOM.getNodeForLocation', 'includeUserAgentShadowDOM', () => spot, ({ backendNodeId }) => [{ backendNodeId }], TYPED.cvc],
+    ['DOM.getNodesForSubtreeByStyle', 'pierce', styled, reply => nodeIds(reply.nodeIds), TYPED.note],
+    ['DOM.performSearch', 'includeUserAgentShadowDOM', () => ({ query: 'div' }), async ({ searchId, resultCount }, send) => resultCount ? nodeIds((await send('DOM.getSearchResults', { searchId, fromIndex: 0, toIndex: resultCount })).nodeIds) : [], TYPED.password]
+  ]) {
+    const params = await paramsFor(raw);
+    assert.match(JSON.stringify(redactValue(JSON.parse(await shown(raw, await idsIn(await raw(method, { ...params, [flag]: true }), raw))))), typed, `${method} leads to it`);
+    const refused = await call('dia_cdp', { method, params: { ...params, [flag]: true } });
+    assert.equal(refused.isError, true, method);
+    assert.match(refused.content[0].text, new RegExp(`dia_cdp refuses ${method}: with ${flag} `));
+    for (const without of [{}, { [flag]: false }]) {
+      const ids = await idsIn(await ask(method, { ...await paramsFor(ask), ...without }), ask);
+      if (method !== 'DOM.performSearch') assert.ok(ids.length, `${method} still works`);
+      const seen = await shown(ask, ids);
+      for (const text of Object.values(TYPED)) assert.doesNotMatch(seen, text, method);
+    }
+  }
+  // Such a search also tells that a text was typed.
+  const found = async (send, params) => (await send('DOM.performSearch', { query: 'typed-hunter', ...params })).resultCount;
+  assert.equal(await found(raw, { includeUserAgentShadowDOM: true }), 1);
+  assert.equal(await found(ask, {}), 0);
+  assert.equal((await ask('DOM.performSearch', { query: 'Order 42' })).resultCount, 1, 'the page is still searched');
   // What the error says to use instead works, and leaves the fields out.
   const text = await call('dia_evaluate', { expression: 'document.body.innerText', awaitPromise: true, returnByValue: true });
   assert.ok(!text.isError, JSON.stringify(text));
   assert.match(text.content[0].text, /Order 42/);
-  assert.doesNotMatch(text.content[0].text, /hunter|8362/);
+  assert.doesNotMatch(text.content[0].text, ANY);
 });
