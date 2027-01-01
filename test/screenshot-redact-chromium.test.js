@@ -518,6 +518,9 @@ for (const [what, before, after, background] of [
   ['gets its height', `${IN_VIEW}; ${frameStyle('height: 0; border: 0')}`, frameStyle('border: 0')],
   ['is no longer display: none', `${IN_VIEW}; ${frameStyle('display: none')}`, frameStyle('')],
   ['is no longer visibility: hidden', `${IN_VIEW}; ${frameStyle('visibility: hidden')}`, frameStyle('')],
+  // Its own transition runs whenever its style changes, so also when it is hidden for the image, or no longer is.
+  ['is no longer visibility: hidden, with a transition,', `${IN_VIEW}; ${frameStyle('transition: all .3s; visibility: hidden')}`, frameStyle('transition: all .3s')],
+  ['moves up into view, with a transition that starts late,', frameStyle('transition: all .3s .2s'), IN_VIEW],
   ['is in a part of the page that opens', `${IN_VIEW}; { const details = document.createElement('details'), frame = document.querySelector('iframe'); frame.before(details); details.append(frame); }`, `document.querySelector('details').open = true`]
 ]) for (const [when, step] of [['once it was asked about', afterAsked], ['as the image is taken', () => isCapture]]) {
   test(`a payment iframe that ${what} ${when} is in the image, with dots`, hanging, async () => {
@@ -546,6 +549,63 @@ for (const [what, before, after, background] of [
     assert.ok(images[0] === images[1] && !raws.includes(images[0]), 'other digits, same image');
   });
 }
+
+const isLeaveOut = ({ params }) => params?.arguments?.[0]?.value === 'leaveOut';
+for (const [what, before, after] of [
+  // The page's own style wins over what hides it, so its cover is waited for after all.
+  ['cannot be hidden and is scrolled into view', frameStyle('visibility: visible !important'), 'scrollTo(0, 9999)'],
+  // The page gets to the question only after it was given up on, and must not hide the iframe then.
+  ['is scrolled into view by a page that was too busy to be asked', '1', `setTimeout(() => { const start = performance.now(); while (performance.now() - start < 900); setTimeout(scrollTo, 100, 0, 9999); }, 0)`]
+]) test(`a payment iframe that ${what} is in the image, with dots`, hanging, async () => {
+  const images = [];
+  for (const values of [FIRST, SECOND]) {
+    const page = await open('/below');
+    await evaluate(page, `${before}; 1`);
+    await fill(page, values);
+    const taken = await during(async () => { await evaluate(page, `${after}; 1`); await sleep(50); }, () => cdp.screenshotTarget(page), isLeaveOut);
+    assert.equal(typeof taken.image, 'string', String(taken.image?.message));
+    assert.equal(taken.images, 1);
+    images.push(taken.image);
+    assert.ok(await settled(() => cdp.screenshotTarget(page), 'masked') === taken.image, 'as it is when nothing moves');
+    assert.ok(await settled(() => rawCapture(page), 'raw') !== taken.image);
+    await closeAll();
+  }
+  assert.ok(images[0] === images[1], 'other digits, same image');
+});
+
+test('an iframe is hidden only as long as the image needs it, and only if it is known to be', options, async () => {
+  const page = await open('/blank');
+  // `frame` is further down than the tab shows. Timers that still run are counted.
+  const run = (style, script) => evaluate(page, inPage(`document.body.innerHTML = '<div></div><iframe></iframe>';
+    const frame = document.querySelector('iframe'), space = document.querySelector('div'), HIDDEN = 'data-pill-screenshot-hidden', timers = new Set();
+    const own = { setTimeout: window.setTimeout, clearTimeout: window.clearTimeout }, later = own.setTimeout.bind(window), stop = own.clearTimeout.bind(window);
+    window.setTimeout = (...args) => { const id = later(...args); timers.add(id); return id; };
+    window.clearTimeout = id => { timers.delete(id); stop(id); };
+    const turn = () => new Promise(resolve => requestAnimationFrame(() => later(resolve, 50)));
+    const ask = (action, more) => fieldMask.call(frame, action, { ...options, whetherShown: true, paintMs: 3000, ...more });
+    const told = ({ covered, uncovered, shown }) => [covered, uncovered, shown, frame.getAttribute(HIDDEN)].join();
+    try {
+      space.style.height = '3000px'; frame.style.cssText = '${style}'; await turn();
+      fieldMask('mask', options);
+      ${script}
+    } finally { fieldMask('unmask', options); Object.assign(window, own); }`)); // or the next one takes its sheet for another server's
+  const unmask = `[fieldMask('unmask', options).uncovered, frame.getAttribute(HIDDEN)].join()`;
+  assert.equal(await run('', `const reply = told(await ask('leaveOut')), left = timers.size; return [reply, left, ${unmask}, timers.size].join(' ');`), '1,0,false,1 1 0, 0', 'no timer but the one that takes the mask off');
+  // One that the page's own style shows all the same. That it was tried must not spoil the image.
+  const WINS = 'visibility: visible !important';
+  assert.equal(await run(WINS, `const reply = told(await ask('leaveOut')); space.style.height = ''; await turn(); return [reply, ${unmask}].join(' ');`), '1,1,false, 0,');
+  assert.equal(await run(WINS, `frame.setAttribute(HIDDEN, '1'); return told(await ask('leaveOut'));`), '1,1,false,1', 'what another server set stays');
+  // An answer that comes too late.
+  for (const style of ['', 'visibility: hidden']) assert.equal(await run(style, `const reply = told(await ask('leaveOut', { deadline: Date.now() - 1 })); space.style.height = ''; await turn(); return [reply, ${unmask}].join(' ');`), '0,0,true, 0,', style);
+  assert.equal(await run('', `const reply = ask('leaveOut', { deadline: Date.now() + 100 }), start = performance.now(); while (performance.now() - start < 200); return told(await reply);`), '0,0,true,', 'begun in time');
+  // One that is in view and hidden already, by another server or by such an answer: what the page itself does counts.
+  for (const [style, shown] of [['visibility: hidden', false], ['', true], ['transition: all .3s .2s', true]]) {
+    assert.equal(await run(style, `space.style.height = ''; frame.setAttribute(HIDDEN, '1'); await turn(); return told(await ask('hide'));`), `1,0,${shown},1`, style);
+  }
+  // Its own transition does not run when it is shown again.
+  assert.equal(await run('transition: all .3s .2s', `let ran = 0; frame.addEventListener('transitionrun', () => { ran++; });
+    await ask('leaveOut'); await turn(); const reply = ${unmask}, { visibility } = getComputedStyle(frame); await turn(); return [reply, visibility, ran].join(' ');`), '0, visible 0');
+});
 
 test('a payment iframe that stays out of view has the image taken once, whatever else the page does', options, async () => {
   const page = await open('/below');

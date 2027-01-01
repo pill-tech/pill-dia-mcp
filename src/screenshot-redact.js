@@ -13,7 +13,7 @@ const CHILD_STEP_MS = 1500, CHILD_BUDGET_MS = 6000, CLEAR_STEP_MS = 2000;
 // How long a document may take to draw its cover. A busy one draws only between its tasks.
 const PAINT_MS = 4000, CHILD_PAINT_MS = 2500;
 // How long the page may take, in all, to tell whether an iframe is in view, before its cover is waited for after all.
-const VIEW_MS = 500;
+const VIEW_MS = 500, VIEW_STEP_MS = 50; // with less than the second left, it is not asked any more
 const MAX_CAPTURES = 3;
 // The page takes the mask off by itself if this process dies or loses the tab first. Longer than any capture may run.
 const RESTORE_MS = 120_000;
@@ -27,7 +27,7 @@ export function isPaymentHost(url) {
 // Runs in the page, in an isolated world, from its own source text: it can use nothing outside itself. It answers with
 // counts only, as a field's value must never leave the page, and for a PDF with the page's address and title, which
 // Chromium puts in it. `emulated`: the caller set the page's media type, so printing does not change it.
-export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, whetherShown = false, beyondViewport = false, print = false, emulated = false }) {
+export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, deadline, whetherShown = false, beyondViewport = false, print = false, emulated = false }) {
   const MASKED = 'data-pill-screenshot-masked', OPAQUE = 'data-pill-screenshot-masked-opaque', HIDDEN = 'data-pill-screenshot-hidden', PINNED = 'data-pill-screenshot-style';
   const masks = globalThis.__pillScreenshotMasks ||= new Map();
   // Repeated ids that no element has: more specific than a page's own !important rule.
@@ -37,7 +37,8 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
   const css = `[${MASKED}="1"]${strong} { -webkit-text-security: disc !important; text-security: disc !important; transition: none !important; }
 [${OPAQUE}="1"]${strong} { color: transparent !important; ${clear} -webkit-text-stroke: 0 transparent !important; caret-color: transparent !important; }
 [${OPAQUE}="1"]${strong}::selection { color: transparent !important; ${clear} }
-[${HIDDEN}="1"]${strong} { visibility: hidden !important; transition: none !important; }`;
+[${HIDDEN}]${strong} { transition: none !important; }
+[${HIDDEN}="1"]${strong} { visibility: hidden !important; }`;
 
   const FIELDS = 'input, textarea, select', FRAMES = 'iframe, frame, object, embed, fencedframe';
   const NO_TEXT = new Set(['hidden', 'button', 'submit', 'reset', 'image', 'checkbox', 'radio', 'file', 'range', 'color']);
@@ -105,7 +106,7 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
       const kept = JSON.parse(element.getAttribute(PINNED));
       if (kept?.was && typeof kept.was === 'object') return kept;
     } catch { /* The page wrote it. */ }
-    return mask.styles.get(element);
+    return mask?.styles.get(element);
   };
   const pin = (mask, element, [name, value]) => {
     if (hasPin(element, [name, value])) return;
@@ -145,11 +146,30 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
     mask.roots.add(root);
   };
   const hide = (mask, frame) => {
+    const wasKnown = mask.frames.has(frame), wasHidden = frame.hasAttribute(HIDDEN); // maybe by another server's capture
     cover(mask, frame.getRootNode());
     mask.frames.add(frame);
     frame.setAttribute(HIDDEN, '1');
     if (print) pin(mask, frame, GONE);
-    return isHidden(frame);
+    if (isHidden(frame)) return true;
+    if (print) return false; // no PDF is made then
+    // The page's own style wins. The caller may have its cover drawn instead, so 'unmask' must not expect it to be hidden.
+    if (!wasKnown) mask.frames.delete(frame);
+    if (!wasHidden) frame.removeAttribute(HIDDEN);
+    return false;
+  };
+  // What `ask` tells of a frame as the page has it, though it is hidden here or for another server's capture, which still
+  // needs that: it is hidden again at once, before anything can be drawn. Its own transition stays off meanwhile, or it
+  // would only begin to show. For a PDF, it is hidden in its own style too.
+  const asPageHasIt = (frame, ask) => {
+    const before = frame.getAttribute(HIDDEN), wasPinned = hasPin(frame, GONE);
+    frame.setAttribute(HIDDEN, '0');
+    if (wasPinned) unpin(masks.get(token), frame);
+    try { return ask(); }
+    finally {
+      if (wasPinned && !hasPin(frame, GONE)) frame.style.setProperty(...GONE, 'important');
+      if (before === null) frame.removeAttribute(HIDDEN); else frame.setAttribute(HIDDEN, before);
+    }
   };
   const restore = () => {
     const mask = masks.get(token);
@@ -160,17 +180,20 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
     for (const { observer } of mask.left) observer.disconnect();
     mask.media?.removeEventListener('change', mask.onPrint);
     for (const name of ['beforeprint', 'afterprint']) window.removeEventListener(name, mask.onPrint);
-    for (const root of mask.roots) root.adoptedStyleSheets = [...root.adoptedStyleSheets].filter(sheet => sheet !== mask.sheet);
-    if (mask.pulse) document.adoptedStyleSheets = [...document.adoptedStyleSheets].filter(sheet => sheet !== mask.pulse);
     // Another server's capture of the same page may still need them.
-    const inUse = root => [...root.adoptedStyleSheets || []].some(sheet => sheet.cssRules[0]?.selectorText?.includes(MASKED));
+    const inUse = root => [...root.adoptedStyleSheets || []].some(sheet => sheet !== mask.sheet && sheet.cssRules[0]?.selectorText?.includes(MASKED));
     // Nor may that one know all that was covered here, so the last to leave puts back what any of them pinned.
     const pinned = [...mask.roots].flatMap(root => [...root.querySelectorAll(`[${PINNED}]`)]);
-    for (const element of new Set([...mask.fields, ...mask.frames, ...pinned])) {
-      if (inUse(element.getRootNode())) continue;
-      unpin(mask, element);
-      for (const name of [MASKED, OPAQUE, HIDDEN, PINNED]) element.removeAttribute(name);
-    }
+    const done = [...new Set([...mask.fields, ...mask.frames, ...pinned])].filter(element => !inUse(element.getRootNode()));
+    for (const element of done) unpin(mask, element);
+    // Shown while its own transition is still off. It would run otherwise, and one with a delay would keep the iframe out
+    // of the next image as well.
+    const hidden = done.filter(element => mask.frames.has(element) || element.hasAttribute(HIDDEN));
+    for (const element of hidden) element.setAttribute(HIDDEN, '0');
+    for (const element of hidden) isHidden(element); // has the style worked out
+    for (const root of mask.roots) root.adoptedStyleSheets = [...root.adoptedStyleSheets].filter(sheet => sheet !== mask.sheet);
+    if (mask.pulse) document.adoptedStyleSheets = [...document.adoptedStyleSheets].filter(sheet => sheet !== mask.pulse);
+    for (const element of done) for (const name of [MASKED, OPAQUE, HIDDEN, PINNED]) element.removeAttribute(name);
   };
 
   // A PDF has the title, and the address in its header or footer, as they are while it is made.
@@ -250,8 +273,8 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
     const hideThis = () => ({ covered: 1, uncovered: masks.has(token) && hide(masks.get(token), this) ? 0 : 1 });
     // One without opacity may be about to fade in, and is drawn meanwhile, so it is not left out early.
     const isShown = () => this.checkVisibility({ opacityProperty: always, visibilityProperty: true });
-    // As the page has it, so before it is hidden here. Another server's capture may have hidden it.
-    const isVisible = this.hasAttribute(HIDDEN) || isShown();
+    // Before it is hidden here. Another server's capture may have hidden it, or an answer that was not waited for.
+    const isVisible = this.hasAttribute(HIDDEN) ? asPageHasIt(this, isShown) : isShown();
     const state = always ? hideThis() : undefined;
     if (always && !whetherShown) return state;
     const hasSize = () => { const { width, height } = this.getBoundingClientRect(); return width > 0 && height > 0; };
@@ -259,13 +282,17 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
     // where the page shows it. Nothing tells of one that had no size, or that the page did not show, so 'unmask' asks.
     const left = { frame: this, seen: false, hadSize: hasSize(), hasSize, isVisible, isShown };
     const watch = () => { const mask = masks.get(token); if (mask) mask.left.push(left); else left.observer.disconnect(); };
+    // The caller no longer waits, and has the cover drawn instead, which an iframe that is hidden now would not be.
+    const isLate = () => !always && Date.now() > deadline;
     return new Promise(resolve => {
-      let answered = false;
-      const answer = shown => {
+      let answered = false, timer;
+      const answer = inView => {
         if (answered) return;
         answered = true;
+        clearTimeout(timer);
+        const shown = inView || isLate();
         const reply = { ...state || (shown ? { covered: 0, uncovered: 0 } : hideThis()), shown };
-        if (shown) left.observer.disconnect(); else watch();
+        if (shown || reply.uncovered) left.observer.disconnect(); else watch();
         resolve(reply);
       };
       left.note = entries => { if (answered && entries.some(({ isIntersecting }) => isIntersecting)) left.seen = true; };
@@ -277,7 +304,7 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
         answer(always ? width > 0 && height > 0 : isIntersecting);
       }, { threshold: [0, 1e-7], ...beyondViewport ? { rootMargin: '1000000px' } : {} }); // the second tells when an edge becomes more
       left.observer.observe(this);
-      if (isVisible) setTimeout(answer, paintMs, true);
+      if (isVisible && !isLate()) timer = setTimeout(answer, paintMs, true);
       else answer(false);
     });
   }
@@ -301,9 +328,7 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
         const { frame, observer, hadSize, hasSize, isVisible, isShown } = left;
         left.note(observer.takeRecords());
         if (!frame.isConnected || !(left.seen || (!hadSize && hasSize()))) continue;
-        frame.removeAttribute(HIDDEN); // as the page has it, and put back at once, as another server's capture may need it
-        if (isVisible || isShown()) frames.add(frame);
-        frame.setAttribute(HIDDEN, '1');
+        if (isVisible || asPageHasIt(frame, isShown)) frames.add(frame);
       }
       if (!print) return { uncovered: fields.size + frames.size };
       // Chromium prints the page's own document whatever else it prints, so one that was not told of it was not checked.
@@ -468,8 +493,13 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
 
   // From the document that holds the iframe, which answers when the iframe's own process does not. Whether it is shown.
   async function hideFrame(parent, frameId, whetherShown, action = 'hide') {
-    const optional = action === 'leaveOut', until = performance.now() + VIEW_MS, step = parent === top ? CLEAR_STEP_MS : CHILD_STEP_MS;
-    const limit = () => optional ? Math.max(1, until - performance.now()) : step;
+    const optional = action === 'leaveOut', until = performance.now() + Math.min(timeoutMs, VIEW_MS), step = parent === top ? CLEAR_STEP_MS : CHILD_STEP_MS;
+    const limit = () => {
+      if (!optional) return step;
+      const ms = until - performance.now();
+      if (ms < VIEW_STEP_MS) throw refusal('a frame');
+      return ms;
+    };
     const { backendNodeId } = await command(parent, 'DOM.getFrameOwner', { frameId }, { ms: limit(), optional });
     for (const frame of parent.frames.filter(({ covered }) => covered)) {
       const { executionContextId } = frame;
@@ -477,8 +507,9 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
       try { ({ object } = await command(parent, 'DOM.resolveNode', { backendNodeId, executionContextId }, { ms: limit(), optional })); }
       catch (error) { if (error?.cdpProtocolError) continue; throw error; } // not this document's
       if (!object?.objectId) continue;
+      // The page has half of it, so that its answer is still waited for. After that it must not hide the iframe any more.
       const ms = limit();
-      const state = await run(parent, action, { objectId: object.objectId }, { whetherShown, beyondViewport, paintMs: optional ? ms : ms / 2 }, ms, optional);
+      const state = await run(parent, action, { objectId: object.objectId }, { whetherShown, beyondViewport, paintMs: ms / 2, ...optional ? { deadline: Date.now() + ms / 2 } : {} }, ms, optional);
       if (state.wrongDocument) continue; // Chromium hands a node to any document of the same process
       if (optional && state.shown !== false) return true; // not hidden
       parent.hidden.add(frameId);
@@ -579,10 +610,11 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
     if (!leftOut.has(frameId)) leftOut.set(frameId, (async () => {
       try { if (await hideFrame(top, frameId, true, 'leaveOut')) return false; }
       catch (error) { if (!isFrameProblem(error)) throw error; return false; }
-      if (outer !== top) outer.out = true;
       return true;
     })());
-    return leftOut.get(frameId);
+    const isLeftOut = await leftOut.get(frameId);
+    if (isLeftOut && outer !== top) outer.out = true; // also a later session of the same iframe
+    return isLeftOut;
   }
   // Chromium captures what a document drew last, and a busy one may not have drawn since it was covered.
   async function drawFrame(session, frame) {

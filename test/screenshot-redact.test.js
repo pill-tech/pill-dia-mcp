@@ -344,6 +344,36 @@ test('a page that is slow to tell whether an iframe is in view is not asked for 
   assert.deepEqual([...steps].map(step => f.sent.filter(({ method }) => method === step).length), [1, 1]);
   assert.deepEqual(f.actions('leaveOut'), []);
   assert.ok(f.actions('drawn').includes('CARD'), 'its cover is waited for');
+  reset(t);
+  // Nothing more is sent when hardly any of it is left.
+  const late = browser(t, { frames: [STRIPE], on: ({ id, method, socket }) => {
+    if (method !== 'DOM.getFrameOwner') return undefined;
+    setTimeout(() => socket.emit({ id, result: { backendNodeId: 5 } }), 470);
+    return 'hang';
+  } });
+  assert.equal(await screenshotTarget(target), IMAGE);
+  assert.equal(late.sent.some(({ method }) => method === 'DOM.resolveNode'), false);
+  reset(t);
+  // The page stops well before it is given up on, also if it gets to the question late.
+  let left;
+  const asked = browser(t, { frames: [STRIPE], on: ({ action, params }) => { if (action === 'leaveOut') left = params.arguments[1].value.deadline - Date.now(); return undefined; } });
+  await screenshotTarget(target);
+  assert.ok(left > 0 && left <= 250, `${left} ms`);
+  assert.ok(asked.sent.find(({ action }) => action === 'leaveOut').params.arguments[1].value.paintMs <= 250);
+});
+
+test('an iframe that is left out stays so when it loads another document in a process of its own', async t => {
+  let once = true;
+  const again = { ...STRIPE, session: 'S-AGAIN' };
+  const f = browser(t, { frames: [STRIPE], on: request => {
+    if (request.action === 'leaveOut' && once) { once = false; f.remove(STRIPE); f.add(again); }
+    return answers('leaveOut', 'iframe-element', { covered: 1, uncovered: 0, shown: false })(request)
+      || (request.sessionId === 'S-AGAIN' && ['drawn', 'unmask'].includes(request.action) ? protocolError('Internal error') : undefined);
+  } });
+  assert.equal(await screenshotTarget(target), IMAGE);
+  assert.ok(f.sent.some(({ action, sessionId }) => action === 'mask' && sessionId === 'S-AGAIN'), 'covered before it was asked about');
+  assert.equal(f.actions('leaveOut').length, 1);
+  assert.equal(f.captured(), 1, 'what is in it cannot be in the image');
 });
 
 test('a page in the background is woken only to draw a cover, and only until its image is taken', async t => {
