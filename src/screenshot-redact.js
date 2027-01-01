@@ -311,7 +311,7 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, deadl
 
   if (action === 'unmask') {
     const mask = masks.get(token);
-    if (!mask) return { uncovered: 1 };
+    if (!mask) return { uncovered: 1, lost: true };
     try {
       if (print) noteAddress(mask);
       // What the page added, drew or uncovered while it was captured, also if it took it out again. A frame put back in
@@ -334,7 +334,9 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, deadl
       // Chromium prints the page's own document whatever else it prints, so one that was not told of it was not checked.
       const checked = window !== top || mask.printed || (mask.announced && (emulated || mask.wasPrint));
       const kept = !mask.shownInPrint && checked && [...mask.roots].every(root => hasSheet(mask, root));
-      return { uncovered: fields.size + frames.size + (kept ? 0 : 1), shownInPrint: mask.shownInPrint, taken: mask.taken, addresses: mask.addresses };
+      // Once a field was seen to show, nothing is checked anymore: the page may have taken one out since.
+      const taken = mask.taken || (mask.shownInPrint && [...mask.fields].some(field => !field.isConnected && field.value));
+      return { uncovered: fields.size + frames.size + (kept ? 0 : 1), shownInPrint: mask.shownInPrint, taken, addresses: mask.addresses };
     } finally { restore(); }
   }
 
@@ -408,18 +410,21 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, deadl
 }
 
 // Never quotes the page. Its words must not read as a lost connection either (see isStaleCdpError and errorTag).
-function unmaskedError(print, where, cause, advice = 'Wait for the page to finish loading and try again') {
-  return Object.assign(new Error(`${print ? 'No PDF was made' : 'No screenshot was taken'}: the card and password fields in ${where} could not be hidden first, so the ${print ? 'PDF' : 'image'} could have shown them. ${advice}, or read it with dia_page_state.`, cause && { cause }),
+function unmaskedError(print, where, cause, advice = 'Wait for the page to finish loading and try again, or read it with dia_page_state') {
+  return Object.assign(new Error(`${print ? 'No PDF was made' : 'No screenshot was taken'}: the card and password fields in ${where} could not be hidden first, so the ${print ? 'PDF' : 'image'} could have shown them. ${advice}.`, cause && { cause }),
     { unmasked: true });
 }
-const PRINT_ADVICE = 'Trying again will not help, as the page does that each time. Take a screenshot instead';
-const shownInPrintError = () => unmaskedError(true, 'the page, whose own script shows, changes or takes them out when it is printed,', undefined, PRINT_ADVICE);
-// The documents, as frame id to loader id, that are not printed again until they are loaded anew. A page that puts the text
-// of its field in its place as it is printed puts the field back once it is told that the print is over. Chromium tells it
-// when it next draws the page, so late for a busy one, and never for a tab in the background. Until then the digits are text
-// like any other, which the next PDF would have: no field is left to cover. `taken`: whether the page was seen to do that, or
-// did not tell in time.
-const unprintable = new Map();
+const SHOWN_IN_PRINT = 'the page, whose own script shows, changes or takes them out when it is printed,';
+const shownInPrintError = () => unmaskedError(true, SHOWN_IN_PRINT, undefined, 'Trying again will not help, as the page does that each time. Take a screenshot instead, or read it with dia_page_state');
+// The documents, as frame id to loader id, that are neither printed nor captured again until they are loaded anew. A page that
+// puts the text of its field in its place as it is printed puts the field back once it is told that the print is over. Chromium
+// tells it when it next draws the page, so late for a busy one, and never for a tab in the background. Until then the digits are
+// text like any other, which the next PDF or image would have: no field is left to cover. `taken`: whether the page was seen to
+// do that, or did not tell, as it was too busy or a dialog held it.
+const uncoverable = new Map();
+const uncoverableError = (print, taken) => taken
+  ? unmaskedError(print, print ? SHOWN_IN_PRINT : 'the page, whose own script took them out when it was printed,', undefined, `The page may hold them as text now, so load it again before you capture it${print ? '. Another PDF will not help, as the page does that each time: take a screenshot then' : ''}`)
+  : unmaskedError(print, 'the page, which did not answer in time once it was printed,', undefined, 'Load the page again and try again');
 const isGone = error => error?.cdpProtocolError === true && /No frame (?:for|with) given id|Frame with the given id (?:was not|does not)|Session with given id not found/i.test(error.message);
 const isReloaded = error => error?.cdpProtocolError === true && /Cannot find (?:default )?(?:execution )?context|context (?:was|with) (?:destroyed|specified id)|navigated or closed/i.test(error.message);
 // What one frame can cause. Anything else (a dialog, a cancelled call, a lost connection) ends the capture as it is.
@@ -438,7 +443,7 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
   const refusal = (...args) => unmaskedError(print, ...args);
   const token = randomUUID();
   let deadline; // for all iframe sessions together, from when the page itself is covered
-  let shownInPrint = false, secret; // why it refuses the PDF, if the page's address or title does
+  let shownInPrint = false, taken = false, secret; // why it refuses the PDF, if the page's address or title does
   let asleep = false, awake = false, filmed; // whether this mask started a screencast, once it tried to
   // A session's `frames` are the documents its process holds, `hidden` the ids of those its page hides.
   const top = { id: undefined, depth: 0, frames: [], hidden: new Set(), parent: null, gone: false, out: false };
@@ -480,8 +485,8 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
   async function maskFrame(session, { id, loaderId, url, parentId }) {
     for (let attempt = 0; ; attempt++) {
       try {
-        const known = print && unprintable.get(id);
-        if (known && known.loaderId === loaderId) throw known.taken ? shownInPrintError() : refusal('the page, which did not answer in time once it was printed,', undefined, 'Load the page again and try again');
+        const known = uncoverable.get(id);
+        if (known && known.loaderId === loaderId) throw uncoverableError(print, known.taken);
         const world = await command(session, 'Page.createIsolatedWorld', { frameId: id, worldName: WORLD, grantUniveralAccess: false });
         const executionContextId = world?.executionContextId;
         if (!Number.isInteger(executionContextId)) throw refusal('the page');
@@ -540,7 +545,7 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
       shown = true;
     }
     // Chromium does not draw one that is scrolled away, however long the caller waits.
-    if (payment && shown) throw refusal(`the payment frame of ${new URL(url).hostname}`, error, beyondViewport && !print ? 'Scroll that frame into view and try again' : undefined);
+    if (payment && shown) throw refusal(`the payment frame of ${new URL(url).hostname}`, error, beyondViewport && !print ? 'Scroll that frame into view and try again, or read it with dia_page_state' : undefined);
   }
 
   async function maskSession(session) {
@@ -649,7 +654,7 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
   }
 
   // Whether each document that may be in the image is one that was covered, and still was.
-  async function verify(always) {
+  async function verify(always, captured) {
     const sessions = [top, ...children.values()].filter(session => !session.gone);
     const ask = async (session, method, params) => {
       try { return { reply: await Promise.race([send(method, params, { ...always, sessionId: session.id }), ...session === top ? [] : [session.left]]) }; }
@@ -661,7 +666,10 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
           arguments: [{ value: 'unmask' }, { value: { token, fieldNames: SCREENSHOT_FIELD.source, print, emulated } }], returnByValue: true, silent: true });
         const state = reply?.result?.value;
         if (state?.shownInPrint) shownInPrint = true;
-        if (print && frame.covered && !isFrameOut(session, frame.id) && (state?.taken || (error?.timeoutMs !== undefined && !error.tag))) unprintable.set(frame.id, { loaderId: frame.loaderId, taken: state?.taken === true });
+        if (state?.taken) taken = true;
+        // Without an answer, whatever kept it from one, it is not known what the page did. Before the print it did nothing.
+        const unknown = captured && (!state || state.lost) && !isGone(error) && !isReloaded(error);
+        if (print && frame.covered && !isFrameOut(session, frame.id) && (state?.taken || unknown)) uncoverable.set(frame.id, { loaderId: frame.loaderId, taken: state?.taken === true });
         let kept = frame.covered && state?.uncovered === 0;
         if (print && session === top && frame.id === top.main) {
           secret ||= refusedIn(state?.addresses);
@@ -706,10 +714,11 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
       } catch (error) { throw error?.cdpProtocolError === true ? refusal('the page', error) : error; }
     },
     // Whether every field stayed covered until now. Runs whatever became of the capture, or of the call it was for.
-    async clear() {
+    // `captured`: whether it was asked for at all.
+    async clear(captured) {
       const always = { timeoutMs: CLEAR_STEP_MS, always: true };
       let covered = false, clean = true;
-      try { covered = await verify(always); } catch { /* Not known to be covered. */ }
+      try { covered = await verify(always, captured); } catch { /* Not known to be covered. */ }
       const undo = async (method, params) => { try { await send(method, params, always); } catch { clean = false; } };
       if (awake) await undo('Emulation.setFocusEmulationEnabled', { enabled: false });
       // While a dialog holds the page, it is not uncovered yet, and the image that was given up on still has to be drawn.
@@ -723,7 +732,7 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
       stopEvents();
       // One that came up to now may have been in the image, and was not covered.
       if ([...children.values()].some(child => !child.started && !isOut(child))) covered = false;
-      return { covered, clean, held, attached: children.size > 0, shownInPrint, secret };
+      return { covered, clean, held, attached: children.size > 0, shownInPrint, taken, secret };
     }
   };
 }
@@ -741,12 +750,13 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
 export async function captureMasked(page, capture) {
   for (let attempt = 1; ; attempt++) {
     const mask = createMask(page);
-    let result, state;
+    let result, state, captured = false;
     try {
       await mask.apply();
+      captured = true;
       result = await capture();
     } finally {
-      state = await mask.clear();
+      state = await mask.clear(captured);
       if (state.attached) page.onDetach?.();
       if (!state.clean) page.onUnclean?.();
     }
@@ -754,6 +764,6 @@ export async function captureMasked(page, capture) {
     if (state.covered) return result;
     // That clean-up may run at any time from now, and would end what the next try relies on to hear of new iframes.
     if (state.held) throw state.held instanceof Error ? state.held : unmaskedError(page.print, 'the page');
-    if (attempt === MAX_CAPTURES) throw state.shownInPrint ? shownInPrintError() : unmaskedError(page.print, 'the page, which kept changing,');
+    if (attempt === MAX_CAPTURES) throw state.taken ? uncoverableError(page.print, true) : state.shownInPrint ? shownInPrintError() : unmaskedError(page.print, 'the page, which kept changing,');
   }
 }

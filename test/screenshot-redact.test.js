@@ -17,8 +17,9 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
 
 // frames: { id, url, loader, session (of its own when out of process), parent }. `on(request)` may answer in place of the page:
 // { result }, { error } or 'hang'. `add` and `remove` change the page's frames as Chromium reports it.
+let loads = 0;
 function browser(t, { frames = [], on = () => undefined } = {}) {
-  const sent = [], sockets = [];
+  const sent = [], sockets = [], loaded = `LOADER-${++loads}`; // another document than that of the browser before
   const all = [{ id: 'MAIN', url: target.url, session: undefined }, ...frames];
   const contexts = new Map(); // execution context -> frame
   let watcher; // the connection that hears of the page's iframes
@@ -45,7 +46,7 @@ function browser(t, { frames = [], on = () => undefined } = {}) {
       const own = all.find(frame => (frame.session || frame.id === 'MAIN') && frame.session === sessionId);
       if (!own) return this.emit({ id, ...protocolError('Session with given id not found.') });
       if (method === 'Page.getFrameTree') {
-        const tree = frame => ({ frame: { id: frame.id, url: frame.url, loaderId: frame.loader || 'FIRST' }, childFrames: all.filter(child => child.parent === frame.id && !child.session).map(tree) });
+        const tree = frame => ({ frame: { id: frame.id, url: frame.url, loaderId: frame.loader || loaded }, childFrames: all.filter(child => child.parent === frame.id && !child.session).map(tree) });
         return reply({ frameTree: tree(own) });
       }
       if (method === 'Target.setAutoAttach') {
@@ -936,29 +937,72 @@ test('the error tells a page that shows its fields in print from one that keeps 
   }
 });
 
-// What it put in the place of a field is text by then, which nothing covers.
-test('a document that took a filled field out as it was printed, or did not tell in time, is not printed again until it is loaded anew', async t => {
-  const unmasked = { uncovered: 1, shownInPrint: true, taken: true, addresses: [[target.url, 'Checkout']] };
+// What it put in the place of a field is text by then, which nothing covers: not in a PDF, nor in an image.
+const AGAIN = /whose own script shows, changes or takes them out when it is printed,.* load it again before you capture it\. Another PDF will not help, .* take a screenshot then\./;
+const UNANSWERED = /which did not answer in time once it was printed,.* Load the page again and try again\./;
+const ended = (value, more) => ({ result: { result: { type: 'object', value }, ...more } }), TOOK = { uncovered: 1, shownInPrint: true, taken: true, addresses: [[target.url, 'Checkout']] };
+// Answers the first `unmask` of a document with `answer`, and gives its loader id.
+const firstUnmask = (loader, answer) => { let first = true; return ({ method, action, sessionId, socket }) => {
+  if (method === 'Page.getFrameTree' && !sessionId) return { result: { frameTree: { frame: { id: 'MAIN', url: target.url, loaderId: loader() } } } };
+  if (action === 'unmask' && first) { first = false; return typeof answer === 'function' ? answer(socket) : answer; }
+  return undefined;
+}; };
+async function isRefused(f, text) {
+  const image = await tools()('dia_screenshot'), reply = await print();
+  for (const { isError, content } of [image, reply]) { assert.equal(isError, true); assert.equal(JSON.stringify(content).includes(IMAGE), false); }
+  assert.match(reply.content[0].text, text);
+  assert.match(image.content[0].text, /No screenshot was taken: .* [Ll]oad (?:it|the page) again /);
+  assert.deepEqual([printed(f), f.captured()], [1, 0], 'not tried again');
+}
+test('a document that took a filled field out as it was printed, or did not tell, is not printed or captured again until it is loaded anew', async t => {
   for (const [what, answer, text] of [
-    ['taken', { result: { result: { type: 'object', value: unmasked } } }, /whose own script shows, changes or takes them out when it is printed,/],
-    ['late', 'hang', /which did not answer in time once it was printed,.* Load the page again and try again/]
+    ['taken', ended(TOOK), AGAIN], ['late', 'hang', UNANSWERED], ['failed', ended(undefined, { exceptionDetails: {} }), UNANSWERED], ['lost', ended({ uncovered: 1, lost: true }), UNANSWERED]
   ]) {
-    let loaderId = `${what}-1`, first = true;
-    const f = browser(t, { on: ({ method, action, sessionId }) => {
-      if (method === 'Page.getFrameTree' && !sessionId) return { result: { frameTree: { frame: { id: 'MAIN', url: target.url, loaderId } } } };
-      if (action === 'unmask' && first) { first = false; return answer; }
-      return undefined;
-    } });
-    for (let i = 0; i < 2; i++) {
-      const reply = await print();
-      assert.equal(reply.isError, true, what); assert.match(reply.content[0].text, text);
-      assert.equal(JSON.stringify(reply).includes(IMAGE), false);
-    }
-    assert.equal(printed(f), 1, 'not tried again');
+    let loaderId = `${what}-1`;
+    const f = browser(t, { on: firstUnmask(() => loaderId, answer) }), reply = await print();
+    assert.equal(reply.isError, true, what); assert.match(reply.content[0].text, text);
+    await isRefused(f, text);
     loaderId = `${what}-2`;
     assert.ok(!(await print()).isError, 'another document');
+    assert.ok(!(await tools()('dia_screenshot')).isError);
     closeDownloadSubscriptions(); t.mock.restoreAll();
   }
+});
+
+test('a document that a dialog kept from telling what it did as it was printed is not printed or captured again either', async t => {
+  let loaderId = 'dialog-1';
+  const f = browser(t, { on: request => {
+    if (request.method === 'Page.handleJavaScriptDialog') request.socket.emit({ method: 'Page.javascriptDialogClosed', params: {} });
+    return firstAnswer(request);
+  } });
+  const firstAnswer = firstUnmask(() => loaderId, socket => { socket.emit({ method: 'Page.javascriptDialogOpening', params: { type: 'alert', message: 'Printed', url: target.url } }); return 'hang'; });
+  await ownerContext.run({ sessionId: 'dialog-printed' }, async () => {
+    await callTarget(target, 'Page.enable', {}, undefined, { persistSession: true });
+    await assert.rejects(callTarget(target, 'Page.printToPDF', {}, undefined, { useOwnerSession: true }), { tag: 'modal_dialog' });
+    await callTarget(target, 'Page.handleJavaScriptDialog', { accept: true });
+    await isRefused(f, UNANSWERED);
+    loaderId = 'dialog-2';
+    assert.ok(!(await print()).isError, 'another document');
+  });
+});
+
+test('a document that was not printed, or is gone, is not held against the page', async t => {
+  let f = browser(t, { frames: [STRIPE], on: request => request.method === 'Page.createIsolatedWorld' && request.frame === 'CARD' && !failed ? (failed = true, protocolError('No')) : late(request) }), failed = false;
+  const late = (first => ({ action, frame }) => action === 'unmask' && frame === 'MAIN' && first ? (first = false, 'hang') : undefined)(true);
+  assert.match((await print()).content[0].text, /the payment frame of js\.stripe\.com/);
+  assert.equal(printed(f), 0);
+  assert.ok(!(await print()).isError, 'it did not answer, but had not been printed');
+  closeDownloadSubscriptions(); t.mock.restoreAll();
+  f = browser(t, { on: firstUnmask(() => 'gone-1', protocolError('Cannot find context with specified id')) });
+  assert.ok(!(await print()).isError);
+  assert.equal(printed(f), 2);
+});
+
+test('a page that takes its field out only the last time it is printed is said to need loading too', async t => {
+  let times = 0;
+  const f = browser(t, { on: ({ action }) => action === 'unmask' ? ended({ ...TOOK, taken: ++times === 3 }) : undefined });
+  assert.match((await print()).content[0].text, AGAIN);
+  assert.equal(printed(f), 3);
 });
 
 test('an iframe that took a filled field out as it was printed is hidden from then on', async t => {

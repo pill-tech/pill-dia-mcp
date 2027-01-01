@@ -845,23 +845,58 @@ for (const [what, change, back, made] of [
 });
 
 // Chromium never tells a tab in the background that the print is over, so the page keeps the digits as text. Nor do some pages
-// put the field back at all. Then there is no field left to cover, so the page is not printed again until it is loaded anew.
-for (const background of [false, true]) for (const back of ['text.replaceWith(field)', '']) {
-  test(`a page that puts the text of its field in its place gives no PDF however often it is asked, ${background ? 'in the background' : 'in front'}${back ? '' : ', and never puts it back'}`, options, async () => {
-    const script = `{ const field = document.querySelector('input'); let text; window.keep = matchMedia('print');
-      keep.onchange = ({ matches }) => { if (matches) { globalThis.changed = (globalThis.changed || 0) + 1; text = document.createTextNode(field.value); field.replaceWith(text); } else { ${back}; } }; } 1`;
+// put the field back at all. Then there is no field left to cover, so the page is neither printed nor captured again until it
+// is loaded anew. That it shows the field first must not hide that it took it out after.
+const SWAP = `globalThis.changed = (globalThis.changed || 0) + 1; text = document.createTextNode(field.value); field.replaceWith(text);`;
+const SHOW = `field.style.cssText = '-webkit-text-security: none !important; visibility: visible !important';`;
+const AS_TOLD = listeners => `addEventListener('beforeprint', () => { if (globalThis.keep) return; globalThis.keep = [${listeners.map(() => `matchMedia('print')`)}];
+  ${listeners.map((listener, i) => `keep[${i}].onchange = async ({ matches }) => { if (!matches || !field.isConnected) return; ${listener} };`).join('\n  ')} });`;
+const TAKEN = {
+  '': `window.keep = matchMedia('print'); keep.onchange = ({ matches }) => { if (matches) { ${SWAP} } else { text.replaceWith(field); } };`,
+  ', and never puts it back': `window.keep = matchMedia('print'); keep.onchange = ({ matches }) => { if (matches) { ${SWAP} } };`,
+  ' a moment after it showed it': AS_TOLD([`${SHOW} await null; ${SWAP}`]),
+  ' in one listener after it showed it in another': AS_TOLD([SHOW, SWAP])
+};
+const NO_IMAGE = /^No screenshot was taken: the card and password fields in the page, .* load(?:ed)? .*again/i;
+for (const background of [false, true]) for (const [how, script] of Object.entries(TAKEN)) {
+  test(`a page that puts the text of its field in its place gives no PDF however often it is asked, ${background ? 'in the background' : 'in front'}${how}`, options, async t => {
     const page = await open('/local');
     if (background) await open('/blank');
-    await evaluate(page, script);
+    await evaluate(page, `{ const field = document.querySelector('input'); let text; ${script} } 1`);
     await fill(page, FIRST);
-    for (let i = 0; i < 3; i++) await assert.rejects(pdf(page), error => CHANGES.test(error.message), `time ${i + 1}`);
+    for (let i = 0; i < 3; i++) assert.match(await pdf(page).catch(error => error.message), CHANGES, `time ${i + 1}`);
     assert.equal(await evaluate(page, 'globalThis.changed'), 1, 'it was printed once');
+    await assert.rejects(cdp.screenshotTarget(page), error => NO_IMAGE.test(error.message), 'nor is it in an image');
+    await evaluate(page, 'location.reload(); 1');
+    await sleep(1000);
+    await fill(page, FIRST);
+    assert.match(await pdf(page), /^%PDF/, 'made again once it was loaded anew');
+    // Chrome 151 may be too slow to draw the first page of a new browser, which is refused for that. That an image is made
+    // again is asserted in screenshot-redact.test.js.
+    const image = await cdp.screenshotTarget(page).then(() => 'made', error => error.message);
+    t.diagnostic(`image: ${image}`);
+    assert.doesNotMatch(image, NO_IMAGE, 'nor is the image refused for what the earlier document did');
+  });
+}
+
+test('a page that puts the text of its field in its place and then opens a dialog is not printed or captured again until it is loaded anew', options, async () => {
+  const page = await open('/local'), session = { persistSession: true };
+  await ownerContext.run({ sessionId: 'print-dialog' }, async () => {
+    await cdp.callTarget(page, 'Page.enable', {}, undefined, session); // told of dialogs, or Chromium answers them itself
+    await evaluate(page, `{ const field = document.querySelector('input'); let text; ${TAKEN[', and never puts it back']} addEventListener('afterprint', () => setTimeout(() => alert('Printed')), { once: true }); } 1`);
+    await fill(page, FIRST);
+    await assert.rejects(pdf(page), { tag: 'modal_dialog' });
+    await cdp.callTarget(page, 'Page.handleJavaScriptDialog', { accept: true });
+    await sleep(500);
+    for (let i = 0; i < 2; i++) assert.match(await pdf(page).catch(error => error.message), /^No PDF was made: .*Load the page again/, `time ${i + 2}`);
+    assert.equal(await evaluate(page, 'globalThis.changed'), 1, 'it was printed once');
+    await assert.rejects(cdp.screenshotTarget(page), error => NO_IMAGE.test(error.message), 'nor is it in an image');
     await evaluate(page, 'location.reload(); 1');
     await sleep(1000);
     await fill(page, FIRST);
     assert.match(await pdf(page), /^%PDF/, 'made again once it was loaded anew');
   });
-}
+});
 
 test('a page that changes other things as it is printed still gives its PDF', options, async () => {
   const { text } = await pdfsOf('/print', `const p = document.querySelector('p'), media = matchMedia('print');
