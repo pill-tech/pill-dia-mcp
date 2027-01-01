@@ -295,13 +295,17 @@ async function ensureDownloadSubscription(target) {
   return withinCall(entry.ready);
 }
 
-// Process shutdown: every observer and retained evaluate. Takes no argument, so it
+// Process shutdown: every observer, retained evaluate and connection held for a dialog. Takes no argument, so it
 // stays safe as a bare callback (node:test passes its context to after hooks). Settles
 // once no page is left mid-drag (see leaveDrag), within 500 ms.
 export function closeDownloadSubscriptions() {
   for (const entry of downloadSubscriptions.values()) entry.close();
   for (const entry of retainedEvaluates.values()) entry.close();
   closeCdpSessions(() => true);
+  // Last, so that no session is left to restore overrides on. Chromium drops what these still had to run, and the
+  // page uncovers its fields by itself.
+  for (const socket of heldSockets) destroySocket(socket);
+  heldSockets.clear();
   return Promise.all(leaving);
 }
 
@@ -1663,7 +1667,8 @@ const CAPTURE_METHODS = new Set(['Page.captureScreenshot', 'Page.printToPDF']);
 // puts back what it found when the capture ends. One that starts meanwhile, clipped or not,
 // finds the temporary values and leaves the page with them, so a tab takes one at a time.
 // A capture given up on holds its place until Chromium answers it, its socket closes or
-// CAPTURE_HOLD_MS pass.
+// CAPTURE_HOLD_MS pass. One that a dialog interrupted first holds it until the page was
+// cleaned up after the dialog, however long that is open (up to HELD_MS, see sendCapture).
 const CAPTURE_HOLD_MS = 30_000;
 const captureQueues = new Map();
 async function queueCapture(targetId, method, timeoutMs, run) {
@@ -1672,22 +1677,31 @@ async function queueCapture(targetId, method, timeoutMs, run) {
   captureQueues.set(targetId, tail);
   void tail.then(() => { if (captureQueues.get(targetId) === tail) captureQueues.delete(targetId); });
   try {
-    if (previous) {
-      let timer;
-      const expired = new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`Timed out after ${timeoutMs}ms waiting for an earlier capture of this tab to finish; CDP ${method} was not sent`)), timeoutMs);
-      });
-      try { await withinCall(Promise.race([previous, expired])); } finally { clearTimeout(timer); }
-    }
+    if (previous) await waitForCapture(targetId, method, previous, timeoutMs);
     return await run(Math.max(1, timeoutMs - (previous ? performance.now() - started : 0)), track);
   } finally {
     if (!track.answered && !track.held) release();
-    else {
+    else void Promise.resolve(track.held).catch(() => {}).then(() => {
       const timer = setTimeout(release, CAPTURE_HOLD_MS);
       timer.unref?.();
-      void Promise.all([track.answered, track.held]).then(() => { clearTimeout(timer); release(); });
-    }
+      void Promise.resolve(track.answered).then(() => { clearTimeout(timer); release(); });
+    });
   }
+}
+// A dialog can hold the earlier capture for minutes, so the caller is told of it rather than left to time out.
+async function waitForCapture(targetId, method, previous, timeoutMs) {
+  let timer, dialogTimer, stopDialogs;
+  const stopped = new Promise((_, reject) => {
+    const check = () => {
+      const dialog = openDialog(targetId);
+      if (dialog) reject(modalDialogError(dialog, method, { sent: false }));
+    };
+    timer = setTimeout(() => reject(new Error(`Timed out after ${timeoutMs}ms waiting for an earlier capture of this tab to finish; CDP ${method} was not sent`)), timeoutMs);
+    stopDialogs = onDialogOpened(targetId, () => { clearTimeout(dialogTimer); dialogTimer = setTimeout(check, DIALOG_GRACE_MS); });
+    check();
+  });
+  try { await withinCall(Promise.race([previous, stopped])); }
+  finally { clearTimeout(timer); clearTimeout(dialogTimer); stopDialogs(); }
 }
 
 // A PDF cannot be redacted, and Chromium puts the page's title in every one, or its address when it has no title, and

@@ -417,6 +417,68 @@ test('after a dialog that opens before the image is asked for, the next capture 
   });
 });
 
+// A page whose dialog opens as its cover is drawn, and that answers nothing until the dialog is.
+function dialogPage(t) {
+  let open = false, once = true;
+  const show = socket => { open = true; socket.emit({ method: 'Page.javascriptDialogOpening', params: { type: 'alert', message: 'Hello', url: target.url } }); };
+  const f = browser(t, { on: ({ method, action, socket }) => {
+    if (action === 'drawn' && once) { once = false; show(f.sockets.find(other => f.sent.some(sent => sent.method === 'Page.enable' && sent.socket === other)) || socket); return 'hang'; }
+    if (method === 'Page.handleJavaScriptDialog') { open = false; socket.emit({ method: 'Page.javascriptDialogClosed', params: {} }); }
+    return open ? 'hang' : undefined;
+  } });
+  return Object.assign(f, { show });
+}
+
+test('a dialog that stays open for longer than a capture may hold the tab still has the next one wait for the clean-up', async t => {
+  const f = dialogPage(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  // The time that code under test waits, which reads only timers. A page's replies need the turns in between.
+  const advance = async (ms, until = () => false) => { for (let at = 0; at < ms && !until(); at += 50) { t.mock.timers.tick(50); await settle(); await settle(); } };
+  const ended = async promise => { let done = false; promise.catch(() => {}).finally(() => { done = true; }); await advance(10_000, () => done); return promise; };
+  await ownerContext.run({ sessionId: 'long' }, async () => {
+    await ended(callTarget(target, 'Page.enable', {}, undefined, { persistSession: true }));
+    const capture = () => callTarget(target, 'Page.captureScreenshot', {}, undefined, { useOwnerSession: true });
+    await assert.rejects(ended(capture()), { tag: 'modal_dialog' });
+    await advance(45_000);
+    const sent = f.sent.length;
+    await assert.rejects(capture(), { tag: 'modal_dialog', commandSent: false }, 'told of the dialog at once, not left to time out');
+    assert.equal(f.sent.length, sent);
+    await ended(callTarget(target, 'Page.handleJavaScriptDialog', { accept: true }));
+    const next = capture();
+    await advance(1000);
+    assert.equal(f.actions('mask').length, 1, 'not begun before the clean-up');
+    assert.equal((await ended(next)).data, IMAGE);
+    const stop = f.at(({ method }) => method === 'Page.stopScreencast');
+    assert.ok(stop > 0 && stop < f.sent.findLastIndex(({ action }) => action === 'mask'));
+  });
+});
+
+test('a capture that waits for an earlier one is told of a dialog that opens meanwhile', async t => {
+  const f = browser(t, { on: ({ method }) => method === 'Page.captureScreenshot' ? 'hang' : undefined });
+  await ownerContext.run({ sessionId: 'waiting' }, async () => {
+    await callTarget(target, 'Page.enable', {}, undefined, { persistSession: true });
+    const capture = timeoutMs => callTarget(target, 'Page.captureScreenshot', {}, timeoutMs, { useOwnerSession: true });
+    await assert.rejects(capture(40), /Timed out after 40ms/);
+    const waiting = assert.rejects(capture(5000), { tag: 'modal_dialog', commandSent: false });
+    await settle();
+    f.sockets[0].emit({ method: 'Page.javascriptDialogOpening', params: { type: 'alert', message: 'Hello', url: target.url } });
+    const started = performance.now();
+    await waiting;
+    assert.ok(performance.now() - started < 2000);
+    assert.equal(f.captured(), 1);
+  });
+});
+
+test('a connection of its own that a dialog holds is closed when the server exits', async t => {
+  const f = dialogPage(t);
+  await assert.rejects(callTarget(target, 'Page.captureScreenshot', {}), { tag: 'modal_dialog' });
+  const { socket } = f.sent.find(({ action }) => action === 'mask');
+  assert.equal(socket.readyState, 1, 'kept until the page was uncovered');
+  closeDownloadSubscriptions();
+  assert.equal(socket.readyState, 3);
+  assert.ok(f.sockets.every(({ readyState }) => readyState === 3));
+});
+
 test('a tab is filmed while its cover is drawn and its image is taken, and no frame of that is ever sent', async t => {
   const film = f => f.sent.filter(({ method }) => /Page\.(?:start|stop)Screencast|captureScreenshot/.test(method)).map(({ method }) => method);
   const f = browser(t, { frames: [STRIPE] });
