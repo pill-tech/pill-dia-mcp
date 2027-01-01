@@ -12,6 +12,8 @@ const MAX_CHILD_SESSIONS = 16, MAX_DEPTH = 3;
 const CHILD_STEP_MS = 1500, CHILD_BUDGET_MS = 6000, CLEAR_STEP_MS = 2000;
 // How long a document may take to draw its cover. A busy one draws only between its tasks.
 const PAINT_MS = 4000, CHILD_PAINT_MS = 2500;
+// How long the page may take to tell whether an iframe is in view, before its cover is waited for after all.
+const VIEW_MS = 500;
 const MAX_CAPTURES = 3;
 // The page takes the mask off by itself if this process dies or loses the tab first. Longer than any capture may run.
 const RESTORE_MS = 120_000;
@@ -239,17 +241,27 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
     return { uncovered: 0 };
   }
 
-  if (action === 'hide') {
-    if (!this.isConnected) return { covered: 0, uncovered: 0, shown: false };
+  // 'leaveOut' hides an iframe only if it is not in view, and in the same step, so that it cannot come into view between.
+  if (action === 'hide' || action === 'leaveOut') {
+    const always = action === 'hide';
+    if (!this.isConnected) return { covered: 0, uncovered: 0, shown: !always };
     if (this.ownerDocument !== document) return { wrongDocument: true, uncovered: 0 }; // its own document must hide it
-    // As the page has it, so before it is hidden here. Another server's capture may have hidden it.
-    const isVisible = this.hasAttribute(HIDDEN) || this.checkVisibility({ opacityProperty: true, visibilityProperty: true });
-    const state = { covered: 1, uncovered: masks.has(token) && hide(masks.get(token), this) ? 0 : 1 };
-    if (!whetherShown) return state;
-    if (!isVisible) return { ...state, shown: false };
+    const hideThis = () => ({ covered: 1, uncovered: masks.has(token) && hide(masks.get(token), this) ? 0 : 1 });
+    // As the page has it, so before it is hidden here. Another server's capture may have hidden it. One without opacity
+    // may be about to fade in, and is drawn meanwhile, so it is not left out early.
+    const isVisible = this.hasAttribute(HIDDEN) || this.checkVisibility({ opacityProperty: always, visibilityProperty: true });
+    const state = always ? hideThis() : undefined;
+    if (always && !whetherShown) return state;
+    if (!isVisible) return { ...state || hideThis(), shown: false };
     // Whether the image would have had it: not when it is scrolled away, has no size, or is in a closed part of the page.
     return new Promise(resolve => {
-      const answer = shown => { observer.disconnect(); resolve({ ...state, shown }); };
+      let answered = false;
+      const answer = shown => {
+        if (answered) return;
+        answered = true;
+        observer.disconnect();
+        resolve({ ...state || (shown ? { covered: 0, uncovered: 0 } : hideThis()), shown });
+      };
       const observer = new IntersectionObserver(entries => { const { width, height } = entries.at(-1).intersectionRect; answer(width > 0 && height > 0); }, beyondViewport ? { rootMargin: '1000000px' } : {});
       setTimeout(answer, paintMs, true);
       observer.observe(this);
@@ -395,14 +407,15 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
     return isOut(session);
   };
 
-  const command = (session, method, params, { ms } = {}) => {
-    if (session === top) return send(method, params, { timeoutMs: Math.min(timeoutMs, ms ?? Infinity) });
+  // `optional`: when the page does not answer in time, that says nothing about the tab.
+  const command = (session, method, params, { ms, optional } = {}) => {
+    if (session === top) return send(method, params, { timeoutMs: Math.min(timeoutMs, ms ?? Infinity), optional });
     return Promise.race([send(method, params, { sessionId: session.id, timeoutMs: ms ?? Math.max(1, Math.min(CHILD_STEP_MS, deadline - performance.now())) }), session.left]);
   };
-  const run = async (session, action, where, options, ms) => {
+  const run = async (session, action, where, options, ms, optional) => {
     const reply = await command(session, 'Runtime.callFunctionOn', { functionDeclaration: fieldMask.toString(), ...where,
       arguments: [{ value: action }, { value: { token, fieldNames: SCREENSHOT_FIELD.source, print, emulated, ...options } }],
-      returnByValue: true, awaitPromise: true, silent: true }, { ms });
+      returnByValue: true, awaitPromise: true, silent: true }, { ms, optional });
     const state = reply?.exceptionDetails ? null : reply?.result?.value;
     if (state?.uncovered !== 0) throw refusal('the page');
     return state;
@@ -432,17 +445,18 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
   }
 
   // From the document that holds the iframe, which answers when the iframe's own process does not. Whether it is shown.
-  async function hideFrame(parent, frameId, whetherShown) {
-    const ms = parent === top ? CLEAR_STEP_MS : CHILD_STEP_MS;
-    const { backendNodeId } = await command(parent, 'DOM.getFrameOwner', { frameId }, { ms });
+  async function hideFrame(parent, frameId, whetherShown, { action = 'hide', ms = parent === top ? CLEAR_STEP_MS : CHILD_STEP_MS } = {}) {
+    const optional = action === 'leaveOut';
+    const { backendNodeId } = await command(parent, 'DOM.getFrameOwner', { frameId }, { ms, optional });
     for (const frame of parent.frames.filter(({ covered }) => covered)) {
       const { executionContextId } = frame;
       let object;
-      try { ({ object } = await command(parent, 'DOM.resolveNode', { backendNodeId, executionContextId }, { ms })); }
+      try { ({ object } = await command(parent, 'DOM.resolveNode', { backendNodeId, executionContextId }, { ms, optional })); }
       catch (error) { if (error?.cdpProtocolError) continue; throw error; } // not this document's
       if (!object?.objectId) continue;
-      const state = await run(parent, 'hide', { objectId: object.objectId }, { whetherShown, beyondViewport, paintMs: ms / 2 }, ms);
+      const state = await run(parent, action, { objectId: object.objectId }, { whetherShown, beyondViewport, paintMs: ms / 2 }, ms, optional);
       if (state.wrongDocument) continue; // Chromium hands a node to any document of the same process
+      if (optional && state.shown !== false) return true; // not hidden
       parent.hidden.add(frameId);
       frame.undrawn = true;
       return state.shown !== false;
@@ -527,9 +541,28 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
       if (error.cdpProtocolError) filmed = false;
     }
   }
+  // Chromium does not draw an iframe of another site that is scrolled away, so waiting for its cover to be drawn would only
+  // hold up the image. Whether the frame is out of view, and hidden for it. The page itself is asked, about its own iframe
+  // that holds the frame: an iframe's process may not know yet where it is. Not where the image holds more than the tab
+  // shows. Without an answer, the cover is waited for.
+  const leftOut = new Map(); // by the id of the page's iframe, asked about once
+  async function leaveOut(session, { id }) {
+    let outer = session;
+    while (outer.depth > 1) outer = outer.parent;
+    const frameId = outer === top ? id : outer.frameId;
+    if (beyondViewport || frameId === top.main) return false;
+    if (!leftOut.has(frameId)) leftOut.set(frameId, (async () => {
+      try { if (await hideFrame(top, frameId, true, { action: 'leaveOut', ms: VIEW_MS * 2 })) return false; }
+      catch (error) { if (!isFrameProblem(error)) throw error; return false; }
+      if (outer !== top) outer.out = true;
+      return true;
+    })());
+    return leftOut.get(frameId);
+  }
   // Chromium captures what a document drew last, and a busy one may not have drawn since it was covered.
   async function drawFrame(session, frame) {
     frame.undrawn = false;
+    if (await leaveOut(session, frame)) return;
     const ms = session === top ? PAINT_MS : CHILD_PAINT_MS;
     try {
       const { painted } = await run(session, 'drawn', { executionContextId: frame.executionContextId }, { paintMs: Math.min(timeoutMs, ms) }, ms + 500);
@@ -628,14 +661,14 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
 }
 
 // Runs `capture` with the page's card and password fields covered, and gives its result only if they stayed so.
-// `page.send(method, params, { sessionId, timeoutMs, always })` sends one command on the capture's own connection
-// (`always`: also once the call was cancelled, or while a dialog holds the page), `page.onEvent(listener)` hands on its
-// events until the function it returns is called, `page.beyondViewport` says that the image may hold more than the tab
-// shows, `page.print` that it is a PDF, `page.emulated` that the caller set its media type, `page.refusedAddress(url, title)`
-// gives the error to refuse a PDF with, if one of them may not be in it, `page.focusEmulated` that the caller had the page
-// believe that it is in front, `page.holdUntilRun(finish)` runs `finish` once a dialog that holds the page is answered, or gives false when there is
-// none, `page.onDetach()` hears that sessions of its iframes ended, and `page.onUnclean()` that the connection was not
-// left as it was.
+// `page.send(method, params, { sessionId, timeoutMs, always, optional })` sends one command on the capture's own connection
+// (`always`: also once the call was cancelled, or while a dialog holds the page; `optional`: a timeout is not looked
+// into), `page.onEvent(listener)` hands on its events until the function it returns is called, `page.beyondViewport` says
+// that the image may hold more than the tab shows, `page.print` that it is a PDF, `page.emulated` that the caller set its
+// media type, `page.refusedAddress(url, title)` gives the error to refuse a PDF with, if one of them may not be in it,
+// `page.focusEmulated` that the caller had the page believe that it is in front, `page.holdUntilRun(finish)` runs
+// `finish` once a dialog that holds the page is answered, or gives false when there is none, `page.onDetach()` hears that
+// sessions of its iframes ended, and `page.onUnclean()` that the connection was not left as it was.
 export async function captureMasked(page, capture) {
   for (let attempt = 1; ; attempt++) {
     const mask = createMask(page);
