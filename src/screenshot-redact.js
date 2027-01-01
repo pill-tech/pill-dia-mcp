@@ -23,9 +23,10 @@ export function isPaymentHost(url) {
 }
 
 // Runs in the page, in an isolated world, from its own source text: it can use nothing outside itself. It answers with
-// counts only, as a field's value must never leave the page.
-export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, whetherShown = false, beyondViewport = false, print = false }) {
-  const MASKED = 'data-pill-screenshot-masked', OPAQUE = 'data-pill-screenshot-masked-opaque', HIDDEN = 'data-pill-screenshot-hidden';
+// counts only, as a field's value must never leave the page, and for a PDF with the page's address and title, which
+// Chromium puts in it. `emulated`: the caller set the page's media type, so printing does not change it.
+export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, whetherShown = false, beyondViewport = false, print = false, emulated = false }) {
+  const MASKED = 'data-pill-screenshot-masked', OPAQUE = 'data-pill-screenshot-masked-opaque', HIDDEN = 'data-pill-screenshot-hidden', PINNED = 'data-pill-screenshot-style';
   const masks = globalThis.__pillScreenshotMasks ||= new Map();
   // Repeated ids that no element has: more specific than a page's own !important rule.
   const strong = `:not(${`#pill_${token}`.repeat(3)})`;
@@ -81,34 +82,71 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
   };
   const sensitiveFields = root => [...root.querySelectorAll(FIELDS)].filter(field => !NO_TEXT.has(field.type) && isSensitive(field));
   const isHidden = element => getComputedStyle(element).visibility === 'hidden';
+  const canHaveDots = field => field.localName === 'textarea' || (field.localName === 'input' && DISCS.has(field.type));
+  // A PDF keeps the digits of text that is drawn transparent, to be selected and copied, so there the field goes instead.
+  // That another server's screenshot made the text transparent is not enough either.
   const isCovered = field => {
     const style = getComputedStyle(field);
-    return (field.hasAttribute(HIDDEN) && isHidden(field)) || (style.webkitTextSecurity === 'disc' && (field.localName === 'textarea' || (field.localName === 'input' && DISCS.has(field.type))))
+    return (field.hasAttribute(HIDDEN) && isHidden(field)) || (style.webkitTextSecurity === 'disc' && canHaveDots(field))
       // An inline !important style still wins over the rules above.
-      || (field.hasAttribute(OPAQUE) && style.webkitTextFillColor === 'rgba(0, 0, 0, 0)' && style.textShadow === 'none'
+      || (!print && field.hasAttribute(OPAQUE) && style.webkitTextFillColor === 'rgba(0, 0, 0, 0)' && style.textShadow === 'none'
         && (style.webkitTextStrokeWidth === '0px' || style.webkitTextStrokeColor === 'rgba(0, 0, 0, 0)'));
   };
-  // A PDF keeps the digits of text that is drawn transparent, to be selected and copied, so there the field goes instead.
+  // No one is told when the page drops or changes a style sheet, also this one's, so for a PDF the cover is in the element's
+  // own style too. There it wins over any rule of the page's, and the observer is told when it goes. What the page had there
+  // is kept in an attribute, as another server may be the last to put it back, and here, as the page can change that one.
+  const DOTS = ['-webkit-text-security', 'disc'], GONE = ['visibility', 'hidden'];
+  const hasPin = (element, [name, value]) => element.style.getPropertyValue(name) === value && element.style.getPropertyPriority(name) === 'important';
+  const isPinned = element => hasPin(element, GONE) || (canHaveDots(element) && hasPin(element, DOTS));
+  const keptStyle = (mask, element) => {
+    try {
+      const kept = JSON.parse(element.getAttribute(PINNED));
+      if (kept?.was && typeof kept.was === 'object') return kept;
+    } catch { /* The page wrote it. */ }
+    return mask.styles.get(element);
+  };
+  const pin = (mask, element, [name, value]) => {
+    if (hasPin(element, [name, value])) return;
+    const kept = keptStyle(mask, element) || { bare: !element.hasAttribute('style'), was: {} };
+    mask.styles.set(element, kept);
+    kept.was[name] ||= [element.style.getPropertyValue(name), element.style.getPropertyPriority(name)];
+    element.setAttribute(PINNED, JSON.stringify(kept));
+    element.style.setProperty(name, value, 'important');
+  };
+  const unpin = (mask, element) => {
+    const kept = keptStyle(mask, element);
+    if (!kept) return;
+    for (const [name, value] of [DOTS, GONE]) {
+      if (!Array.isArray(kept.was[name]) || !hasPin(element, [name, value])) continue;
+      if (kept.was[name][0]) element.style.setProperty(name, ...kept.was[name]);
+      else element.style.removeProperty(name);
+    }
+    if (kept.bare && !element.getAttribute('style')) element.removeAttribute('style');
+  };
   const coverField = (mask, field) => {
     cover(mask, field.getRootNode());
     mask.fields.add(field);
     field.setAttribute(MASKED, '1');
+    if (print && canHaveDots(field)) pin(mask, field, DOTS);
     if (isCovered(field)) return true;
-    if (print) field.setAttribute(HIDDEN, '1');
+    if (print) { field.setAttribute(HIDDEN, '1'); pin(mask, field, GONE); }
     else field.setAttribute(OPAQUE, '1');
     return isCovered(field);
   };
 
+  const hasSheet = (mask, root) => [...root.adoptedStyleSheets].includes(mask.sheet);
   // A constructed sheet, as a page's Content-Security-Policy would block a <style> element, and report it.
   const cover = (mask, root) => {
-    if (mask.roots.has(root)) return;
-    mask.roots.add(root);
+    // What was taken out of the page has no style sheets. One that the page dropped is put back.
+    if (!('adoptedStyleSheets' in root) || hasSheet(mask, root)) return;
     root.adoptedStyleSheets = [...root.adoptedStyleSheets, mask.sheet];
+    mask.roots.add(root);
   };
   const hide = (mask, frame) => {
     cover(mask, frame.getRootNode());
     mask.frames.add(frame);
     frame.setAttribute(HIDDEN, '1');
+    if (print) pin(mask, frame, GONE);
     return isHidden(frame);
   };
   const restore = () => {
@@ -118,13 +156,22 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
     clearTimeout(mask.timer);
     mask.observer.disconnect();
     mask.media?.removeEventListener('change', mask.onPrint);
+    for (const name of ['beforeprint', 'afterprint']) window.removeEventListener(name, mask.onPrint);
     for (const root of mask.roots) root.adoptedStyleSheets = [...root.adoptedStyleSheets].filter(sheet => sheet !== mask.sheet);
     if (mask.pulse) document.adoptedStyleSheets = [...document.adoptedStyleSheets].filter(sheet => sheet !== mask.pulse);
     // Another server's capture of the same page may still need them.
     const inUse = root => [...root.adoptedStyleSheets || []].some(sheet => sheet.cssRules[0]?.selectorText?.includes(MASKED));
     for (const element of [...mask.fields, ...mask.frames]) {
-      if (!inUse(element.getRootNode())) for (const name of [MASKED, OPAQUE, HIDDEN]) element.removeAttribute(name);
+      if (inUse(element.getRootNode())) continue;
+      unpin(mask, element);
+      for (const name of [MASKED, OPAQUE, HIDDEN, PINNED]) element.removeAttribute(name);
     }
+  };
+
+  // A PDF has the title, and the address in its header or footer, as they are while it is made.
+  const noteAddress = mask => {
+    const now = [location.href, document.title];
+    if (window === top && !mask.addresses.some(seen => seen.every((text, i) => text === now[i]))) mask.addresses.push(now);
   };
 
   // Chromium finishes the capture of a tab in the background only once it draws again after it was asked, which a page
@@ -211,6 +258,7 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
     const mask = masks.get(token);
     if (!mask) return { uncovered: 1 };
     try {
+      if (print) noteAddress(mask);
       // What the page added, drew or uncovered while it was captured, also if it took it out again. A frame put back in
       // the page loads its document again.
       mask.note(mask.observer.takeRecords());
@@ -221,32 +269,64 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
       const frames = new Set([...mask.frames].filter(frame => frame.isConnected && !isHidden(frame)));
       for (const frame of roots.flatMap(root => [...root.querySelectorAll(FRAMES)])) if (!mask.known.has(frame)) frames.add(frame);
       for (const frame of others) if (frame.matches(FRAMES)) frames.add(frame);
+      if (!print) return { uncovered: fields.size + frames.size };
       // Chromium prints the page's own document whatever else it prints, so one that was not told of it was not checked.
-      if (print && (mask.shownInPrint || (window === top && !mask.printed))) return { uncovered: 1 };
-      return { uncovered: fields.size + frames.size };
+      const checked = window !== top || mask.printed || (mask.announced && (emulated || mask.wasPrint));
+      const kept = !mask.shownInPrint && checked && [...mask.roots].every(root => hasSheet(mask, root));
+      return { uncovered: fields.size + frames.size + (kept ? 0 : 1), shownInPrint: mask.shownInPrint, addresses: mask.addresses };
     } finally { restore(); }
   }
 
   const note = records => { for (const { addedNodes } of records) for (const node of addedNodes) if (node.nodeType === Node.ELEMENT_NODE) mask.added.add(node); };
-  const mask = { sheet: new CSSStyleSheet(), roots: new Set(), fields: new Set(), frames: new Set(), known: new Set(), added: new Set(),
-    note, observer: new MutationObserver(note), timer: setTimeout(restore, restoreMs) };
+  const mask = { sheet: new CSSStyleSheet(), roots: new Set(), fields: new Set(), frames: new Set(), known: new Set(), added: new Set(), styles: new Map(), addresses: [], shownInPrint: false,
+    note, observer: new MutationObserver(records => { note(records); if (print) mask.onChange(); }), timer: setTimeout(restore, restoreMs) };
   mask.sheet.replaceSync(css);
   masks.set(token, mask);
+  const observe = root => mask.observer.observe(root, { childList: true, subtree: true, ...(print ? { attributes: true, characterData: true } : {}) });
   if (print) {
-    // The page's rules for print can undo the cover, and what it does before it is printed can add fields. Chromium tells
-    // of the change of media once those rules hold, right before it lays the page out for the PDF.
+    noteAddress(mask);
+    // What the page does before it is printed can add, change or take out fields. Chromium first sends beforeprint, then
+    // tells of the change of media once the rules for print hold, and then lays the page out for the PDF. With a media type
+    // of the caller's own, the media does not change.
+    // `again`: after a change the page made once it was checked. Then a field that lost its cover is not covered anew, as
+    // the page could undo that forever.
+    const check = (again, missed) => {
+      try {
+        noteAddress(mask);
+        const roots = rootsOf(document);
+        for (const field of mask.fields) {
+          // One that was taken out may have left what it held as text.
+          if (!field.isConnected) { if (missed && field.value) mask.shownInPrint = true; }
+          else if (!(again ? isPinned(field) && isCovered(field) : coverField(mask, field))) mask.shownInPrint = true;
+        }
+        for (const field of roots.flatMap(sensitiveFields)) if (!mask.fields.has(field) && !coverField(mask, field)) mask.shownInPrint = true;
+        for (const frame of mask.frames) if (frame.isConnected && !(again ? isPinned(frame) && isHidden(frame) : hide(mask, frame))) mask.shownInPrint = true;
+        roots.forEach(observe);
+        note(mask.observer.takeRecords()); // its own changes, and the page's that were just checked
+        return true;
+      } catch { mask.shownInPrint = true; return false; }
+    };
     mask.media = matchMedia('print');
-    mask.onPrint = () => {
-      if (!mask.media.matches) return;
-      mask.printed = true;
-      for (const field of new Set([...mask.fields, ...rootsOf(document).flatMap(sensitiveFields)])) if (!coverField(mask, field)) mask.shownInPrint = true;
-      for (const frame of mask.frames) if (!isHidden(frame)) mask.shownInPrint = true;
+    mask.wasPrint = mask.media.matches;
+    mask.onPrint = ({ type }) => {
+      if (type === 'afterprint') mask.printing = false;
+      else if (type === 'beforeprint') {
+        mask.printing = true;
+        mask.announced = check(false, true);
+      } else if ((mask.printing = mask.media.matches)) mask.printed = check(false, true);
+    };
+    // Runs after each of the page's own listeners, also one that is told of the print after this was. Not before the check
+    // that is still to come once the media changed, nor after the print, when the page may put back what it changed.
+    mask.onChange = () => {
+      const changed = mask.media.matches !== mask.wasPrint;
+      if (mask.printing && !mask.shownInPrint && (changed ? mask.printed : mask.announced && !mask.printed)) check(true, changed);
     };
     mask.media.addEventListener('change', mask.onPrint);
+    for (const name of ['beforeprint', 'afterprint']) window.addEventListener(name, mask.onPrint);
   }
   let uncovered = 0;
   for (const root of rootsOf(document)) {
-    mask.observer.observe(root, { childList: true, subtree: true });
+    observe(root);
     for (const field of sensitiveFields(root)) if (!coverField(mask, field)) uncovered++;
     for (const frame of root.querySelectorAll(FRAMES)) {
       mask.known.add(frame);
@@ -254,7 +334,7 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
       if (frame.localName === 'fencedframe' && !hide(mask, frame)) uncovered++;
     }
   }
-  return { covered: mask.fields.size + mask.frames.size, uncovered, asleep: document.visibilityState === 'hidden' };
+  return { covered: mask.fields.size + mask.frames.size, uncovered, asleep: document.visibilityState === 'hidden', ...(print ? { addresses: mask.addresses } : {}) };
 }
 
 // Never quotes the page. Its words must not read as a lost connection either (see isStaleCdpError and errorTag).
@@ -262,6 +342,7 @@ function unmaskedError(print, where, cause, advice = 'Wait for the page to finis
   return Object.assign(new Error(`${print ? 'No PDF was made' : 'No screenshot was taken'}: the card and password fields in ${where} could not be hidden first, so the ${print ? 'PDF' : 'image'} could have shown them. ${advice}, or read it with dia_page_state.`, cause && { cause }),
     { unmasked: true });
 }
+const PRINT_ADVICE = 'Trying again will not help, as the page does that each time. Take a screenshot instead';
 const isGone = error => error?.cdpProtocolError === true && /No frame (?:for|with) given id|Frame with the given id (?:was not|does not)|Session with given id not found/i.test(error.message);
 const isReloaded = error => error?.cdpProtocolError === true && /Cannot find (?:default )?(?:execution )?context|context (?:was|with) (?:destroyed|specified id)|navigated or closed/i.test(error.message);
 // What one frame can cause. Anything else (a dialog, a cancelled call, a lost connection) ends the capture as it is.
@@ -276,10 +357,11 @@ async function settleAll(promises) {
 const framesOf = (tree, parentId) => tree?.frame?.id
   ? [{ id: tree.frame.id, loaderId: tree.frame.loaderId, url: tree.frame.url, parentId }, ...(tree.childFrames || []).flatMap(child => framesOf(child, tree.frame.id))] : [];
 
-function createMask({ send, onEvent, timeoutMs, holdUntilRun, beyondViewport = false, focusEmulated = false, print = false }) {
+function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, beyondViewport = false, focusEmulated = false, print = false, emulated = false }) {
   const refusal = (...args) => unmaskedError(print, ...args);
   const token = randomUUID();
   let deadline; // for all iframe sessions together, from when the page itself is covered
+  let shownInPrint = false, secret; // why it refuses the PDF, if the page's address or title does
   let asleep = false, awake = false, filmed; // whether this mask started a screencast, once it tried to
   // A session's `frames` are the documents its process holds, `hidden` the ids of those its page hides.
   const top = { id: undefined, depth: 0, frames: [], hidden: new Set(), parent: null, gone: false, out: false };
@@ -308,7 +390,7 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, beyondViewport = f
   };
   const run = async (session, action, where, options, ms) => {
     const reply = await command(session, 'Runtime.callFunctionOn', { functionDeclaration: fieldMask.toString(), ...where,
-      arguments: [{ value: action }, { value: { token, fieldNames: SCREENSHOT_FIELD.source, print, ...options } }],
+      arguments: [{ value: action }, { value: { token, fieldNames: SCREENSHOT_FIELD.source, print, emulated, ...options } }],
       returnByValue: true, awaitPromise: true, silent: true }, { ms });
     const state = reply?.exceptionDetails ? null : reply?.result?.value;
     if (state?.uncovered !== 0) throw refusal('the page');
@@ -316,6 +398,7 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, beyondViewport = f
   };
   const attach = (session, autoAttach) => command(session, 'Target.setAutoAttach', { autoAttach, waitForDebuggerOnStart: false, flatten: true, ...(autoAttach ? { filter: [{ type: 'iframe' }] } : {}) });
 
+  const refusedIn = addresses => Array.isArray(addresses) ? addresses.map(address => refusedAddress?.(...address)).find(Boolean) : undefined;
   async function maskFrame(session, { id, loaderId, url, parentId }) {
     for (let attempt = 0; ; attempt++) {
       try {
@@ -328,6 +411,8 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, beyondViewport = f
         frame.covered = true;
         frame.undrawn = state.covered > 0;
         if (session === top && state.asleep) asleep = true;
+        const refused = print && session === top && id === session.main && refusedIn(state.addresses);
+        if (refused) throw refused;
         return;
       } catch (error) {
         if (attempt || !isReloaded(error)) throw error; // it loaded another document meanwhile
@@ -463,8 +548,15 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, beyondViewport = f
     const read = await Promise.all(sessions.map(async session => {
       const answers = session.frames.map(async frame => {
         const { reply } = await ask(session, 'Runtime.callFunctionOn', { functionDeclaration: fieldMask.toString(), executionContextId: frame.executionContextId,
-          arguments: [{ value: 'unmask' }, { value: { token, fieldNames: SCREENSHOT_FIELD.source, print } }], returnByValue: true, silent: true });
-        return { frame, kept: frame.covered && reply?.result?.value?.uncovered === 0 };
+          arguments: [{ value: 'unmask' }, { value: { token, fieldNames: SCREENSHOT_FIELD.source, print, emulated } }], returnByValue: true, silent: true });
+        const state = reply?.result?.value;
+        if (state?.shownInPrint) shownInPrint = true;
+        let kept = frame.covered && state?.uncovered === 0;
+        if (print && session === top && frame.id === top.main) {
+          secret ||= refusedIn(state?.addresses);
+          kept &&= Array.isArray(state.addresses) && state.addresses.length > 0;
+        }
+        return { frame, kept };
       });
       // One that is hidden was not captured, and may not answer now either.
       if (isOut(session)) return true;
@@ -519,7 +611,7 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, beyondViewport = f
       stopEvents();
       // One that came up to now may have been in the image, and was not covered.
       if ([...children.values()].some(child => !child.started && !isOut(child))) covered = false;
-      return { covered, clean, attached: children.size > 0 };
+      return { covered, clean, attached: children.size > 0, shownInPrint, secret };
     }
   };
 }
@@ -528,8 +620,9 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, beyondViewport = f
 // `page.send(method, params, { sessionId, timeoutMs, always })` sends one command on the capture's own connection
 // (`always`: also once the call was cancelled, or while a dialog holds the page), `page.onEvent(listener)` hands on its
 // events until the function it returns is called, `page.beyondViewport` says that the image may hold more than the tab
-// shows, `page.print` that it is a PDF, `page.focusEmulated` that the caller had the page believe that it is in front,
-// `page.holdUntilRun(finish)` runs `finish` once a dialog that holds the page is answered, or gives false when there is
+// shows, `page.print` that it is a PDF, `page.emulated` that the caller set its media type, `page.refusedAddress(url, title)`
+// gives the error to refuse a PDF with, if one of them may not be in it, `page.focusEmulated` that the caller had the page
+// believe that it is in front, `page.holdUntilRun(finish)` runs `finish` once a dialog that holds the page is answered, or gives false when there is
 // none, `page.onDetach()` hears that sessions of its iframes ended, and `page.onUnclean()` that the connection was not
 // left as it was.
 export async function captureMasked(page, capture) {
@@ -544,7 +637,8 @@ export async function captureMasked(page, capture) {
       if (state.attached) page.onDetach?.();
       if (!state.clean) page.onUnclean?.();
     }
+    if (state.secret) throw state.secret;
     if (state.covered) return result;
-    if (attempt === MAX_CAPTURES) throw unmaskedError(page.print, 'the page, which kept changing,');
+    if (attempt === MAX_CAPTURES) throw state.shownInPrint ? unmaskedError(true, 'the page, whose own script shows, changes or takes them out when it is printed,', undefined, PRINT_ADVICE) : unmaskedError(page.print, 'the page, which kept changing,');
   }
 }

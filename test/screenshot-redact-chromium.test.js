@@ -82,6 +82,7 @@ const PAGES = {
   '/print-framed': `<!doctype html>Order<iframe src="/print" width="600" height="200"></iframe><p></p><iframe src="http://pay.test:PORT/print" width="600" height="200"></iframe><script nonce="n">document.querySelector('p').style.height = '3000px'; function fill() {} ${setter}</script>`,
   // Its rules for print win over any other, so its field cannot be covered there.
   '/print-shown': `<!doctype html><style nonce="n">@media print { @layer page { input { visibility: visible !important; -webkit-text-security: none !important; } } }</style><input name="cvc"><script nonce="n">function fill(d) { document.querySelector('input').value = d.card; } ${setter}</script>`,
+  '/list': `<!doctype html><select name="exp_month"><option>2031-04<option>2038-11</select><script nonce="n">function fill(d) { document.querySelector('select').value = d.month; } ${setter}</script>`,
   '/other': `<!doctype html><input name="cvc"><script nonce="n">document.querySelector('input').value = '${SECOND.card}';</script>`,
   '/blank': '<!doctype html><title>Other tab</title>'
 };
@@ -505,9 +506,10 @@ function contents(data) {
     try { text += inflateSync(bytes.subarray(start, end)).toString('latin1'); } catch { text += raw.slice(start, end); }
     from = end + 9;
   }
-  // Chromium numbers the tags for screen readers, and with them its objects, otherwise in the first PDF than in later ones.
+  // Chromium numbers the tags for screen readers, and with them its objects, otherwise in the first PDF than in later ones,
+  // and does not always say which page one is on. None of these lines holds any text.
   return (text + raw.slice(from)).replace(/\nxref\n[^]*$/, '').replace(/\(D:[^)]*\)/g, '').replace(/\/Length \d+/g, '').replace(/\b\d+ 0 (?=obj\b|R\b)/g, '')
-    .split('\n').filter(line => !/\/MCID |^EMC$|^\/K |^\/Nums |^\[/.test(line)).join('\n');
+    .split('\n').filter(line => !/\/MCID |^EMC$|^\/K |^\/Nums |^\/Pg R$|^\[(?:R ?)+\]$/.test(line)).join('\n');
 }
 const pdf = async (page, params = {}) => contents((await cdp.callTarget(page, 'Page.printToPDF', params, undefined, { useOwnerSession: true })).data);
 async function rawPdf(page) {
@@ -557,12 +559,16 @@ test('a PDF still has the rest of the page, and only the pages that were asked f
   assert.ok(pages(await pdf(long)) > 1); assert.equal(pages(await pdf(long, { pageRanges: '1' })), 1);
 });
 
-test('a page whose own rules for print show a card field again gives no PDF', options, async () => {
-  const page = await open('/print-shown');
-  await fill(page, FIRST);
-  await assert.rejects(pdf(page), /^Error: No PDF was made: the card and password fields in the page/);
-  assert.ok(await cdp.screenshotTarget(page), 'those are not in an image');
-  assert.equal(await evaluate(page, `document.querySelector('input').attributes.length + document.adoptedStyleSheets.length`), 1);
+test('a page whose own rules for print win over any other gives a PDF without the digits, and is left as it was', options, async () => {
+  const page = await open('/print-shown'), pdfs = [], raws = [];
+  for (const values of [FIRST, SECOND]) {
+    await fill(page, values);
+    raws.push(await rawPdf(page));
+    pdfs.push(await pdf(page));
+    assert.equal(await evaluate(page, `document.querySelector('input').attributes.length + document.adoptedStyleSheets.length`), 1);
+  }
+  assert.notEqual(raws[0], raws[1], 'the digits are in it without the mask');
+  assert.ok(pdfs[0] === pdfs[1], 'other digits, same PDF');
 });
 
 test('a payment iframe that cannot be covered gives no PDF, wherever it is in the page', options, async () => {
@@ -573,4 +579,175 @@ test('a payment iframe that cannot be covered gives no PDF, wherever it is in th
   assert.ok(await pdf(page) === first, 'covered without being scrolled to');
   await fill(page, { ...SECOND, stuck: true });
   await assert.rejects(pdf(page), /^Error: No PDF was made: .*the payment frame of live\.adyen\.com/);
+});
+
+// Chromium leaves an empty style attribute where a page takes its own inline style back.
+const STATE = `document.documentElement.outerHTML.replaceAll(' style=""', '') + document.adoptedStyleSheets.length`;
+// The PDFs of a page that differ only in the digits typed into it must be the same, or refused. Gives how they ended.
+async function pdfsOf(path, script, params, make = pdf) {
+  const page = await open(path), made = [], raws = [];
+  await evaluate(page, `{ ${script} } 1`);
+  const before = await evaluate(page, STATE);
+  for (const values of [FIRST, SECOND]) {
+    await fill(page, values);
+    raws.push(await rawPdf(page));
+    made.push(await make(page, params).catch(error => error.message));
+    assert.equal(await evaluate(page, STATE), before, 'nothing is left in the page');
+  }
+  assert.ok(made[0] === made[1], 'other digits, same PDF');
+  return { text: made[0], showsDigits: raws[0] !== raws[1], page };
+}
+const CHANGES = /^No PDF was made: the card and password fields in the page, whose own script shows, changes or takes them out when it is printed/;
+
+test('a PDF does not show a field that the screenshot of another server made transparent', hanging, async () => {
+  const page = await open('/print'), pdfs = [], other = await import('../src/cdp.js?other');
+  try {
+    for (const values of [FIRST, SECOND]) {
+      await fill(page, values);
+      // As that server leaves the page for as long as its capture takes.
+      assert.equal(await evaluate(page, inPage(`const { uncovered } = fieldMask('mask', options); return uncovered + getComputedStyle(hostile).webkitTextFillColor;`)), '0rgba(0, 0, 0, 0)');
+      assert.equal(await evaluate(page, inPage(`const print = { ...options, token: 'print', print: true }, list = document.querySelector('select'); fieldMask('mask', print);
+        const states = [list.hasAttribute('data-pill-screenshot-masked-opaque'), getComputedStyle(list).visibility]; fieldMask('unmask', print); return states.join();`)), 'true,hidden', 'transparent is not enough');
+      pdfs.push(await pdf(page));
+      assert.equal(await evaluate(page, inPage(`fieldMask('unmask', options); return document.querySelectorAll('[data-pill-screenshot-masked], [data-pill-screenshot-hidden]').length;`)), 0);
+    }
+    assert.ok(pdfs[0] === pdfs[1], 'other digits, same PDF');
+    for (const values of [FIRST, SECOND]) { await fill(page, values); pdfs.push(await pdf(page)); }
+    assert.ok(pdfs[2] === pdfs[3], 'the same without it, when its dots can be seen');
+    // And with a real one, at the same time. Chromium may not finish either of the two.
+    let made = 0;
+    for (let round = 0; round < 8; round++) {
+      await fill(page, round % 2 ? SECOND : FIRST);
+      const [text] = await Promise.all([pdf(page).catch(error => { assert.match(error.message, /Timed out|^No PDF was made/); }), other.screenshotTarget(page).catch(() => {})]);
+      if (text === undefined) continue;
+      made++;
+      assert.ok(pdfs.includes(text), `round ${round}`);
+    }
+    assert.ok(made > 3, 'and mostly it is made');
+  } finally { await other.closeDownloadSubscriptions(); }
+});
+
+test('a PDF with a header or footer does not show a secret in the address of the page, nor any PDF one in its title', options, async () => {
+  const header = { displayHeaderFooter: true }, page = await open('/blank'), secret = '?access_token=Zx81QmT7vLr3';
+  const plain = await pdf(page), headed = await pdf(page, header);
+  assert.notEqual(headed, plain, 'the header is in it');
+  const inHeader = /^Error: dia_cdp refuses Page\.printToPDF: its header or footer/, inTitle = /^Error: dia_cdp refuses Page\.printToPDF: the PDF would hold the title/;
+  await evaluate(page, `history.replaceState(0, '', '/blank${secret}')`);
+  await assert.rejects(pdf(page, header), inHeader);
+  assert.ok(await pdf(page) === plain, 'without one it is made');
+  await evaluate(page, `document.title = ''; 1`);
+  assert.ok((await rawPdf(page)).includes(secret), 'Chromium titles the PDF of an untitled page with its address');
+  await assert.rejects(pdf(page), /^Error: dia_cdp refuses Page\.printToPDF: the page has no title/);
+  await evaluate(page, `document.title = 'Other tab'; 1`);
+  // Only while it is printed.
+  await evaluate(page, `history.replaceState(0, '', '/blank'); onbeforeprint = () => history.replaceState(0, '', '/blank${secret}'); onafterprint = () => history.replaceState(0, '', '/blank'); 1`);
+  await assert.rejects(pdf(page, header), inHeader);
+  assert.equal(await evaluate(page, 'location.search'), '');
+  await evaluate(page, `onbeforeprint = () => { document.title = 'Order ${secret}'; }; onafterprint = () => { document.title = 'Other tab'; }; 1`);
+  for (const params of [header, {}]) await assert.rejects(pdf(page, params), inTitle);
+  await evaluate(page, `onbeforeprint = () => { document.title = 'Order-42'; }; 1`);
+  assert.match(await pdf(page), /\/Title \(Order-42\)/, 'a page may name its PDF');
+  assert.ok(await pdf(page, header));
+});
+
+// What the page does to its field once the styles for print apply, and takes back after: in a listener that runs after any
+// the page had before, or in one it adds only once it sees that its field was covered.
+const LATE = {
+  'an inline style': [`field.style.cssText = '-webkit-text-security: none !important; visibility: visible !important'`, `field.removeAttribute('style')`],
+  'an inline style that leaves it to be hidden': [`field.style.setProperty('-webkit-text-security', 'none', 'important')`, `field.removeAttribute('style')`],
+  'the marks taken off': [`marks = [...field.attributes].filter(({ name }) => name.startsWith('data-pill')); for (const { name } of marks) field.removeAttribute(name)`, `for (const { name } of marks) field.setAttribute(name, '1')`],
+  'a class and another type': [`field.type = 'url'; field.className = 'shown'`, `field.removeAttribute('type'); field.removeAttribute('class')`],
+  'a class on the page': [`document.documentElement.className = 'shown'`, `document.documentElement.removeAttribute('class')`],
+  'another field': [`copy = document.createElement('input'); copy.name = 'cvc'; copy.value = field.value; field.after(copy)`, `copy.remove()`],
+  'its text instead': [`text = document.createTextNode(field.value); field.replaceWith(text)`, `text.replaceWith(field)`],
+  // Two listeners: no one is told of what the second one does.
+  'its own style taken off, and then the style sheets dropped': [`field.style.cssText = ''`, `document.adoptedStyleSheets = sheets; field.removeAttribute('style')`, `sheets = [...document.adoptedStyleSheets]; document.adoptedStyleSheets = []`],
+  'the style sheets dropped': [`sheets = [...document.adoptedStyleSheets]; document.adoptedStyleSheets = []`, `document.adoptedStyleSheets = sheets`],
+  'the style sheets disabled': [`sheets = [...document.adoptedStyleSheets]; for (const sheet of sheets) sheet.disabled = true`, `for (const sheet of sheets) sheet.disabled = false`]
+};
+for (const [what, [change, back, then = '']] of Object.entries(LATE)) for (const later of [false, true]) for (const path of what.startsWith('the style sheets') ? ['/local', '/list'] : ['/local']) {
+  test(`digits are not in a PDF when the page changes its field as it is printed: ${what}${later ? ', added late' : ''}, ${path}`, options, async t => {
+    const { text, showsDigits, page } = await pdfsOf(path, `const field = document.querySelector('input, select'); let marks, copy, text, sheets, media, second;
+      const rules = new CSSStyleSheet(); rules.replaceSync('@layer page { .shown, .shown input { -webkit-text-security: none !important; visibility: visible !important; } }'); document.adoptedStyleSheets = [rules];
+      const before = () => { media = matchMedia('print'); media.onchange = ({ matches }) => { if (matches) { globalThis.changed = (globalThis.changed || 0) + 1; ${change}; } }; second = matchMedia('print'); second.onchange = ({ matches }) => { if (matches) { ${then}; } }; }, after = () => { ${back}; };
+      ${later ? `new MutationObserver(() => { if (field.hasAttribute('data-pill-screenshot-masked')) addEventListener('beforeprint', before); else removeEventListener('beforeprint', before); }).observe(field, { attributes: true });` : `addEventListener('beforeprint', before);`}
+      addEventListener('afterprint', () => { if (media) { media.onchange = second.onchange = null; after(); } media = undefined; });`);
+    assert.ok(showsDigits, 'the digits are in it without the mask');
+    assert.ok(await evaluate(page, 'globalThis.changed') >= 2, 'it was changed each time');
+    t.diagnostic(text.startsWith('%PDF') ? 'made' : 'refused');
+    assert.ok(text.startsWith('%PDF') || CHANGES.test(text), text.slice(0, 200));
+  });
+}
+
+test('a page that changes other things as it is printed still gives its PDF', options, async () => {
+  const { text } = await pdfsOf('/print', `const p = document.querySelector('p'), media = matchMedia('print');
+    addEventListener('beforeprint', () => { document.body.className = 'printing'; p.style.color = 'red'; });
+    media.onchange = ({ matches }) => { if (!matches) { p.textContent = 'Order 42'; hostile.removeAttribute('class'); return; } hostile.className = 'printing'; p.append(' ', document.createElement('b')); p.lastChild.textContent = 'printed'; };
+    addEventListener('afterprint', () => { document.body.removeAttribute('class'); p.removeAttribute('style'); });
+    window.keep = media;`);
+  assert.match(text, /^%PDF/);
+});
+
+for (const [what, before, after, made] of [
+  ['takes a filled field out', `field.remove()`, `other.before(field)`, false],
+  ['puts its text in its place', `text = document.createTextNode(field.value); field.replaceWith(text)`, `text.replaceWith(field)`, false],
+  ['takes one of two out', `other.value = field.value; field.remove()`, `other.before(field); other.value = ''`, false],
+  ['takes an empty field out', `other.remove()`, `field.after(other)`, true]
+]) test(`a page that ${what} as it is printed gives ${made ? 'its' : 'no'} PDF, and is left as it was`, options, async () => {
+  const { text } = await pdfsOf('/local', `const field = document.querySelector('input'), other = document.createElement('input'); let text; other.name = 'cvv'; document.body.append(field, other);
+    addEventListener('beforeprint', () => { ${before}; }); addEventListener('afterprint', () => { ${after}; });`);
+  assert.match(text, made ? /^%PDF/ : CHANGES);
+});
+
+test('an iframe that was hidden and is taken out before the page is printed does not stop its PDF', options, async () => {
+  const page = await open('/blank');
+  const run = (taken, before, after = '') => evaluate(page, inPage(`document.body.innerHTML = '<iframe></iframe>'; const frame = document.querySelector('iframe'), print = { ...options, print: true, emulated: true };
+    fieldMask('mask', print); fieldMask.call(frame, 'hide', print); if (${taken}) frame.remove(); ${before}
+    dispatchEvent(new Event('beforeprint')); await null; ${after} await null; dispatchEvent(new Event('afterprint')); return fieldMask('unmask', print).uncovered;`));
+  const shown = `frame.style.cssText = 'visibility: visible !important';`, hidden = `await null; frame.style.cssText = 'visibility: hidden !important';`;
+  assert.equal(await run(true, ''), 0);
+  assert.equal(await run(false, ''), 0);
+  assert.equal(await run(false, shown), 0, 'hidden again');
+  assert.ok(await run(false, '', shown + hidden) > 0, 'shown once that was checked');
+});
+
+for (const media of ['screen', 'print']) test(`a PDF is made with the media type ${media} set by the caller, and covered`, hanging, async () => {
+  await ownerContext.run({ sessionId: `media-${media}` }, async () => {
+    const set = (page, type) => cdp.callTarget(page, 'Emulation.setEmulatedMedia', { media: type }, undefined, { persistSession: true });
+    const emulated = async (page, params) => { await set(page, media); return pdf(page, params); };
+    for (const path of ['/checkout', '/print', '/print-framed']) {
+      const { text, page } = await pdfsOf(path, '', undefined, emulated);
+      assert.match(text, /^%PDF/, path);
+      await set(page, '');
+      assert.ok(await pdf(page), 'and without it again');
+    }
+    assert.match((await pdfsOf('/print-shown', '', undefined, emulated)).text, /^%PDF/);
+    const changing = await pdfsOf('/local', `const field = document.querySelector('input'); onbeforeprint = () => field.style.cssText = '-webkit-text-security: none !important; visibility: visible !important'; onafterprint = () => field.removeAttribute('style');`, undefined, emulated);
+    assert.match(changing.text, CHANGES);
+  });
+});
+
+test('digits are not in a PDF of a page whose iframe has rules for print that win over any other, whatever its media type', options, async () => {
+  await ownerContext.run({ sessionId: 'media-frame' }, async () => {
+    for (const media of ['', 'screen', 'print']) for (const origin of ['', 'http://pay.test:' + base.split(':').at(-1)]) {
+      const make = async page => { await cdp.callTarget(page, 'Emulation.setEmulatedMedia', { media }, undefined, { persistSession: true }); return pdf(page); };
+      const { text, showsDigits } = await pdfsOf('/blank', `const frame = document.createElement('iframe'); frame.src = '${origin}/print-shown'; document.body.append(frame); let last; frame.onload = () => { if (last) frames[0].postMessage(last, '*'); }; onmessage = ({ data }) => { last = data; frames[0].postMessage(data, '*'); };`, undefined, make);
+      assert.ok(showsDigits, 'the digits are in it without the mask');
+      assert.match(text, /^%PDF/);
+    }
+  });
+});
+
+test('a style of its own on a field or iframe is put back after a PDF, also when two servers make one', options, async () => {
+  const page = await open('/blank');
+  const styles = `[...document.querySelectorAll('input, iframe')].map(element => element.outerHTML).join('')`;
+  const html = '<input name="cvc" value="123"><input name="cvv" type="month" value="2031-04"><input name="cvc2" autocomplete="cc-csc" style=""><iframe></iframe>';
+  assert.equal(await evaluate(page, inPage(`document.body.innerHTML = ${JSON.stringify(html)}; const frame = document.querySelector('iframe');
+    document.querySelector('input').style.cssText = 'color: red; visibility: visible !important; -webkit-text-security: square;'; frame.style.visibility = 'inherit'; const before = ${styles};
+    const one = { ...options, print: true }, two = { ...one, token: 'two' }, states = [];
+    for (const order of [[one, two], [two, one]]) {
+      for (const each of [one, two]) { states.push(fieldMask('mask', each).uncovered, fieldMask.call(frame, 'hide', each).uncovered); }
+      states.push(${styles} !== before); for (const each of order) fieldMask('unmask', each); states.push(${styles} === before);
+    }
+    return states.join();`)), '0,0,0,0,true,true,0,0,0,0,true,true');
 });

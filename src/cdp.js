@@ -8,7 +8,7 @@ import { currentOwner, ownerContext } from "./session-owner.js";
 import { recordNavigationIntent } from "./navguard.js";
 import { navigationMetadata, tabLookupError } from './error-metadata.js';
 import { normalizeTabUrl as normalizeUrl } from "./tab-url.js";
-import { heldMask, redactText } from "./redact.js";
+import { heldMask, redactTargetAddress, redactText } from "./redact.js";
 import { captureMasked } from "./screenshot-redact.js";
 export { normalizeTabUrl } from "./tab-url.js";
 import { emit, observed, safeHost, safeFileExtension, recordDownloadNavigation, recordCdpCancel, logContext, setLogTarget, errorProps, errorTag, startEvaluatePhase, recordEvaluateResult } from "./toollog.js";
@@ -373,7 +373,9 @@ const refusedCdpError = (method, message) => Object.assign(new Error(`dia_cdp re
 // detection commands of Memory.* crash the tab itself.
 // The rest show the page as it is, past what covers its card and password fields in a capture
 // (see sendCapture): LayerTree.* draws a layer of the page into an image, for ids that are easy
-// to guess, a screen recording is a video of it, and Cast.* mirrors it to another screen.
+// to guess, a screen recording is a video of it, Cast.* mirrors it to another screen, and
+// HeadlessExperimental.* draws a frame of it. Page.getAnnotatedPageContent holds what was typed
+// into its fields, as base64 that redact.js cannot read.
 const PROFILE_COOKIE_METHODS = new Set(['Storage.getCookies', 'Storage.setCookies', 'Storage.clearCookies']);
 const TARGET_HINTS = new Map([
   ['Target.createTarget', 'Chromium can open the new tab in the last used profile instead of the selected tab\'s, and newer versions reject browserContextId here. Use dia_tab_create or dia_window_create.'],
@@ -394,7 +396,7 @@ const REFUSED_MEMORY_HINTS = new Map([
   ['Memory.getBrowserSamplingProfile', 'it profiles the browser process every profile shares. Use Memory.getAllTimeSamplingProfile for the selected page.']
 ]);
 const PICTURE_HINT = 'its picture of the page would show card and password fields as they are. Use dia_screenshot, or Page.captureScreenshot or Page.printToPDF here, which cover them first.';
-const PICTURE_METHODS = new Set(['Page.startScreenRecording', 'Page.stopScreenRecording', 'HeadlessExperimental.beginFrame']);
+const PICTURE_DOMAINS = ['LayerTree.', 'Cast.', 'HeadlessExperimental.'], PICTURE_METHODS = new Set(['Page.startScreenRecording', 'Page.stopScreenRecording']);
 export function refusedCdpMethodError(method) {
   if (typeof method !== 'string') return null;
   const refused = message => refusedCdpError(method, message);
@@ -407,7 +409,8 @@ export function refusedCdpMethodError(method) {
   if (method.startsWith('SystemInfo.')) return refused(SYSTEM_INFO_HINT);
   if (method.startsWith('Tethering.')) return refused(TETHERING_HINT);
   if (method.startsWith('PWA.')) return refused(PWA_HINT);
-  if (method.startsWith('LayerTree.') || method.startsWith('Cast.') || PICTURE_METHODS.has(method)) return refused(PICTURE_HINT);
+  if (PICTURE_DOMAINS.some(domain => method.startsWith(domain)) || PICTURE_METHODS.has(method)) return refused(PICTURE_HINT);
+  if (method === 'Page.getAnnotatedPageContent') return refused('its reply is encoded, so what card and password fields hold could not be cut from it. Use dia_page_state to read the page.');
   if (REFUSED_MEMORY_HINTS.has(method)) return refused(REFUSED_MEMORY_HINTS.get(method));
   if (!method.startsWith('Fetch.') && method !== 'Network.setRequestInterception' && method !== 'Security.setOverrideCertificateErrors') return null;
   return refused('it sends one command and returns its reply, with no event stream to answer paused requests or certificate errors, so the tab would stall. To block requests use Network.setBlockedURLs, to add headers Network.setExtraHTTPHeaders, and to accept bad certificates Security.setIgnoreCertificateErrors.');
@@ -1687,6 +1690,18 @@ async function queueCapture(targetId, method, timeoutMs, run) {
   }
 }
 
+// A PDF cannot be redacted, and Chromium puts the page's title in every one, or its address when it has no title, and
+// its address in a header or footer.
+function refusedPdfAddress(header, url, title) {
+  const method = 'Page.printToPDF', cut = redactTargetAddress({ url, title });
+  const isCut = (text, shown) => typeof text === 'string' && (shown !== text || redactText(text) !== text);
+  if (isCut(title, cut.title)) return refusedCdpError(method, 'the PDF would hold the title of the page, which has what looks like a secret or a card number in it. Use dia_page_state or dia_screenshot.');
+  if (!isCut(url, cut.url)) return null;
+  if (header) return refusedCdpError(method, 'its header or footer could show the address of the page, which has what looks like a secret or a card number in it. Leave displayHeaderFooter out.');
+  if (!title) return refusedCdpError(method, 'the page has no title, so the PDF would be titled with its address, which has what looks like a secret or a card number in it. Use dia_page_state or dia_screenshot.');
+  return null;
+}
+
 // Every capture, of either tool and on either kind of connection, covers the page's card and password fields first.
 // A cancelled call must not close the connection before they are uncovered.
 // `entry` is the dia_cdp session it runs on; without one, the connection is its own.
@@ -1695,12 +1710,16 @@ const HELD_MS = 120_000, HELD_ANSWER_MS = 2000;
 function sendCapture(socket, target, method, params, timeoutMs, track, entry) {
   const print = method === 'Page.printToPDF', dialog = openDialog(target.targetId), cleanups = [];
   if (dialog) throw modalDialogError(dialog, method, { sent: false });
+  const header = print && Boolean(params?.displayHeaderFooter), refused = header && refusedPdfAddress(header, target.url, target.title);
+  if (refused) throw refused;
   socket.setMaxListeners?.(0); // the frames of a page are masked at the same time, each command with its own listeners
   return captureMasked({
     timeoutMs,
     print,
     beyondViewport: Boolean(print || params?.captureBeyondViewport || params?.clip),
     focusEmulated: entry?.focusEmulated,
+    emulated: entry?.volatile.has('Emulation.setEmulatedMedia') === true,
+    refusedAddress: (url, title) => refusedPdfAddress(header, url, title),
     send: (name, args, { always = false, sessionId, timeoutMs: ms }) => {
       const cleanup = always ? {} : undefined;
       if (cleanup) cleanups.push(cleanup);

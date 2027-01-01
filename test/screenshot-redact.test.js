@@ -54,7 +54,7 @@ function browser(t, { frames = [], on = () => undefined } = {}) {
         return reply({});
       }
       if (method === 'Page.createIsolatedWorld') { const context = contexts.size + 1; contexts.set(context, all.find(frame => frame.id === params.frameId)); return reply({ executionContextId: context }); }
-      if (method === 'Runtime.callFunctionOn') return reply({ result: { type: 'object', value: { covered: 1, uncovered: 0, painted: true } } });
+      if (method === 'Runtime.callFunctionOn') return reply({ result: { type: 'object', value: { covered: 1, uncovered: 0, painted: true, addresses: [[target.url, 'Checkout']] } } });
       if (method === 'DOM.getFrameOwner') return all.some(frame => frame.id === params.frameId) ? reply({ backendNodeId: 5 }) : this.emit({ id, sessionId, ...protocolError('Frame with the given id was not found.') });
       if (method === 'DOM.resolveNode') return reply({ object: { objectId: 'iframe-element' } });
       if (CAPTURES.includes(method)) return reply({ data: IMAGE });
@@ -464,14 +464,14 @@ test('the page script stands alone, and has no way to answer with a value', () =
   const source = fieldMask.toString();
   assert.doesNotThrow(() => new Function(`return (${source})`)());
   assert.equal(/data-pill-vault-mask(?!ed)/.test(source), false);
-  assert.deepEqual([...new Set([...source.matchAll(/(?:setAttribute|removeAttribute)\(([^,)]+)/g)].map(match => match[1]))].sort(), ["'aria-hidden'", "'elementtiming'", 'HIDDEN', 'MASKED', 'OPAQUE', 'name'], "never the vault's own mark");
+  assert.deepEqual([...new Set([...source.matchAll(/(?:setAttribute|removeAttribute)\(([^,)]+)/g)].map(match => match[1]))].sort(), ["'aria-hidden'", "'elementtiming'", "'style'", 'HIDDEN', 'MASKED', 'OPAQUE', 'PINNED', 'name'], "never the vault's own mark");
 });
 
 const printed = f => f.sent.filter(({ method }) => method === 'Page.printToPDF').length;
 const print = (params = {}) => tools()('dia_cdp', { method: 'Page.printToPDF', params });
 
 test('a PDF is made from what the page holds, so nothing waits for it to be drawn, and its documents know that it is one', async t => {
-  const f = browser(t, { frames: [STRIPE], on: ({ action }) => action === 'mask' ? { result: { result: { value: { covered: 1, uncovered: 0, asleep: true } } } } : undefined });
+  const f = browser(t, { frames: [STRIPE], on: ({ action }) => action === 'mask' ? { result: { result: { value: { covered: 1, uncovered: 0, asleep: true, addresses: [[target.url, '']] } } } } : undefined });
   const reply = await print();
   assert.ok(!reply.isError, JSON.stringify(reply));
   assert.equal(JSON.parse(reply.content[0].text).result.data, IMAGE);
@@ -523,11 +523,94 @@ test('a PDF is never left in a stream, which another connection could read befor
 test('commands that draw, record or mirror the page with its fields as they are are refused before anything is sent', async t => {
   const f = browser(t), call = tools();
   for (const method of ['LayerTree.enable', 'LayerTree.makeSnapshot', 'LayerTree.loadSnapshot', 'LayerTree.replaySnapshot', 'LayerTree.snapshotCommandLog', 'LayerTree.futureCommand',
-    'Cast.enable', 'Cast.startTabMirroring', 'Cast.startDesktopMirroring', 'Page.startScreenRecording', 'Page.stopScreenRecording', 'HeadlessExperimental.beginFrame']) {
+    'Cast.enable', 'Cast.startTabMirroring', 'Cast.startDesktopMirroring', 'Page.startScreenRecording', 'Page.stopScreenRecording', 'HeadlessExperimental.beginFrame', 'HeadlessExperimental.enable', 'HeadlessExperimental.futureCommand']) {
     const reply = await call('dia_cdp', { method, params: {} });
     assert.equal(reply.isError, true, method);
     assert.match(reply.content[0].text, /as they are\. Use dia_screenshot, or Page\.captureScreenshot or Page\.printToPDF here/, method);
   }
+  const encoded = await call('dia_cdp', { method: 'Page.getAnnotatedPageContent', params: {} });
+  assert.equal(encoded.isError, true);
+  assert.match(encoded.content[0].text, /dia_cdp refuses Page\.getAnnotatedPageContent: its reply is encoded, .* Use dia_page_state/);
   assert.equal(f.sent.length, 0);
-  for (const method of [...CAPTURES, 'Page.getLayoutMetrics', 'LayerTrees.x', 'Page.Cast.enable']) assert.equal(refusedCdpMethodError(method), null, method);
+  for (const method of [...CAPTURES, 'Page.getLayoutMetrics', 'Page.captureSnapshot', 'HeadlessExperimentals.x', 'LayerTrees.x', 'Page.Cast.enable']) assert.equal(refusedCdpMethodError(method), null, method);
+});
+
+// What the page's own document says of its address and title, when it is covered and when it is uncovered again.
+const KEY = 'access_token=Zx81QmT7vLr3', says = (mask, unmask = mask, more = {}) => ({ action, frame }) => ['mask', 'unmask'].includes(action) && frame === 'MAIN'
+  ? { result: { result: { value: { covered: 1, uncovered: 0, addresses: action === 'mask' ? mask : unmask, ...action === 'unmask' ? more : {} } } } } : undefined;
+
+test('a PDF is refused when its header or footer could show a secret in the address, now or while it was made', async t => {
+  const clean = [[target.url, 'Order 42']];
+  for (const secret of [`https://shop.test/?${KEY}`, `https://shop.test/#${KEY}`, 'https://ada:hunter22@shop.test/', 'https://shop.test/callback?code=4f9a8b7c6d5e&state=xyz', 'https://shop.test/?q=4111-1111-1111-1111']) {
+    for (const [addresses, made] of [[[[[secret, 'Order']]], 0], [[clean, [...clean, [secret, 'Order']]], 1]]) {
+      const f = browser(t, { on: says(...addresses) }), reply = await print({ displayHeaderFooter: true });
+      assert.equal(reply.isError, true, secret);
+      assert.match(reply.content[0].text, /dia_cdp refuses Page\.printToPDF: its header or footer could show the address .*Leave displayHeaderFooter out/);
+      assert.equal(JSON.stringify(reply).includes(IMAGE), false);
+      assert.equal(JSON.stringify(reply).includes(secret), false, 'the error does not tell it');
+      assert.equal(printed(f), made, 'not tried again');
+      assert.deepEqual(f.actions('unmask'), ['MAIN'], 'the page is uncovered');
+      closeDownloadSubscriptions(); t.mock.restoreAll();
+      browser(t, { on: says(...addresses) });
+      assert.ok(!(await print()).isError, 'a PDF without them does not have it');
+      closeDownloadSubscriptions(); t.mock.restoreAll();
+    }
+  }
+  browser(t, { on: says(clean) });
+  assert.ok(!(await print({ displayHeaderFooter: true })).isError);
+  closeDownloadSubscriptions(); t.mock.restoreAll();
+  // As the browser has it, before anything is sent.
+  const f = browser(t);
+  for (const more of [{ url: `https://shop.test/?${KEY}` }, { title: `Order ?${KEY}` }]) await assert.rejects(callTarget({ ...target, ...more }, 'Page.printToPDF', { displayHeaderFooter: true }), { tag: 'cdp_method_refused' });
+  assert.equal(printed(f) + f.actions('mask').length, 0);
+});
+
+test('a PDF is refused when the title of the page holds a secret, as every PDF has it', async t => {
+  for (const title of [`Order ?${KEY}`, 'Paid with 4111 1111 1111 1111']) for (const params of [{}, { displayHeaderFooter: true }]) {
+    browser(t, { on: says([[target.url, 'Order']], [[target.url, 'Order'], [target.url, title]]) });
+    const reply = await print(params);
+    assert.equal(reply.isError, true, title);
+    assert.match(reply.content[0].text, /dia_cdp refuses Page\.printToPDF: the PDF would hold the title/);
+    assert.equal(JSON.stringify(reply).includes(IMAGE) || JSON.stringify(reply).includes(title), false);
+    closeDownloadSubscriptions(); t.mock.restoreAll();
+  }
+});
+
+test('a PDF of a page without a title is refused when its address holds a secret, as that is its title then', async t => {
+  const secret = [`https://shop.test/?${KEY}`, ''];
+  for (const [addresses, made] of [[[[secret]], 0], [[[[target.url, '']], [[target.url, ''], secret]], 1]]) {
+    const f = browser(t, { on: says(...addresses) }), reply = await print();
+    assert.equal(reply.isError, true);
+    assert.match(reply.content[0].text, /dia_cdp refuses Page\.printToPDF: the page has no title/);
+    assert.equal(JSON.stringify(reply).includes(IMAGE) || JSON.stringify(reply).includes(KEY), false);
+    assert.equal(printed(f), made);
+    closeDownloadSubscriptions(); t.mock.restoreAll();
+  }
+});
+
+test('no PDF is returned when the page does not say what its address and title were', async t => {
+  for (const addresses of [null, [], 'x']) {
+    browser(t, { on: says([[target.url, '']], addresses) });
+    const reply = await print();
+    assert.equal(reply.isError, true); assert.match(reply.content[0].text, /No PDF was made/);
+    closeDownloadSubscriptions(); t.mock.restoreAll();
+  }
+});
+
+test('the error tells a page that shows its fields in print from one that keeps changing', async t => {
+  for (const [shownInPrint, text] of [[true, /whose own script shows, changes or takes them out when it is printed,.* Trying again will not help, .* Take a screenshot instead/], [false, /which kept changing,.* try again/]]) {
+    browser(t, { on: says([[target.url, '']], undefined, { uncovered: 1, shownInPrint }) });
+    assert.match((await print()).content[0].text, text);
+    closeDownloadSubscriptions(); t.mock.restoreAll();
+  }
+});
+
+test('the page is told of a media type only when the caller set one for it', async t => {
+  const f = browser(t), call = tools(), told = () => f.sent.filter(({ action }) => action === 'unmask').at(-1).params.arguments[1].value.emulated;
+  const steps = [[undefined, false], [{ media: 'screen' }, true], [{ media: 'print' }, true], [{ media: '' }, false], [{ features: [{ name: 'prefers-color-scheme', value: 'dark' }] }, false]];
+  for (const [params, emulated] of steps) {
+    if (params) assert.ok(!(await call('dia_cdp', { method: 'Emulation.setEmulatedMedia', params })).isError);
+    assert.ok(!(await call('dia_cdp', { method: 'Page.printToPDF', params: {} })).isError);
+    assert.equal(told(), emulated, JSON.stringify(params));
+  }
 });
