@@ -86,7 +86,7 @@ const PAGES = {
   '/other': `<!doctype html><input name="cvc"><script nonce="n">document.querySelector('input').value = '${SECOND.card}';</script>`,
   // What its fields hold as it loads, and what is typed into them. Only the first is in an MHTML file.
   '/texts': `<!doctype html><p>Order 42</p><input type="password" name="password"><input name="cvc" aria-label="Security code"><input type="password" value="static-hunter-main">
-    <iframe src="http://pay.test:PORT/texts-framed"></iframe><script nonce="n">document.querySelector('[name=password]').value = 'typed-hunter'; document.querySelector('[name=cvc]').value = '8362';</script>`,
+    <iframe src="http://pay.test:PORT/texts-framed"></iframe>`,
   '/texts-framed': `<!doctype html>${Array.from({ length: 76 }, (_, i) => `<p>${'x'.repeat(i)}</p><input type="password" value="static-hunter-framed">`).join('')}`,
   '/blank': '<!doctype html><title>Other tab</title>'
 };
@@ -992,6 +992,8 @@ test('text replies that hold what is in the fields past the redaction are refuse
   await new Promise(resolve => socket.addEventListener('open', resolve));
   const raw = (method, params = {}) => cdp.cdpCall(socket, method, params), left = async (method, params) => JSON.stringify(redactValue(await raw(method, params)));
   await raw('DOM.enable'); // DOM.getFlattenedDocument needs it
+  // Not in a script of the page, whose text is in these replies too.
+  await evaluate(page, `document.querySelector('[name=password]').value = 'typed-hunter'; document.querySelector('[name=cvc]').value = '8362'`);
   const { result: { objectId } } = await raw('Runtime.evaluate', { expression: 'document.querySelector("[name=cvc]")' });
   const replies = {
     'DOMSnapshot.captureSnapshot': [{ computedStyles: [] }, ['typed-hunter', '8362']],
