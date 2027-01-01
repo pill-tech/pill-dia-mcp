@@ -168,13 +168,20 @@ async function settled(capture, what) {
 }
 beforeEach(() => { hung = {}; });
 afterEach(t => { if (Object.keys(hung).length) t.diagnostic(`answered, hung: ${JSON.stringify(hung)}`); });
-// Runs `change` right before Chromium is told to take each image, when every field there was then is covered.
-async function during(change, capture) {
+// Runs `change` right before Chromium is told to take each image, when every field there was then is covered, or before
+// each other command that `isStep` picks.
+const isCapture = ({ method }) => method === 'Page.captureScreenshot';
+async function during(change, capture, isStep = isCapture) {
   const { create } = cdp.socketTransport;
-  let images = 0;
+  let images = 0, steps = 0;
   cdp.socketTransport.create = (...args) => {
     const socket = create(...args), send = socket.send.bind(socket);
-    socket.send = text => { if (JSON.parse(text).method !== 'Page.captureScreenshot') return send(text); void change(++images).finally(() => send(text)); };
+    socket.send = text => {
+      const message = JSON.parse(text);
+      if (isCapture(message)) images++;
+      if (!isStep(message)) return send(text);
+      void change(++steps).finally(() => send(text));
+    };
     return socket;
   };
   try { return { image: await capture().catch(error => error), images }; }
@@ -500,6 +507,51 @@ for (const background of [false, true]) test(`a payment iframe further down than
   t.diagnostic(`ms: ${times}`);
   assert.ok(times.sort((a, b) => a - b)[2] < 1500, `${times} ms`); // its cover is waited for for 2500 ms
   assert.equal(await evaluate(page, 'document.documentElement.outerHTML'), markup, 'nothing is left in the page');
+});
+
+// The image must not have an empty place where the page shows the card form. What moves it does so at a step of the
+// capture, and not after some time, so each of these fails every time where that is not noticed.
+const afterAsked = () => { let asked = false; return ({ params }) => { const after = asked; asked ||= params?.arguments?.[0]?.value === 'leaveOut'; return after; }; };
+const IN_VIEW = `document.querySelector('p').style.height = '0'`, frameStyle = css => `document.querySelector('iframe').style.cssText = '${css}'`;
+for (const [what, before, after, background] of [
+  ['is scrolled into view', '1', 'scrollTo(0, 9999)'], ['is scrolled into view in the background', '1', 'scrollTo(0, 9999)', true], ['moves up into view', '1', IN_VIEW],
+  ['gets its height', `${IN_VIEW}; ${frameStyle('height: 0; border: 0')}`, frameStyle('border: 0')],
+  ['is no longer display: none', `${IN_VIEW}; ${frameStyle('display: none')}`, frameStyle('')],
+  ['is no longer visibility: hidden', `${IN_VIEW}; ${frameStyle('visibility: hidden')}`, frameStyle('')],
+  ['is in a part of the page that opens', `${IN_VIEW}; { const details = document.createElement('details'), frame = document.querySelector('iframe'); frame.before(details); details.append(frame); }`, `document.querySelector('details').open = true`]
+]) for (const [when, step] of [['once it was asked about', afterAsked], ['as the image is taken', () => isCapture]]) {
+  test(`a payment iframe that ${what} ${when} is in the image, with dots`, hanging, async () => {
+    const images = [], raws = [];
+    for (const values of [FIRST, SECOND]) {
+      const page = await open('/below'), run = async script => { await evaluate(page, `${script}; 1`); await sleep(300); };
+      // It loads again where it is moved to another place in the page.
+      await run(before);
+      await sleep(700);
+      await fill(page, values);
+      if (background) { await open('/blank'); assert.equal(await evaluate(page, 'document.visibilityState'), 'hidden'); }
+      const image = await settled(async () => {
+        const taken = await during(async n => { if (n === 1) await run(after); }, () => cdp.screenshotTarget(page), step());
+        if (typeof taken.image !== 'string') throw taken.image;
+        return taken.image;
+      }, 'masked');
+      images.push(image);
+      assert.ok(await settled(() => cdp.screenshotTarget(page), 'masked') === image, 'as it is when nothing moves');
+      raws.push(await settled(() => rawCapture(page), 'raw'));
+      await evaluate(page, `document.querySelector('iframe').style.visibility = 'hidden'; 1`);
+      await sleep(300);
+      assert.ok(await settled(() => rawCapture(page), 'raw') !== image, 'not an empty place');
+      await closeAll();
+    }
+    assert.notEqual(raws[0], raws[1], 'the digits show without the mask');
+    assert.ok(images[0] === images[1] && !raws.includes(images[0]), 'other digits, same image');
+  });
+}
+
+test('a payment iframe that stays out of view has the image taken once, whatever else the page does', options, async () => {
+  const page = await open('/below');
+  const { image, images } = await during(n => evaluate(page, `scrollBy(0, 100); ${frameStyle(`margin-top: ${n}px; visibility: hidden`)}; 1`), () => cdp.screenshotTarget(page));
+  assert.equal(typeof image, 'string', String(image?.message));
+  assert.equal(images, 1);
 });
 
 test('a payment iframe further down than the tab shows is not in a full-page image until it is scrolled to, as the error says', options, async () => {

@@ -332,6 +332,19 @@ test('an iframe that is in view, or may be, still has to draw its cover', async 
   }
 });
 
+test('a page that is slow to tell whether an iframe is in view is not asked for longer than half a second in all', async t => {
+  const steps = new Set(['DOM.getFrameOwner', 'DOM.resolveNode']);
+  const f = browser(t, { frames: [STRIPE], on: ({ id, method, socket }) => {
+    if (!steps.has(method)) return undefined;
+    setTimeout(() => socket.emit({ id, result: { backendNodeId: 5, object: { objectId: 'iframe-element' } } }), 300); // each in time, both not
+    return 'hang';
+  } });
+  assert.equal(await screenshotTarget(target), IMAGE);
+  assert.deepEqual([...steps].map(step => f.sent.filter(({ method }) => method === step).length), [1, 1]);
+  assert.deepEqual(f.actions('leaveOut'), []);
+  assert.ok(f.actions('drawn').includes('CARD'), 'its cover is waited for');
+});
+
 test('a page in the background is woken only to draw a cover, and only until its image is taken', async t => {
   const focus = f => f.sent.flatMap(({ method, params, sessionId }, index) => method === 'Emulation.setFocusEmulationEnabled' ? [[params.enabled, sessionId, index]] : []);
   const mask = value => answers('mask', 'MAIN', { uncovered: 0, ...value });

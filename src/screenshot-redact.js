@@ -12,7 +12,7 @@ const MAX_CHILD_SESSIONS = 16, MAX_DEPTH = 3;
 const CHILD_STEP_MS = 1500, CHILD_BUDGET_MS = 6000, CLEAR_STEP_MS = 2000;
 // How long a document may take to draw its cover. A busy one draws only between its tasks.
 const PAINT_MS = 4000, CHILD_PAINT_MS = 2500;
-// How long the page may take to tell whether an iframe is in view, before its cover is waited for after all.
+// How long the page may take, in all, to tell whether an iframe is in view, before its cover is waited for after all.
 const VIEW_MS = 500;
 const MAX_CAPTURES = 3;
 // The page takes the mask off by itself if this process dies or loses the tab first. Longer than any capture may run.
@@ -157,6 +157,7 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
     masks.delete(token);
     clearTimeout(mask.timer);
     mask.observer.disconnect();
+    for (const { observer } of mask.left) observer.disconnect();
     mask.media?.removeEventListener('change', mask.onPrint);
     for (const name of ['beforeprint', 'afterprint']) window.removeEventListener(name, mask.onPrint);
     for (const root of mask.roots) root.adoptedStyleSheets = [...root.adoptedStyleSheets].filter(sheet => sheet !== mask.sheet);
@@ -247,24 +248,37 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
     if (!this.isConnected) return { covered: 0, uncovered: 0, shown: !always };
     if (this.ownerDocument !== document) return { wrongDocument: true, uncovered: 0 }; // its own document must hide it
     const hideThis = () => ({ covered: 1, uncovered: masks.has(token) && hide(masks.get(token), this) ? 0 : 1 });
-    // As the page has it, so before it is hidden here. Another server's capture may have hidden it. One without opacity
-    // may be about to fade in, and is drawn meanwhile, so it is not left out early.
-    const isVisible = this.hasAttribute(HIDDEN) || this.checkVisibility({ opacityProperty: always, visibilityProperty: true });
+    // One without opacity may be about to fade in, and is drawn meanwhile, so it is not left out early.
+    const isShown = () => this.checkVisibility({ opacityProperty: always, visibilityProperty: true });
+    // As the page has it, so before it is hidden here. Another server's capture may have hidden it.
+    const isVisible = this.hasAttribute(HIDDEN) || isShown();
     const state = always ? hideThis() : undefined;
     if (always && !whetherShown) return state;
-    if (!isVisible) return { ...state || hideThis(), shown: false };
-    // Whether the image would have had it: not when it is scrolled away, has no size, or is in a closed part of the page.
+    const hasSize = () => { const { width, height } = this.getBoundingClientRect(); return width > 0 && height > 0; };
+    // One that is not in view is watched until it is uncovered. If it comes into view, the image may have an empty place
+    // where the page shows it. Nothing tells of one that had no size, or that the page did not show, so 'unmask' asks.
+    const left = { frame: this, seen: false, hadSize: hasSize(), hasSize, isVisible, isShown };
+    const watch = () => { const mask = masks.get(token); if (mask) mask.left.push(left); else left.observer.disconnect(); };
     return new Promise(resolve => {
       let answered = false;
       const answer = shown => {
         if (answered) return;
         answered = true;
-        observer.disconnect();
-        resolve({ ...state || (shown ? { covered: 0, uncovered: 0 } : hideThis()), shown });
+        const reply = { ...state || (shown ? { covered: 0, uncovered: 0 } : hideThis()), shown };
+        if (shown) left.observer.disconnect(); else watch();
+        resolve(reply);
       };
-      const observer = new IntersectionObserver(entries => { const { width, height } = entries.at(-1).intersectionRect; answer(width > 0 && height > 0); }, beyondViewport ? { rootMargin: '1000000px' } : {});
-      setTimeout(answer, paintMs, true);
-      observer.observe(this);
+      left.note = entries => { if (answered && entries.some(({ isIntersecting }) => isIntersecting)) left.seen = true; };
+      // Whether the image would have had it: not when it is scrolled away, has no size, or is in a closed part of the page.
+      // One at the very edge, or without a size in view, may be about to be shown, so it is not left out early either.
+      left.observer = new IntersectionObserver(entries => {
+        left.note(entries);
+        const { isIntersecting, intersectionRect: { width, height } } = entries.at(-1);
+        answer(always ? width > 0 && height > 0 : isIntersecting);
+      }, { threshold: [0, 1e-7], ...beyondViewport ? { rootMargin: '1000000px' } : {} }); // the second tells when an edge becomes more
+      left.observer.observe(this);
+      if (isVisible) setTimeout(answer, paintMs, true);
+      else answer(false);
     });
   }
 
@@ -283,6 +297,14 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
       const frames = new Set([...mask.frames].filter(frame => frame.isConnected && !isHidden(frame)));
       for (const frame of roots.flatMap(root => [...root.querySelectorAll(FRAMES)])) if (!mask.known.has(frame)) frames.add(frame);
       for (const frame of others) if (frame.matches(FRAMES)) frames.add(frame);
+      for (const left of mask.left) {
+        const { frame, observer, hadSize, hasSize, isVisible, isShown } = left;
+        left.note(observer.takeRecords());
+        if (!frame.isConnected || !(left.seen || (!hadSize && hasSize()))) continue;
+        frame.removeAttribute(HIDDEN); // as the page has it, and put back at once, as another server's capture may need it
+        if (isVisible || isShown()) frames.add(frame);
+        frame.setAttribute(HIDDEN, '1');
+      }
       if (!print) return { uncovered: fields.size + frames.size };
       // Chromium prints the page's own document whatever else it prints, so one that was not told of it was not checked.
       const checked = window !== top || mask.printed || (mask.announced && (emulated || mask.wasPrint));
@@ -292,7 +314,7 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
   }
 
   const note = records => { for (const { addedNodes } of records) for (const node of addedNodes) if (node.nodeType === Node.ELEMENT_NODE) mask.added.add(node); };
-  const mask = { sheet: new CSSStyleSheet(), roots: new Set(), fields: new Set(), frames: new Set(), known: new Set(), added: new Set(), styles: new Map(), addresses: [], shownInPrint: false,
+  const mask = { sheet: new CSSStyleSheet(), roots: new Set(), fields: new Set(), frames: new Set(), known: new Set(), added: new Set(), left: [], styles: new Map(), addresses: [], shownInPrint: false,
     note, observer: new MutationObserver(records => { note(records); if (print) mask.onChange(); }), timer: setTimeout(restore, restoreMs) };
   mask.sheet.replaceSync(css);
   masks.set(token, mask);
@@ -445,16 +467,18 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
   }
 
   // From the document that holds the iframe, which answers when the iframe's own process does not. Whether it is shown.
-  async function hideFrame(parent, frameId, whetherShown, { action = 'hide', ms = parent === top ? CLEAR_STEP_MS : CHILD_STEP_MS } = {}) {
-    const optional = action === 'leaveOut';
-    const { backendNodeId } = await command(parent, 'DOM.getFrameOwner', { frameId }, { ms, optional });
+  async function hideFrame(parent, frameId, whetherShown, action = 'hide') {
+    const optional = action === 'leaveOut', until = performance.now() + VIEW_MS, step = parent === top ? CLEAR_STEP_MS : CHILD_STEP_MS;
+    const limit = () => optional ? Math.max(1, until - performance.now()) : step;
+    const { backendNodeId } = await command(parent, 'DOM.getFrameOwner', { frameId }, { ms: limit(), optional });
     for (const frame of parent.frames.filter(({ covered }) => covered)) {
       const { executionContextId } = frame;
       let object;
-      try { ({ object } = await command(parent, 'DOM.resolveNode', { backendNodeId, executionContextId }, { ms, optional })); }
+      try { ({ object } = await command(parent, 'DOM.resolveNode', { backendNodeId, executionContextId }, { ms: limit(), optional })); }
       catch (error) { if (error?.cdpProtocolError) continue; throw error; } // not this document's
       if (!object?.objectId) continue;
-      const state = await run(parent, action, { objectId: object.objectId }, { whetherShown, beyondViewport, paintMs: ms / 2 }, ms, optional);
+      const ms = limit();
+      const state = await run(parent, action, { objectId: object.objectId }, { whetherShown, beyondViewport, paintMs: optional ? ms : ms / 2 }, ms, optional);
       if (state.wrongDocument) continue; // Chromium hands a node to any document of the same process
       if (optional && state.shown !== false) return true; // not hidden
       parent.hidden.add(frameId);
@@ -544,7 +568,8 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
   // Chromium does not draw an iframe of another site that is scrolled away, so waiting for its cover to be drawn would only
   // hold up the image. Whether the frame is out of view, and hidden for it. The page itself is asked, about its own iframe
   // that holds the frame: an iframe's process may not know yet where it is. Not where the image holds more than the tab
-  // shows. Without an answer, the cover is waited for.
+  // shows. Without an answer, the cover is waited for, as it is for one that is scrolled away only within an iframe of
+  // another site that is in view itself.
   const leftOut = new Map(); // by the id of the page's iframe, asked about once
   async function leaveOut(session, { id }) {
     let outer = session;
@@ -552,7 +577,7 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
     const frameId = outer === top ? id : outer.frameId;
     if (beyondViewport || frameId === top.main) return false;
     if (!leftOut.has(frameId)) leftOut.set(frameId, (async () => {
-      try { if (await hideFrame(top, frameId, true, { action: 'leaveOut', ms: VIEW_MS * 2 })) return false; }
+      try { if (await hideFrame(top, frameId, true, 'leaveOut')) return false; }
       catch (error) { if (!isFrameProblem(error)) throw error; return false; }
       if (outer !== top) outer.out = true;
       return true;
