@@ -171,7 +171,9 @@ test("only a raw navigation history cuts a callback: a failed page's address and
   const state = await f.run("dia_page_state", target);
   assert.equal(state.result.url, url); assert.equal(state.result.isErrorPage, true);
   f.cdpResult = { entries: [{ url }] };
-  assert.deepEqual((await f.run("dia_cdp", { ...target, method: "DOM.getDocument", params: {} })).result, f.cdpResult);
+  Object.assign(f.targets.find(page => page.targetId === targetId), { url, title: url });
+  const other = await f.run("dia_cdp", { ...target, method: "DOM.getDocument", params: {} });
+  assert.deepEqual(other.result, f.cdpResult); assert.equal(other.target.url, url); assert.equal(other.target.title, url);
   assert.equal((await f.run("dia_cdp", { ...target, method: "Page.getNavigationHistory", params: {} })).result.entries[0].url, "http://127.0.0.1:51180/callback?code=[redacted]");
 });
 
@@ -209,6 +211,32 @@ test("a raw navigation history's own fields don't repeat a callback it cuts, and
   assert.equal(blocked.navigatedOutsideSession.from, leftCut); assert.equal(blocked.navigatedOutsideSession.to, live);
   // What the binding keeps is not the cut copy.
   assert.equal(binding.pendingNavigation.change.from, left);
+});
+
+test("a raw navigation history's own fields are judged by its current entry", async t => {
+  const f = fixture(t), { targetId } = await f.open(), page = { profileName: "Charlie", targetId, method: "Page.getNavigationHistory", params: {} };
+  const binding = [...f.tabBindings.values()].find(candidate => candidate.targetId === targetId);
+  const typed = "https://app.test/done?code=from-typed", typedCut = "https://app.test/done?code=[redacted]", url = "https://app.test/done";
+  const entry = { id: 10, url, userTypedURL: typed, title: "Signed in", transitionType: "typed" };
+  const before = { id: 9, url: "https://b.test/", userTypedURL: "", title: "Before", transitionType: "link" }, after = { ...before, id: 11, url: "https://app.test/home", title: "Home" };
+  const history = { currentIndex: 1, entries: [before, entry, after] };
+  const read = async (target, guardUrl = url) => {
+    Object.assign(f.targets.find(candidate => candidate.targetId === targetId), target);
+    // The guard reads the history first, then the command does.
+    let reads = 0;
+    f.history = { ...history, get entries() { return reads++ ? history.entries : [before, { ...entry, url: guardUrl }, after]; } };
+    binding.nav = { entryId: 11, index: 2, entryIds: [9, 10, 11] }; delete binding.pendingNavigation;
+    const reply = await f.run("dia_cdp", page);
+    assert.equal(reply.result.entries[1].userTypedURL, typedCut); assert.equal(reply.target.targetId, targetId);
+    assert.ok(!JSON.stringify(reply).includes("from-"), JSON.stringify(reply));
+    return reply;
+  };
+  // A title that is no address, which only the entry's typed address shows to hold a sign-in's code.
+  assert.equal((await read({ url, title: "Signed in ?code=from-title" })).target.title, "Signed in ?code=[redacted]");
+  // Read just before the page took the code out of its address.
+  const early = await read({ url: typed, title: "app.test/done?code=from-title" }, typed);
+  assert.equal(early.target.url, typedCut); assert.equal(early.target.title, "app.test/done?code=[redacted]");
+  assert.equal(early.navigationChange.to, typedCut);
 });
 
 test("a raw navigation history's fields keep an ordinary address", async t => {
