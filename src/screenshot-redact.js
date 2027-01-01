@@ -161,7 +161,9 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
     if (mask.pulse) document.adoptedStyleSheets = [...document.adoptedStyleSheets].filter(sheet => sheet !== mask.pulse);
     // Another server's capture of the same page may still need them.
     const inUse = root => [...root.adoptedStyleSheets || []].some(sheet => sheet.cssRules[0]?.selectorText?.includes(MASKED));
-    for (const element of [...mask.fields, ...mask.frames]) {
+    // Nor may that one know all that was covered here, so the last to leave puts back what any of them pinned.
+    const pinned = [...mask.roots].flatMap(root => [...root.querySelectorAll(`[${PINNED}]`)]);
+    for (const element of new Set([...mask.fields, ...mask.frames, ...pinned])) {
       if (inUse(element.getRootNode())) continue;
       unpin(mask, element);
       for (const name of [MASKED, OPAQUE, HIDDEN, PINNED]) element.removeAttribute(name);
@@ -308,18 +310,27 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, wheth
     };
     mask.media = matchMedia('print');
     mask.wasPrint = mask.media.matches;
-    mask.onPrint = ({ type }) => {
-      if (type === 'afterprint') mask.printing = false;
-      else if (type === 'beforeprint') {
+    mask.onPrint = ({ type, isTrusted, timeStamp }) => {
+      if (!isTrusted) return; // the page's own, which says nothing of a print
+      if (type === 'afterprint') {
+        mask.printing = false;
+        // Found only once the PDF was laid out, as the page put back what it changed.
+        if (mask.shownAt > timeStamp) mask.shownInPrint = false;
+      } else if (type === 'beforeprint') {
         mask.printing = true;
         mask.announced = check(false, true);
       } else if ((mask.printing = mask.media.matches)) mask.printed = check(false, true);
     };
     // Runs after each of the page's own listeners, also one that is told of the print after this was. Not before the check
-    // that is still to come once the media changed, nor after the print, when the page may put back what it changed.
+    // that is still to come once the media changed, nor after the print, when the page may put back what it changed. Chromium
+    // tells the listeners of a window in the order they were added, capturing or not, so the page's may be told of the end
+    // before this is: then only the time shows that it was over. Where the media does not change, no other check comes.
     mask.onChange = () => {
       const changed = mask.media.matches !== mask.wasPrint;
-      if (mask.printing && !mask.shownInPrint && (changed ? mask.printed : mask.announced && !mask.printed)) check(true, changed);
+      if (!mask.printing || mask.shownInPrint || !(changed ? mask.printed : mask.announced && !mask.printed)) return;
+      check(true, changed || emulated || mask.wasPrint);
+      // The clock is coarse, so this waits for its next step (0.1 ms): a time that is the same as the end's is not after it.
+      if (mask.shownInPrint) for (let i = 0, now = performance.now(); i < 1e5 && (mask.shownAt = performance.now()) === now; i++);
     };
     mask.media.addEventListener('change', mask.onPrint);
     for (const name of ['beforeprint', 'afterprint']) window.addEventListener(name, mask.onPrint);

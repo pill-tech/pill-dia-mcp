@@ -91,8 +91,11 @@ let cdp, child, server, profile, port, base;
 before(async () => {
   if (!chromium) return;
   // As strict as a bank's: no inline style or script but the page's own.
-  server = createServer((request, response) => response.writeHead(200, { 'content-type': 'text/html', 'content-security-policy': "default-src 'none'; frame-src *; style-src 'nonce-n'; script-src 'nonce-n'" })
-    .end((PAGES[request.url] || '').replaceAll('PORT', base.split(':').at(-1))));
+  server = createServer((request, response) => {
+    if (request.url === '/picture') return setTimeout(() => response.writeHead(404).end(), 300); // slow, and never kept
+    response.writeHead(200, { 'content-type': 'text/html', 'content-security-policy': "default-src 'none'; frame-src *; img-src 'self'; style-src 'nonce-n'; script-src 'nonce-n'" })
+      .end((PAGES[request.url] || '').replaceAll('PORT', base.split(':').at(-1)));
+  });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   base = `http://shop.test:${server.address().port}`;
   profile = mkdtempSync(join(tmpdir(), 'pill-dia-chromium-'));
@@ -715,9 +718,13 @@ for (const [what, before, after, made] of [
 
 test('an iframe that was hidden and is taken out before the page is printed does not stop its PDF', options, async () => {
   const page = await open('/blank');
-  const run = (taken, before, after = '') => evaluate(page, inPage(`document.body.innerHTML = '<iframe></iframe>'; const frame = document.querySelector('iframe'), print = { ...options, print: true, emulated: true };
-    fieldMask('mask', print); fieldMask.call(frame, 'hide', print); if (${taken}) frame.remove(); ${before}
-    dispatchEvent(new Event('beforeprint')); await null; ${after} await null; dispatchEvent(new Event('afterprint')); return fieldMask('unmask', print).uncovered;`));
+  const run = async (taken, before, late = '') => {
+    await evaluate(page, inPage(`document.body.innerHTML = '<iframe></iframe>'; const frame = document.querySelector('iframe'), print = { ...options, print: true };
+      fieldMask('mask', print); fieldMask.call(frame, 'hide', print); if (${taken}) frame.remove(); ${before}
+      addEventListener('beforeprint', async () => { ${late} }, { once: true }); globalThis.unmask = () => fieldMask('unmask', print).uncovered;`));
+    await rawPdf(page);
+    return evaluate(page, 'unmask()');
+  };
   const shown = `frame.style.cssText = 'visibility: visible !important';`, hidden = `await null; frame.style.cssText = 'visibility: hidden !important';`;
   assert.equal(await run(true, ''), 0);
   assert.equal(await run(false, ''), 0);
@@ -736,8 +743,47 @@ for (const media of ['screen', 'print']) test(`a PDF is made with the media type
       assert.ok(await pdf(page), 'and without it again');
     }
     assert.match((await pdfsOf('/print-shown', '', undefined, emulated)).text, /^%PDF/);
-    const changing = await pdfsOf('/local', `const field = document.querySelector('input'); onbeforeprint = () => field.style.cssText = '-webkit-text-security: none !important; visibility: visible !important'; onafterprint = () => field.removeAttribute('style');`, undefined, emulated);
-    assert.match(changing.text, CHANGES);
+    // The page is told of the end of the print too, and may take back what it did then.
+    for (const back of [`field.removeAttribute('style')`, `field.style.cssText = ''`]) {
+      const { text } = await pdfsOf('/local', `const field = document.querySelector('input'); onbeforeprint = () => { field.style.cssText = '-webkit-text-security: none !important; visibility: visible !important'; }; onafterprint = () => { ${back}; };`, undefined, emulated);
+      assert.match(text, /^%PDF/, back);
+    }
+  });
+});
+
+// With a media type set, no check comes after the one on beforeprint but those after a change of the page's.
+const LISTENER = `const field = document.querySelector('input'); let text; const swap = () => { globalThis.changed = (globalThis.changed || 0) + 1; text = document.createTextNode(field.value); field.replaceWith(text); };
+  const late = before => new MutationObserver(() => { if (field.hasAttribute('data-pill-screenshot-masked')) addEventListener('beforeprint', before); else removeEventListener('beforeprint', before); }).observe(field, { attributes: true });`;
+for (const [media, owner] of [['screen', 'the caller'], ['print', 'the caller'], ['print', 'another server']]) for (const [when, script] of [
+  ['in a listener it added late', `late(swap); addEventListener('afterprint', () => { text?.replaceWith(field); text = undefined; });`],
+  // Chromium waits for a picture that it only loads to print it, and runs what the page had planned meanwhile.
+  ['a moment after it is told of the print', `const space = document.createElement('p'), place = document.createElement('div'); let printing; space.style.height = '9000px'; document.body.append(space, place);
+    const picture = () => { place.innerHTML = '<img loading="lazy" src="/picture" width="9" height="9">'; }; picture();
+    addEventListener('beforeprint', () => { printing = true; setTimeout(() => { if (printing) swap(); }); }); addEventListener('afterprint', () => { printing = false; text?.replaceWith(field); text = undefined; picture(); });`]
+]) test(`a page that puts the text of its field in its place ${when} gives no PDF with the media type ${media} set by ${owner}`, options, async () => {
+  const session = `swap-${media}-${owner}`;
+  const make = async page => {
+    await ownerContext.run({ sessionId: owner === 'the caller' ? session : 'swap-other' }, () => cdp.callTarget(page, 'Emulation.setEmulatedMedia', { media }, undefined, { persistSession: true }));
+    return ownerContext.run({ sessionId: session }, () => pdf(page));
+  };
+  const { text, showsDigits, page } = await pdfsOf('/local', LISTENER + script, undefined, make);
+  assert.ok(showsDigits, 'the digits are in it without the mask');
+  assert.equal(await evaluate(page, `matchMedia('${media}').matches`), true);
+  assert.ok(await evaluate(page, 'globalThis.changed') >= 2, 'it was changed each time');
+  assert.match(text, CHANGES);
+});
+
+for (const media of ['', 'screen']) test(`an event of the page's own does not pass for the end of the print${media && `, with the media type ${media} set`}`, options, async () => {
+  await ownerContext.run({ sessionId: `own-event-${media}` }, async () => {
+    const show = `globalThis.changed = (globalThis.changed || 0) + 1; dispatchEvent(new Event('afterprint')); field.style.cssText = '-webkit-text-security: none !important; visibility: visible !important';`;
+    const { text, showsDigits, page } = await pdfsOf('/local', `${LISTENER} let print; late(() => { ${media ? show : `print = matchMedia('print'); print.onchange = ({ matches }) => { if (matches) { ${show} } };`} });
+      addEventListener('afterprint', ({ isTrusted }) => { if (!isTrusted) return; if (print) print.onchange = null; field.removeAttribute('style'); });`, undefined, async page => {
+      if (media) await cdp.callTarget(page, 'Emulation.setEmulatedMedia', { media }, undefined, { persistSession: true });
+      return pdf(page);
+    });
+    assert.ok(showsDigits, 'the digits are in it without the mask');
+    assert.ok(await evaluate(page, 'globalThis.changed') >= 2, 'it was changed each time');
+    assert.match(text, CHANGES);
   });
 });
 
@@ -764,4 +810,24 @@ test('a style of its own on a field or iframe is put back after a PDF, also when
       states.push(${styles} !== before); for (const each of order) fieldMask('unmask', each); states.push(${styles} === before);
     }
     return states.join();`)), '0,0,0,0,true,true,0,0,0,0,true,true');
+});
+
+test('what only one of two servers covered is seen again once both are done, whichever ends first', options, async () => {
+  const page = await open('/blank');
+  const ended = await evaluate(page, inPage(`const states = [], add = html => { document.body.insertAdjacentHTML('beforeend', html); return document.body.lastElementChild; };
+    const look = () => [...document.body.children].map(element => { const { visibility, webkitTextSecurity } = getComputedStyle(element); return [visibility, webkitTextSecurity, element.getAttribute('style')].join(' '); }).join();
+    for (const first of [{ ...options, token: 'first' }, { ...options, token: 'first', print: true }]) for (const firstEnds of [true, false]) {
+      const second = { ...options, token: 'second', print: true };
+      document.body.innerHTML = '<input name="cvc" value="123">';
+      fieldMask('mask', first);
+      add('<input name="cvv" value="456">'); add('<select name="exp_month"><option>2031-04</select>'); const frame = add('<iframe></iframe>'), before = look();
+      fieldMask('mask', second); fieldMask.call(frame, 'hide', second);
+      const covered = look(), order = firstEnds ? [first, second] : [second, first];
+      fieldMask('unmask', order[0]); const between = look(); fieldMask('unmask', order[1]);
+      states.push({ covered: covered !== before, hidden: covered.split(',').filter(seen => seen.startsWith('hidden ')).length, kept: firstEnds ? between.split(',').slice(1).join() === covered.split(',').slice(1).join() : true,
+        left: look(), marks: document.body.querySelectorAll('[data-pill-screenshot-style]').length, sheets: document.adoptedStyleSheets.length });
+    }
+    return states;`));
+  const seen = 'visible none ';
+  for (const state of ended) assert.deepEqual(state, { covered: true, hidden: 2, kept: true, left: [seen, seen, seen, seen].join(), marks: 0, sheets: 0 });
 });
