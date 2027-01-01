@@ -806,12 +806,12 @@ test("a loopback host or a callback path marks a history address with a code or 
   for (const base of ["http://localhost:8080/", "http://LOCALHOST/", "http://localhost./", "http://app.localhost/x", "http://127.0.0.1:51180/", "http://127.8.9.1/x", "http://[::1]:5000/",
     "http://[::ffff:127.0.0.1]:51180/done", "http://[::ffff:127.1.2.3]/done", "http://[0:0:0:0:0:ffff:7f00:1]/done",
     ...["/oauth/callback", "/oauth/callback.html", "//oauth/callback", "/x//oauth", "/%6fauth/done", "/%256fauth/done", "/a%2Foauth%2Fb", "/callback", "/Callback", "/auth/callback", "/auth", "/auth.html",
-      "/oauth2/cb", "/cb", "/cb.php", "/oidc", "/sso/return", "/api/auth/callback/github", "/oauth2redirect", "/signin-callback", "/signin-oidc", "/signin_oidc", "/oidc-login", "/OidcReturn", "/v2oidc", "/myOidcReturn", "/postLoginOidc", "/signInOIDC", "/my%4Fidc", "/%zz/callback"].map(path => `https://app.test${path}`)]) {
+      "/oauth2/cb", "/cb", "/cb.php", "/oidc", "/sso/return", "/api/auth/callback/github", "/oauth2redirect", "/signin-callback", "/signin-oidc", "/signin_oidc", "/oidc-login", "/OidcReturn", "/v2oidc", "/myOidcReturn", "/postLoginOidc", "/signInOIDC", "/signInOIDCReturn", "/my%4Fidc", "/SSOOidc", "/SSOOidcReturn", "/SSOOIDC", "/SSOOIDC-return", "/SSOOIDC2", "/%zz/callback"].map(path => `https://app.test${path}`)]) {
     for (const name of ["code", "state"]) assertCallback([[`${base}?${name}=S3CR3T&x=1`, `${base}?${name}=${HIDDEN}&x=1`], [`${base}#${name}=S3CR3T`, `${base}#${name}=${HIDDEN}`]]);
   }
   assertNoCallback(["https://localhost.test/?code=abc", "https://notlocalhost/?code=abc", "https://127.0.0.1.test/?code=abc", "http://[::ffff:128.0.0.1]/?code=abc", "http://[::7f00:1]/?code=abc", "https://app.test/author?code=abc", "https://app.test/authors/x?state=abc",
     "https://app.test/androidcourse?code=SAVE10", "https://app.test/r/androidcirclejerk?state=abc", "https://app.test/AsteroidCollision?state=abc",
-    "https://app.test/myoidcreturn?code=abc", "https://app.test/ANDROIDCourse?code=abc", "https://app.test/androIdCourse?code=abc",
+    "https://app.test/myoidcreturn?code=abc", "https://app.test/ANDROIDCourse?code=abc", "https://app.test/androIdCourse?code=abc", "https://app.test/ANDROIDCOURSE?code=abc", "https://app.test/AndrOidCourse?code=abc", "https://app.test/ssooidc?code=abc",
     "https://app.test/cbd?code=abc", "https://app.test/x?next=/callback&code=abc", "https://callback.test/x?code=abc"]);
 });
 
@@ -819,12 +819,15 @@ test("an app's own scheme marks a history address by its name or by a callback i
   for (const base of ["com.example.app:/done", "com.example.app:/", "com.example.app://done", "com.example.app:done", "COM.Example.App:/done", "myapp://callback", "myapp://Callback/", "myapp://oauth-return/x",
     "myapp://auth", "myapp:/callback", "myapp:callback", "myapp://x/callback", "myapp://localhost/x", "view-source:http://127.0.0.1:51180/", "View-Source:https://app.test/cb", "view-source:/callback",
     "view-source:view-source:http://127.0.0.1:51180/", "view-source:View-Source:view-source:https://app.test/cb",
-    "com.example.app:", "COM.Example.App:", "myapp://%63allback", "myapp://%2563allback/x", "myapp://%6Cocalhost/x", "myapp://myOidcReturn", "localhost:", "app.localhost:"]) {
+    "com.example.app:", "COM.Example.App:", "myapp://%63allback", "myapp://%2563allback/x", "myapp://%6Cocalhost/x", "myapp://myOidcReturn", "localhost:", "app.localhost:",
+    "view-source:com.example.app:", "view-source:com.example.app:/done", "view-source:com.example.app:done", "View-Source:view-source:com.example.app://done", "view-source:myapp://auth", "view-source:myapp:cb",
+    "view-source:myapp://%63allback", "view-source:localhost:8080/", "view-source:view-source:/callback"]) {
     for (const name of ["code", "state"]) assertCallback([[`${base}?${name}=S3CR3T&x=1`, `${base}?${name}=${HIDDEN}&x=1`], [`${base}#${name}=S3CR3T`, `${base}#${name}=${HIDDEN}`]]);
     assert.equal(cutEntry({ title: `${base}?code=S3CR3T` }).title, `${base}?code=${HIDDEN}`);
   }
   assertNoCallback(["myapp://done?code=abc", "myapp:/done?code=abc", "myapp:done?state=abc", "myapp://author/x?code=abc", "chrome-extension://abcdefghijklmnop/x.html?state=open", "file:///srv/x.html?state=open",
-    "view-source:https://shop.example/cart?code=SAVE10", "view-source:view-source:https://shop.example/cart?code=SAVE10", "myapp:?code=abc", "myapp://d%6fne?code=abc",
+    "view-source:https://shop.example/cart?code=SAVE10", "view-source:view-source:https://shop.example/cart?code=SAVE10", "view-source:myapp://done?code=abc", "view-source:myapp:?code=abc",
+    "view-source:shop.example:8080/cart?code=SAVE10", "view-source:chrome-extension://abcdefghijklmnop/x.html?state=open", "view-source:file:///srv/x.html?state=open", "myapp:?code=abc", "myapp://d%6fne?code=abc",
     "app.test:8080?code=abc", "https://callback/x?code=abc", "https:/callback.test/x?code=abc"]);
 });
 
@@ -870,6 +873,7 @@ test("what a page took out of its own address is cut from the one first opened",
     ["myapp://d%6Fne:80/x?code=S3CR3T", "myapp://done:80/x", `myapp://d%6Fne:80/x?code=${HIDDEN}`],
     ["view-source:view-source:https://app.test/done?code=S3CR3T", "view-source:https://app.test/done", `view-source:view-source:https://app.test/done?code=${HIDDEN}`],
     ["view-source:https://app.test/done?code=S3CR3T", "https://app.test/done", `view-source:https://app.test/done?code=${HIDDEN}`],
+    ["view-source:myapp:/done?code=S3CR3T", "myapp:/done", `view-source:myapp:/done?code=${HIDDEN}`],
   ]) assert.equal(scrubbed(typed, url), expected, typed);
   for (const [typed, url] of [
     ["https://app.test/list?state=open", "https://app.test/list?state=open&page=2"],
@@ -971,7 +975,7 @@ test("a cut history is a copy, and what is no history comes back as it is", () =
 test("what stands beside a history is cut by its current entry, and the rest is kept", () => {
   const typed = "https://app.test/done?code=S3CR3T", cut = `https://app.test/done?code=${HIDDEN}`, url = "https://app.test/done", title = "Signed in ?code=S3CR3T";
   const target = { targetId: "t", url, title };
-  const beside = (target, entry) => historyEnvelope({}, target, entry).target;
+  const beside = (target, entry) => historyEnvelope({}, target, { currentIndex: 0, entries: [entry] }).target;
   assert.deepEqual(beside(target, { url, userTypedURL: typed }), { ...target, title: `Signed in ?code=${HIDDEN}` });
   assert.deepEqual(beside({ url: typed, title }, { url, userTypedURL: "" }), { url: cut, title: `Signed in ?code=${HIDDEN}` });
   assert.deepEqual(beside(target, { url: "https://app.test/cb?code=S3CR3T", userTypedURL: "" }), { ...target, title: `Signed in ?code=${HIDDEN}` });
@@ -989,9 +993,37 @@ test("what stands beside a history is cut by its current entry, and the rest is 
   assert.deepEqual(beside({ targetId: "t" }, { url, userTypedURL: typed }), { targetId: "t" });
 
   const change = Object.freeze({ from: typed, to: typed, entryId: 3 }), info = { navigationChange: change, blocked: false, hint: "text", none: null, count: 2, list: ["a"], other: { a: 1 } };
-  const { info: out } = historyEnvelope(info, target, { url });
+  const { info: out } = historyEnvelope(info, target, { currentIndex: 0, entries: [{ url }] });
   assert.deepEqual(out, { ...info, navigationChange: { ...change, to: cut } });
   assert.deepEqual(historyEnvelope({ navigationChange: change, missing: { to: undefined } }, target).info, { navigationChange: change, missing: { to: undefined } });
+  for (const history of [null, "x", {}, { entries: null }, { entries: "x", currentIndex: 0 }, { entries: [], currentIndex: 0 }, { entries: [null, { url }], currentIndex: 5 }]) assert.deepEqual(historyEnvelope({}, target, history).target, target);
+});
+
+test("what stands beside a history is cut by an older entry once the tab has moved on from it", () => {
+  const typed = "https://app.test/done?code=S3CR3T", cut = `https://app.test/done?code=${HIDDEN}`, url = "https://app.test/done", next = { url: "https://app.test/home", userTypedURL: "" };
+  const beside = (target, ...entries) => historyEnvelope({ navigationChange: { to: target.url } }, target, { currentIndex: entries.length - 1, entries });
+  // The page took the code out of its address, then left, both after the target was read. It may have been opened by a link.
+  for (const userTypedURL of [typed, ""]) {
+    for (const entries of [[{ url, userTypedURL }, next], [next, { url, userTypedURL }, next, next]]) {
+      assert.deepEqual(beside({ url: typed, title: "Signed in ?code=S3CR3T" }, ...entries),
+        { info: { navigationChange: { to: cut } }, target: { url: cut, title: `Signed in ?code=${HIDDEN}` } });
+    }
+  }
+  // Back to an earlier page, which leaves the one it was on ahead of the current entry.
+  assert.equal(historyEnvelope({}, { url: typed }, { currentIndex: 0, entries: [next, { url, userTypedURL: typed }] }).target.url, cut);
+  // It left after the target was read, and had cleaned its address before.
+  assert.equal(beside({ url, title: "Signed in ?code=S3CR3T" }, { url, userTypedURL: typed }, next).target.title, `Signed in ?code=${HIDDEN}`);
+
+  // An address some entry still has was not cleaned, whatever else was opened at its path.
+  const list = { url: "https://app.test/list", userTypedURL: "" }, open = { url: "https://app.test/list?state=open", userTypedURL: "" }, shown = { url: open.url, title: "Issues ?state=open" };
+  for (const entries of [[list, open], [list, open, next], [open, list, open]]) assert.deepEqual(beside(shown, ...entries).target, shown);
+  // Nor does a sign-in at another address, before the page the tab has left.
+  assert.deepEqual(beside(shown, { url, userTypedURL: typed }, open, next).target, shown);
+  const source = { ...shown, url: `view-source:${open.url}` };
+  assert.deepEqual(beside(source, list, open).target, source);
+  // A sign-in at the same address earlier says nothing of the page the tab is still on.
+  const again = { url, title: "Issues ?state=open" };
+  assert.deepEqual(beside(again, { url, userTypedURL: typed }, { url, userTypedURL: "" }).target, again);
 });
 
 test("callback parameters outside a navigation history are left alone", () => {
@@ -1004,7 +1036,7 @@ test("callback parameters outside a navigation history are left alone", () => {
 test("cutting a history twice changes nothing, over any mix of the pieces it reads", () => {
   const pieces = ["code=", "state=", "%63ode%3D", "session_state=", "oauth-verifier=", "abc", HIDDEN, "${t}", "$'", '"', "'", "\\", '\\"', "&", "%26", "%2526", "&amp;", "\\u0026", "?", "%3F", "#", "#/", "#!", "=", "%3D",
     ",", ";", "|", ")", " ", "%", "%25", "/", "//", "cb", "/oauth/", "%6f", "https://a.test/", "http://localhost/", "https%3A%2F%2F", "&state=open", "?code=x"];
-  const hosts = ["https://a.test/x", "https://a.test/cb", "http://127.0.0.1/", "http://a.test/x/", "a.test/x", "a.test:/x", "app://cb", "view-source:", ""];
+  const hosts = ["https://a.test/x", "https://a.test/cb", "http://127.0.0.1/", "http://a.test/x/", "a.test/x", "a.test:/x", "app://cb", "view-source:", "view-source:a.test:", "view-source:app:", "https://a.test/SSOOidc", ""];
   let seed = 0x5eed4321;
   const next = () => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) >>> 8;
   const address = () => {
@@ -1020,7 +1052,7 @@ test("cutting a history twice changes nothing, over any mix of the pieces it rea
 
 test("an adversarial history is cut in linear time", () => {
   const pieces = ["?code=", "?code=a", "?code=a,", "?code=,", "&state=a&code=b", "?code=[redacted]", "?code=${t}", '?code="', "?code='a?state=\"", "%3Fstate%3Da", "?state=a%3Fstate%3D", "%3Fcode%3Da%3Fstate%3Db", "%25", "%",
-    "\\", "/", "//", "/oauth", "oaut", "a.", "localhost.", "&amp;", "#/", "#!", "%2F", "127.", "oidc", "aoidc", "a:/", "view-source:"];
+    "\\", "/", "//", "/oauth", "oaut", "a.", "localhost.", "&amp;", "#/", "#!", "%2F", "127.", "oidc", "aoidc", "OOIDC", "a:/", "view-source:", "view-source:a"];
   // 400 KB each, in and out of a query. Quadratic work would take many seconds.
   for (const piece of pieces) {
     const text = piece.repeat(Math.ceil(400_000 / piece.length));

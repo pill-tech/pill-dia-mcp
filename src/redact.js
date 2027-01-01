@@ -378,8 +378,9 @@ export function redactUrlSecrets(text) {
 // where something marks the address as a callback.
 const OAUTH_CALLBACK_PARAM = /^(?:code|state|oauth[_-]?verifier|session[_-]?state)$/;
 const CALLBACK_SEGMENT = /^(?:oauth2?|oidc|auth|sso|cb|callback)(?:\.[a-z0-9]+)?$|oauth|callback|(?<![a-z])oidc/i;
-// `/myOidcReturn`, `/signInOIDC`: a capital starts the word where the rule above, which ignores case, sees a letter before it.
-const CAMEL_OIDC = /[a-z](?:Oidc|OIDC)/;
+// `/myOidcReturn`, `/SSOOidc`, `/signInOIDC`: a capital starts the word where the rule above, which ignores case, sees a
+// letter before it. After another capital, `OIDC` must also end the word (`/SSOOIDC`), or it may be `ANDROIDCourse`.
+const CAMEL_OIDC = /Oidc|[a-z]OIDC|OIDC(?![A-Za-z])/;
 const isCallbackSegment = segment => CALLBACK_SEGMENT.test(segment) || CAMEL_OIDC.test(segment);
 const LOOPBACK_HOST = /^(?:(?:.+\.)?localhost|127(?:\.\d{1,3}){3}|\[::1\]|\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\])\.?$/i;
 
@@ -409,12 +410,16 @@ function cutCallbackParams(text) {
   return { cut, names };
 }
 
+// What `view-source:` stands before, when that has a scheme of its own or a port. The rest may be a path alone
+// (`view-source:/callback`), which would be read as a host without it.
+const withoutViewSource = text => text.replace(/^(?:view-source:)+(?=[a-z][a-z0-9+.-]*:)/i, "");
+
 // The address `text` is, or null. Chromium titles an untitled page with its address, which may lack its scheme (read as
 // `scheme`, as `localhost:8080/` alone would parse as one) and hold plain spaces after its path. An app's own scheme may
 // be followed by one slash: `com.example.app:/done`. One named after a domain may have no path at all
 // (`com.example.app:?code=`), as no browser writes a host with an empty port.
 function parseAddress(text, scheme = "https:") {
-  text = text.replace(/^(?:view-source:)+(?=https?:)/i, "");
+  text = withoutViewSource(text);
   if (/\s/.test(text.split(/[?#]/, 1)[0])) return null;
   for (const address of /^[a-z][a-z0-9+.-]*:\/|^[a-z][a-z0-9+-]*\.[a-z0-9+.-]*:[?#]/i.test(text) ? [text] : [`${scheme}//${text}`, text]) {
     try { return new URL(address); } catch (_) { /* Not an address written this way. */ }
@@ -450,10 +455,11 @@ function isScrubbed(earlier, names, current) {
   return from.protocol === to.protocol || (from.protocol === "http:" && to.protocol === "https:");
 }
 
-function redactCallback(text, current) {
+// `pages` are the addresses that may be what the page at `text` has made of its own since.
+function redactCallback(text, ...pages) {
   const { cut, names } = cutCallbackParams(text);
   if (!names.size) return text;
-  return isCallback(text, names) || (typeof current === "string" && isScrubbed(text, names, current)) ? cut : text;
+  return isCallback(text, names) || pages.some(page => typeof page === "string" && isScrubbed(text, names, page)) ? cut : text;
 }
 
 const cutAddress = (url, current) => typeof url === "string" ? redactCallback(url, current) : url;
@@ -475,18 +481,31 @@ export const redactLeftAddress = url => cutAddress(url);
 // A copy of a target with the OAuth callback parameters in its address and title cut.
 export const redactTargetAddress = redactHistoryEntry;
 
+const isAt = (entry, address) => typeof entry?.url === "string" && typeof address === "string" && withoutViewSource(entry.url) === withoutViewSource(address);
+
 // The guard info and target of a raw history reply, cut as the history beside them is, so they don't repeat what it hides.
-// Both were read before the history was, so they are also judged by `entry`, its current one: the page may have taken a
-// parameter out of its address since, and only the entry keeps the address first opened.
-export function historyEnvelope(info, target, entry) {
-  const cutEntry = redactHistoryEntry(entry), current = entry?.url;
+// Both were read before the history was, so they are also judged by its current entry: the page may have taken a
+// parameter out of its address since, and only the entry keeps the address first opened. The tab may have moved on since
+// too, which leaves that in an older entry. Older ones are read only then, as the ordinary `/list` is often followed by
+// `/list?state=open`.
+export function historyEnvelope(info, target, history) {
+  const entries = Array.isArray(history?.entries) ? history.entries : [], current = entries[history?.currentIndex];
+  const cutOwn = address => {
+    if (typeof address !== "string") return address;
+    const isKept = entries.some(entry => isAt(entry, address));
+    return redactCallback(address, ...(isKept ? [current] : entries).map(entry => entry?.url));
+  };
   const cutInfo = Object.entries(info).map(([key, change]) =>
-    [key, change && typeof change === "object" && "to" in change ? { ...change, to: cutAddress(change.to, current) } : change]);
+    [key, change && typeof change === "object" && "to" in change ? { ...change, to: cutOwn(change.to) } : change]);
   const { url, title } = target, out = { ...target };
-  if (typeof url === "string") out.url = cutAddress(url, current);
+  if (typeof url === "string") out.url = cutOwn(url);
   if (typeof title === "string") {
-    const isCut = out.url !== url || cutEntry?.userTypedURL !== entry?.userTypedURL || cutEntry?.url !== current;
-    out.title = isCut ? cutCallbackParams(title).cut : cutAddress(cutAddress(title, url), current);
+    const shown = isAt(current, url) ? [current] : entries.filter(entry => entry === current || isAt(entry, url));
+    const isCut = out.url !== url || shown.some(entry => {
+      const cut = redactHistoryEntry(entry);
+      return cut?.userTypedURL !== entry?.userTypedURL || cut?.url !== entry?.url;
+    });
+    out.title = isCut ? cutCallbackParams(title).cut : cutAddress(cutAddress(title, url), current?.url);
   }
   return { info: Object.fromEntries(cutInfo), target: out };
 }

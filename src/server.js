@@ -1397,7 +1397,7 @@ loggedServer.tool("dia_cdp", "Send an arbitrary Chrome DevTools Protocol command
     const options = isSessionScopedCdpMethod(method) ? { persistSession: true } : usesOwnerCdpSession(method) ? { useOwnerSession: true } : undefined;
     const reply = await callTarget(state.target, method, sentParams, undefined, options);
     const history = method === "Page.getNavigationHistory", target = replyTarget(state.target);
-    const envelope = history ? historyEnvelope(guard.info, target, reply?.entries?.[reply.currentIndex]) : { info: guard.info, target };
+    const envelope = history ? historyEnvelope(guard.info, target, reply) : { info: guard.info, target };
     return { ...envelope.info, profileName, diaTabId: state.tab?.id || null, target: envelope.target, method, result: history ? redactNavigationHistory(reply) : reply };
   }
   // Raw captures can allocate beyond-viewport GPU surfaces (#93: +1.35 GiB each);

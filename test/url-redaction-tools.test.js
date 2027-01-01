@@ -237,6 +237,10 @@ test("a raw navigation history's own fields are judged by its current entry", as
   const early = await read({ url: typed, title: "app.test/done?code=from-title" }, typed);
   assert.equal(early.target.url, typedCut); assert.equal(early.target.title, "app.test/done?code=[redacted]");
   assert.equal(early.navigationChange.to, typedCut);
+  // The page then left as well, before the command read the history.
+  history.currentIndex = 2;
+  const moved = await read({ url: typed, title: "Signed in ?code=from-title" }, typed);
+  assert.equal(moved.target.url, typedCut); assert.equal(moved.target.title, "Signed in ?code=[redacted]");
 });
 
 test("a raw navigation history's fields keep an ordinary address", async t => {
