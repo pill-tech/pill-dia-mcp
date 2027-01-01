@@ -1025,7 +1025,8 @@ test('text replies that hold what is in the fields past the redaction are refuse
   }
   // The page's nodes are still there, without what was typed. It is in the reply that Chromium gives.
   const inside = { depth: -1, pierce: true };
-  for (const [method, params] of [['DOM.getDocument', inside], ['DOM.describeNode', { objectId, ...inside }]]) {
+  const { node: { backendNodeId } } = await raw('DOM.describeNode', { objectId }); // dia_cdp has a session of its own, where objectId is unknown
+  for (const [method, params] of [['DOM.getDocument', inside], ['DOM.describeNode', { backendNodeId, ...inside }]]) {
     assert.match(JSON.stringify(await raw(method, params)), /8362/, method);
     const reply = await call('dia_cdp', { method, params });
     assert.ok(!reply.isError, JSON.stringify(reply));
