@@ -707,12 +707,13 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
         if (filmed) await undo('Page.stopScreencast', {});
         await undo('Target.setAutoAttach', { autoAttach: false, waitForDebuggerOnStart: false, flatten: true });
       };
-      if (holdUntilRun?.(finish)) clean = false;
+      const held = holdUntilRun?.(finish);
+      if (held) clean = false;
       else await finish();
       stopEvents();
       // One that came up to now may have been in the image, and was not covered.
       if ([...children.values()].some(child => !child.started && !isOut(child))) covered = false;
-      return { covered, clean, attached: children.size > 0, shownInPrint, secret };
+      return { covered, clean, held, attached: children.size > 0, shownInPrint, secret };
     }
   };
 }
@@ -724,8 +725,9 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
 // that the image may hold more than the tab shows, `page.print` that it is a PDF, `page.emulated` that the caller set its
 // media type, `page.refusedAddress(url, title)` gives the error to refuse a PDF with, if one of them may not be in it,
 // `page.focusEmulated` that the caller had the page believe that it is in front, `page.holdUntilRun(finish)` runs
-// `finish` once a dialog that holds the page is answered, or gives false when there is none, `page.onDetach()` hears that
-// sessions of its iframes ended, and `page.onUnclean()` that the connection was not left as it was.
+// `finish` once a dialog that holds the page is answered, and gives the error that tells of it, or false when there is
+// none, `page.onDetach()` hears that sessions of its iframes ended, and `page.onUnclean()` that the connection was not
+// left as it was.
 export async function captureMasked(page, capture) {
   for (let attempt = 1; ; attempt++) {
     const mask = createMask(page);
@@ -740,6 +742,8 @@ export async function captureMasked(page, capture) {
     }
     if (state.secret) throw state.secret;
     if (state.covered) return result;
+    // That clean-up may run at any time from now, and would end what the next try relies on to hear of new iframes.
+    if (state.held) throw state.held instanceof Error ? state.held : unmaskedError(page.print, 'the page');
     if (attempt === MAX_CAPTURES) throw state.shownInPrint ? unmaskedError(true, 'the page, whose own script shows, changes or takes them out when it is printed,', undefined, PRINT_ADVICE) : unmaskedError(page.print, 'the page, which kept changing,');
   }
 }

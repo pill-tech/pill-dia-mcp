@@ -541,28 +541,106 @@ test('a dialog that stays open for longer than a capture may hold the tab still 
   });
 });
 
-for (const kept of [true, false]) test(`a dialog that opens while an image is checked has the clean-up of each try run in turn, ${kept ? 'on a kept session' : 'on a connection of its own'}`, async t => {
-  let open = false, once = true, answered = Infinity;
-  const f = browser(t, { on: ({ id, method, action, socket }) => {
-    if (action === 'unmask' && once) { once = false; open = true; f.sockets.find(other => f.sent.some(sent => sent.method === 'Page.enable' && sent.socket === other)).emit({ method: 'Page.javascriptDialogOpening', params: { type: 'alert', message: 'Hello', url: target.url } }); return 'hang'; }
-    if (method === 'Page.handleJavaScriptDialog') { open = false; answered = f.sent.length; for (const other of f.sockets) other.emit({ method: 'Page.javascriptDialogClosed', params: {} }); return undefined; }
-    // The first clean-up takes longer than the second, which has less to do.
-    if (method === 'Page.stopScreencast') { setTimeout(() => socket.emit({ id, result: {} }), 500); return 'hang'; }
-    return open ? 'hang' : undefined;
-  } });
-  await ownerContext.run({ sessionId: `twice-${kept}` }, async () => {
-    await callTarget(target, 'Page.enable', {}, undefined, { persistSession: true });
-    const capture = () => callTarget(target, 'Page.captureScreenshot', {}, undefined, kept ? { useOwnerSession: true } : {});
-    await assert.rejects(capture(), { tag: 'modal_dialog' });
-    assert.equal(f.captured(), 1);
-    const { socket } = f.sent.find(({ method }) => method === 'Page.captureScreenshot');
-    await callTarget(target, 'Page.handleJavaScriptDialog', { accept: true });
-    assert.equal((await capture()).data, IMAGE);
-    const next = f.at(({ method }, index) => method === 'Page.getFrameTree' && index >= answered), before = f.sent.slice(answered, next).filter(sent => sent.socket === socket);
-    assert.deepEqual(before.map(({ method }) => method).filter(method => /Screencast|AutoAttach/.test(method)), ['Page.stopScreencast', 'Target.setAutoAttach', 'Target.setAutoAttach'], 'all of it before the next capture');
-    assert.equal(socket.readyState, kept ? 1 : 3);
+for (const kept of [true, false]) {
+  const where = kept ? 'on a kept session' : 'on a connection of its own';
+  const emitAll = (f, method, params = {}) => { for (const other of f.sockets) if (f.sent.some(sent => sent.method === 'Page.enable' && sent.socket === other)) other.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ method, params }) })); };
+  const show = f => emitAll(f, 'Page.javascriptDialogOpening', { type: 'alert', message: 'Hello', url: target.url });
+  const capture = () => callTarget(target, 'Page.captureScreenshot', {}, undefined, kept ? { useOwnerSession: true } : {});
+  const ends = sent => sent.filter(({ method, params }) => method === 'Page.stopScreencast' || (method === 'Target.setAutoAttach' && !params.autoAttach)).map(({ method }) => method);
+
+  test(`a dialog that opens while an image is checked ends the capture, and the next one waits for its clean-up, ${where}`, async t => {
+    let open = false, once = true, answered = Infinity;
+    const f = browser(t, { on: ({ id, method, action, socket }) => {
+      if (action === 'unmask' && once) { once = false; open = true; show(f); return 'hang'; }
+      if (method === 'Page.handleJavaScriptDialog') { open = false; answered = f.sent.length; emitAll(f, 'Page.javascriptDialogClosed'); return undefined; }
+      if (method === 'Page.stopScreencast') { setTimeout(() => socket.emit({ id, result: {} }), 500); return 'hang'; }
+      return open ? 'hang' : undefined;
+    } });
+    await ownerContext.run({ sessionId: `checked-${kept}` }, async () => {
+      await callTarget(target, 'Page.enable', {}, undefined, { persistSession: true });
+      await assert.rejects(capture(), { tag: 'modal_dialog', commandSent: false });
+      assert.equal(f.captured(), 1);
+      const { socket } = f.sent.find(({ method }) => method === 'Page.captureScreenshot');
+      await callTarget(target, 'Page.handleJavaScriptDialog', { accept: true });
+      assert.equal((await capture()).data, IMAGE);
+      const next = f.at(({ method }, index) => method === 'Page.getFrameTree' && index >= answered);
+      assert.deepEqual(ends(f.sent.slice(answered, next).filter(sent => sent.socket === socket)), ['Page.stopScreencast', 'Target.setAutoAttach'], 'all of it before the next capture');
+      assert.equal(socket.readyState, kept ? 1 : 3);
+    });
   });
-});
+
+  test(`no other image is taken while a clean-up waits, also if its dialog is answered at once, ${where}`, async t => {
+    let pending, swap = true;
+    const f = browser(t, { frames: [LOCAL], on: ({ id, method, action, socket }) => {
+      if (action === 'unmask' && !pending) { pending = { socket, ids: [] }; show(f); }
+      if (pending && pending.open !== false) { pending.ids.push(id); return 'hang'; }
+      // Long enough for a clean-up that waits to run before the image is asked for.
+      if (action === 'drawn' && pending && swap) { setTimeout(() => socket.emit({ id, result: { result: { value: { uncovered: 0, painted: true } } } }), 250); return 'hang'; }
+      // While the next image is taken, an iframe that was covered shows a payment page in a process of its own.
+      if (method === 'Page.captureScreenshot' && pending && swap) {
+        swap = false;
+        setTimeout(() => { f.remove(LOCAL); f.add({ ...STRIPE }); }, 50);
+        setTimeout(() => socket.emit({ id, result: { data: IMAGE } }), 100);
+        return 'hang';
+      }
+      return undefined;
+    } });
+    // The dialog is answered right after the clean-up was put off: the capture then stops listening for iframes.
+    const { removeEventListener } = EventTarget.prototype;
+    t.mock.method(EventTarget.prototype, 'removeEventListener', function (type, listener, ...rest) {
+      removeEventListener.call(this, type, listener, ...rest);
+      if (type !== 'message' || listener.name !== 'receive' || this !== pending?.socket || pending.open === false) return;
+      pending.open = false;
+      pending.after = f.sent.length;
+      emitAll(f, 'Page.javascriptDialogClosed');
+      for (const id of pending.ids) pending.socket.emit({ id, result: { result: { value: { covered: 1, uncovered: 0 } } } }); // as Chromium then does
+    });
+    await ownerContext.run({ sessionId: `at-once-${kept}` }, async () => {
+      await callTarget(target, 'Page.enable', {}, undefined, { persistSession: true });
+      const outcome = await capture().then(({ data }) => ({ data, paymentCovered: f.sent.some(({ action, sessionId }) => action === 'mask' && sessionId === STRIPE.session) }), ({ tag, commandSent }) => ({ tag, commandSent }));
+      assert.deepEqual(outcome, { tag: 'modal_dialog', commandSent: false });
+      assert.equal(pending.open, false, 'answered before the capture ended');
+      assert.equal(f.captured(), 1);
+      const since = f.sent.slice(pending.after);
+      assert.equal(since.length, ends(since).length, 'nothing but the clean-up, so no other try was begun');
+      const { socket } = pending;
+      assert.equal((await capture()).data, IMAGE);
+      const own = f.sent.slice(pending.after), next = own.findIndex(({ method }) => method === 'Page.getFrameTree');
+      assert.deepEqual(ends(own.slice(0, next).filter(sent => sent.socket === socket)), ['Page.stopScreencast', 'Target.setAutoAttach']);
+      assert.equal(socket.readyState, kept ? 1 : 3);
+      // The next capture still hears of the payment iframe, and covers it before the image that is given.
+      const images = own.flatMap(({ method }, index) => method === 'Page.captureScreenshot' ? [index] : []);
+      assert.equal(images.length, 2);
+      const listening = own.findIndex(({ method, params }) => method === 'Target.setAutoAttach' && params.autoAttach);
+      assert.ok(listening > next && listening < images[0]);
+      assert.deepEqual(ends(own.slice(listening, images[0])), []);
+      const masked = own.findIndex(({ action, sessionId }) => action === 'mask' && sessionId === STRIPE.session);
+      assert.ok(masked > images[0] && masked < images[1]);
+    });
+  });
+
+  test(`an image that is known to have stayed covered is given, also if a dialog then holds the clean-up, ${where}`, async t => {
+    let open = false, once = true;
+    const f = browser(t, { on: ({ method }) => {
+      if (method === 'Page.handleJavaScriptDialog') { open = false; emitAll(f, 'Page.javascriptDialogClosed'); return undefined; }
+      if (method === 'Page.getFrameTree' && once && f.captured()) { once = false; open = true; show(f); return undefined; }
+      return open ? 'hang' : undefined;
+    } });
+    await ownerContext.run({ sessionId: `covered-${kept}` }, async () => {
+      await callTarget(target, 'Page.enable', {}, undefined, { persistSession: true });
+      assert.equal((await capture()).data, IMAGE);
+      assert.equal(open, true);
+      const { socket } = f.sent.find(({ method }) => method === 'Page.captureScreenshot'), taken = f.at(({ method }) => method === 'Page.captureScreenshot');
+      assert.equal(f.captured(), 1);
+      assert.deepEqual(ends(f.sent.slice(taken)), []);
+      const answered = f.sent.length;
+      await callTarget(target, 'Page.handleJavaScriptDialog', { accept: true });
+      assert.equal((await capture()).data, IMAGE);
+      const next = f.at(({ method }, index) => method === 'Page.getFrameTree' && index >= answered);
+      assert.deepEqual(ends(f.sent.slice(answered, next).filter(sent => sent.socket === socket)), ['Page.stopScreencast', 'Target.setAutoAttach']);
+    });
+  });
+}
 
 test('a capture that waits for an earlier one is told of a dialog that opens meanwhile', async t => {
   const f = browser(t, { on: ({ method }) => method === 'Page.captureScreenshot' ? 'hang' : undefined });

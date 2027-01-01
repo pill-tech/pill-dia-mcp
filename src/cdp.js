@@ -1751,10 +1751,11 @@ function sendCapture(socket, target, method, params, timeoutMs, track, entry) {
     },
     // Chromium runs what it was sent during a dialog once that is answered, but only for a session that is still there.
     holdUntilRun: finish => {
-      if (!openDialog(target.targetId)) return false;
+      const open = openDialog(target.targetId);
+      if (!open) return false;
       const pause = ms => new Promise(resolve => { setTimeout(resolve, ms).unref?.(); });
       if (!entry) heldSockets.add(socket);
-      // One that opens while an image is checked holds the clean-up of that try, and then that of the next, in turn.
+      // One clean-up at a time, should there ever be an earlier one.
       const earlier = track.held;
       const end = track.heldUntil ??= performance.now() + HELD_MS;
       const held = track.held = (async () => {
@@ -1765,7 +1766,7 @@ function sendCapture(socket, target, method, params, timeoutMs, track, entry) {
         noteTargetDetach(target.targetId);
         if (track.held === held && heldSockets.delete(socket)) destroySocket(socket);
       })();
-      return true;
+      return modalDialogError(open, method, { sent: false }); // one that was taken is not given to the caller
     },
     onDetach: () => noteTargetDetach(target.targetId),
     onUnclean: () => pooledSockets.delete(socket) // closed after this call, never lent to another
