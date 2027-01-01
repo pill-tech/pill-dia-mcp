@@ -65,6 +65,7 @@ function browser(t, { frames = [], on = () => undefined } = {}) {
   t.mock.method(socketTransport, 'create', url => new Socket(url));
   t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify([target])));
   t.after(closeDownloadSubscriptions);
+  t.after(() => { for (const socket of sockets) socket.terminate(); }); // none is left idle for the next test to borrow
   const actions = action => sent.filter(request => request.action === action).map(({ frame }) => frame);
   const at = predicate => sent.findIndex(predicate);
   const captured = () => sent.filter(({ method }) => method === 'Page.captureScreenshot').length;
@@ -507,6 +508,29 @@ test('a dialog that stays open for longer than a capture may hold the tab still 
     assert.equal((await ended(next)).data, IMAGE);
     const stop = f.at(({ method }) => method === 'Page.stopScreencast');
     assert.ok(stop > 0 && stop < f.sent.findLastIndex(({ action }) => action === 'mask'));
+  });
+});
+
+for (const kept of [true, false]) test(`a dialog that opens while an image is checked has the clean-up of each try run in turn, ${kept ? 'on a kept session' : 'on a connection of its own'}`, async t => {
+  let open = false, once = true, answered = Infinity;
+  const f = browser(t, { on: ({ id, method, action, socket }) => {
+    if (action === 'unmask' && once) { once = false; open = true; f.sockets.find(other => f.sent.some(sent => sent.method === 'Page.enable' && sent.socket === other)).emit({ method: 'Page.javascriptDialogOpening', params: { type: 'alert', message: 'Hello', url: target.url } }); return 'hang'; }
+    if (method === 'Page.handleJavaScriptDialog') { open = false; answered = f.sent.length; for (const other of f.sockets) other.emit({ method: 'Page.javascriptDialogClosed', params: {} }); return undefined; }
+    // The first clean-up takes longer than the second, which has less to do.
+    if (method === 'Page.stopScreencast') { setTimeout(() => socket.emit({ id, result: {} }), 500); return 'hang'; }
+    return open ? 'hang' : undefined;
+  } });
+  await ownerContext.run({ sessionId: `twice-${kept}` }, async () => {
+    await callTarget(target, 'Page.enable', {}, undefined, { persistSession: true });
+    const capture = () => callTarget(target, 'Page.captureScreenshot', {}, undefined, kept ? { useOwnerSession: true } : {});
+    await assert.rejects(capture(), { tag: 'modal_dialog' });
+    assert.equal(f.captured(), 1);
+    const { socket } = f.sent.find(({ method }) => method === 'Page.captureScreenshot');
+    await callTarget(target, 'Page.handleJavaScriptDialog', { accept: true });
+    assert.equal((await capture()).data, IMAGE);
+    const next = f.at(({ method }, index) => method === 'Page.getFrameTree' && index >= answered), before = f.sent.slice(answered, next).filter(sent => sent.socket === socket);
+    assert.deepEqual(before.map(({ method }) => method).filter(method => /Screencast|AutoAttach/.test(method)), ['Page.stopScreencast', 'Target.setAutoAttach', 'Target.setAutoAttach'], 'all of it before the next capture');
+    assert.equal(socket.readyState, kept ? 1 : 3);
   });
 });
 

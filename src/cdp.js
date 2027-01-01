@@ -1754,13 +1754,16 @@ function sendCapture(socket, target, method, params, timeoutMs, track, entry) {
       if (!openDialog(target.targetId)) return false;
       const pause = ms => new Promise(resolve => { setTimeout(resolve, ms).unref?.(); });
       if (!entry) heldSockets.add(socket);
-      track.held = (async () => {
-        const end = performance.now() + HELD_MS;
+      // One that opens while an image is checked holds the clean-up of that try, and then that of the next, in turn.
+      const earlier = track.held;
+      const end = track.heldUntil ??= performance.now() + HELD_MS;
+      const held = track.held = (async () => {
+        await Promise.resolve(earlier).catch(() => {});
         while (openDialog(target.targetId) && socket.readyState === SOCKET_OPEN && performance.now() < end) await pause(100);
         await Promise.race([Promise.all([track, ...cleanups].map(({ answered }) => answered)), pause(HELD_ANSWER_MS)]);
         await finish();
         noteTargetDetach(target.targetId);
-        if (heldSockets.delete(socket)) destroySocket(socket);
+        if (track.held === held && heldSockets.delete(socket)) destroySocket(socket);
       })();
       return true;
     },
