@@ -90,6 +90,7 @@ for (const [tool, args] of [['dia_screenshot', { format: 'png' }], ['dia_cdp', {
     const f = browser(t, { frames: [LOCAL, STRIPE, NESTED, AD] });
     const reply = await tools()(tool, args);
     assert.ok(!reply.isError, JSON.stringify(reply));
+    assert.ok(f.sent.filter(({ method }) => method === 'DOM.resolveNode').every(({ params }) => params.executionContextId), 'an iframe as well');
     const everywhere = ['AD', 'CARD', 'LOCAL', 'MAIN', 'NESTED'];
     assert.deepEqual(f.actions('mask').sort(), everywhere);
     assert.deepEqual(f.actions('unmask').sort(), everywhere);
@@ -99,7 +100,7 @@ for (const [tool, args] of [['dia_screenshot', { format: 'png' }], ['dia_cdp', {
     assert.equal(f.captured(), 1);
     for (const { method, params } of f.sent.filter(({ method }) => method === 'Page.createIsolatedWorld' || method === 'Runtime.callFunctionOn')) {
       if (method === 'Page.createIsolatedWorld') assert.equal(params.grantUniveralAccess, false);
-      else assert.ok(params.executionContextId, 'only ever in an isolated world');
+      else assert.ok(params.executionContextId || params.objectId === 'iframe-element', 'only ever in an isolated world');
     }
     assert.equal(f.sent.some(({ method }) => method === 'Runtime.evaluate' || method === 'Runtime.enable'), false);
     assert.deepEqual(f.sent.filter(({ method }) => method === 'Target.setAutoAttach').at(-1).params, { autoAttach: false, waitForDebuggerOnStart: false, flatten: true }, 'the iframe sessions end');
@@ -284,6 +285,49 @@ test('a frame that is not known to have drawn its cover is hidden, and one that 
   assert.equal(await callTarget(target, 'Page.captureScreenshot', { captureBeyondViewport: true }).then(({ data }) => data), IMAGE);
   const [{ params }] = f.sent.filter(({ action }) => action === 'hide');
   assert.equal(params.arguments[1].value.whetherShown, true); assert.equal(params.arguments[1].value.beyondViewport, true);
+});
+
+test('an iframe that is not in view is left out at once, and its cover is not waited for', async t => {
+  const out = answers('leaveOut', 'iframe-element', { covered: 1, uncovered: 0, shown: false });
+  const undrawn = request => request.action === 'drawn' && request.frame !== 'MAIN' ? 'hang' : undefined;
+  for (const frames of [[STRIPE], [AD], [LOCAL], [STRIPE, NESTED]]) {
+    const f = browser(t, { frames, on: request => out(request) || undrawn(request) });
+    const started = performance.now();
+    assert.equal(await screenshotTarget(target), IMAGE);
+    assert.ok(performance.now() - started < 1000, 'not waited for');
+    assert.deepEqual(f.actions('drawn').filter(frame => frame !== 'MAIN'), []);
+    const asked = f.sent.filter(({ action }) => action === 'leaveOut'), owners = f.sent.filter(({ method }) => method === 'DOM.getFrameOwner');
+    assert.equal(asked.length, 1, 'once, also for an iframe within it');
+    assert.deepEqual([asked[0].sessionId, owners[0].params.frameId], [undefined, frames[0].id], 'the page, about its own iframe');
+    const capture = f.at(({ method }) => method === 'Page.captureScreenshot');
+    assert.ok(f.sent.some(({ action, frame }, index) => action === 'drawn' && frame === 'MAIN' && index > f.sent.indexOf(asked[0]) && index < capture), 'the page drew itself without it');
+    assert.equal(f.captured(), 1);
+    reset(t);
+  }
+});
+
+test('an iframe that is in view, or may be, still has to draw its cover', async t => {
+  const leaveOut = value => answers('leaveOut', 'iframe-element', value);
+  for (const [name, on] of Object.entries({ 'in view': leaveOut({ covered: 0, uncovered: 0, shown: true }), 'no answer': leaveOut('hang'), refused: leaveOut(protocolError('Internal error')),
+    'not hidden': leaveOut({ covered: 1, uncovered: 1, shown: false }) })) {
+    const f = browser(t, { frames: [STRIPE], on });
+    assert.equal(await screenshotTarget(target), IMAGE, name);
+    assert.ok(f.actions('drawn').includes('CARD'), name);
+    assert.deepEqual(f.actions('hide'), [], name);
+    reset(t);
+    const undrawn = browser(t, { frames: [STRIPE], on: request => on(request) || answers('drawn', 'CARD', { uncovered: 0, painted: false })(request) });
+    await assert.rejects(screenshotTarget(target), /the payment frame of js\.stripe\.com/, name);
+    assert.equal(undrawn.captured(), 0, name);
+    reset(t);
+  }
+  // What the tab does not show can be in this image.
+  for (const params of [{ captureBeyondViewport: true }, { clip: { x: 0, y: 3000, width: 10, height: 10, scale: 1 } }]) {
+    const f = browser(t, { frames: [STRIPE] });
+    await callTarget(target, 'Page.captureScreenshot', params);
+    assert.deepEqual(f.actions('leaveOut'), []);
+    assert.ok(f.actions('drawn').includes('CARD'));
+    reset(t);
+  }
 });
 
 test('a page in the background is woken only to draw a cover, and only until its image is taken', async t => {

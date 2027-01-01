@@ -470,6 +470,22 @@ test('an iframe that its page does not show can be of a payment provider', optio
   }
 });
 
+for (const background of [false, true]) test(`a payment iframe further down than the tab shows does not hold up the image, ${background ? 'in the background' : 'in front'}`, hanging, async t => {
+  const page = await open('/below'), times = [];
+  const markup = await evaluate(page, 'document.documentElement.outerHTML');
+  await fill(page, FIRST);
+  const above = await cdp.screenshotTarget(page);
+  if (background) { await open('/blank'); assert.equal(await evaluate(page, 'document.visibilityState'), 'hidden'); }
+  for (let round = 0; round < 5; round++) {
+    const image = await settled(() => { times[round] = performance.now(); return cdp.screenshotTarget(page); }, 'masked');
+    times[round] = Math.round(performance.now() - times[round]);
+    assert.ok(image === above);
+  }
+  t.diagnostic(`ms: ${times}`);
+  assert.ok(times.sort((a, b) => a - b)[2] < 1500, `${times} ms`); // its cover is waited for for 2500 ms
+  assert.equal(await evaluate(page, 'document.documentElement.outerHTML'), markup, 'nothing is left in the page');
+});
+
 test('a payment iframe further down than the tab shows is not in a full-page image until it is scrolled to, as the error says', options, async () => {
   const page = await open('/below'), whole = () => cdp.callTarget(page, 'Page.captureScreenshot', { format: 'png', captureBeyondViewport: true });
   await fill(page, FIRST);

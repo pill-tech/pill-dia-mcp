@@ -1698,10 +1698,10 @@ function sendCapture(socket, target, params, timeoutMs, track, entry) {
     timeoutMs,
     beyondViewport: Boolean(params?.captureBeyondViewport || params?.clip),
     focusEmulated: entry?.focusEmulated,
-    send: (name, args, { always = false, sessionId, timeoutMs: ms }) => {
+    send: (name, args, { always = false, optional = false, sessionId, timeoutMs: ms }) => {
       const cleanup = always ? {} : undefined;
       if (cleanup) cleanups.push(cleanup);
-      const send = () => cdpCall(socket, name, args, ms, { closeOnAbort: false, diagnoseFailure: !always && !sessionId, sessionId, leftToDialog: always, track: cleanup });
+      const send = () => cdpCall(socket, name, args, ms, { closeOnAbort: false, diagnoseFailure: !always && !optional && !sessionId, sessionId, leftToDialog: always, track: cleanup });
       return always ? inventoryCall.run({ ...inventoryCall.getStore(), signal: undefined }, send) : send();
     },
     onEvent: listener => {
