@@ -9,7 +9,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { inflateSync } from 'node:zlib';
 import { fieldMask } from '../src/screenshot-redact.js';
-import { SCREENSHOT_FIELD } from '../src/redact.js';
+import { SCREENSHOT_FIELD, redactValue } from '../src/redact.js';
 import { ownerContext } from '../src/session-owner.js';
 
 function findChromium() {
@@ -84,6 +84,10 @@ const PAGES = {
   '/print-shown': `<!doctype html><style nonce="n">@media print { @layer page { input { visibility: visible !important; -webkit-text-security: none !important; } } }</style><input name="cvc"><script nonce="n">function fill(d) { document.querySelector('input').value = d.card; } ${setter}</script>`,
   '/list': `<!doctype html><select name="exp_month"><option>2031-04<option>2038-11</select><script nonce="n">function fill(d) { document.querySelector('select').value = d.month; } ${setter}</script>`,
   '/other': `<!doctype html><input name="cvc"><script nonce="n">document.querySelector('input').value = '${SECOND.card}';</script>`,
+  // What its fields hold as it loads, and what is typed into them. Only the first is in an MHTML file.
+  '/texts': `<!doctype html><p>Order 42</p><input type="password" name="password"><input name="cvc" aria-label="Security code"><input type="password" value="static-hunter-main">
+    <iframe src="http://pay.test:PORT/texts-framed"></iframe><script nonce="n">document.querySelector('[name=password]').value = 'typed-hunter'; document.querySelector('[name=cvc]').value = '8362';</script>`,
+  '/texts-framed': `<!doctype html>${Array.from({ length: 76 }, (_, i) => `<p>${'x'.repeat(i)}</p><input type="password" value="static-hunter-framed">`).join('')}`,
   '/blank': '<!doctype html><title>Other tab</title>'
 };
 
@@ -126,7 +130,7 @@ const closeAll = async () => { for (const id of opened.splice(0)) await fetch(`h
 };
 afterEach(closeAll);
 async function open(path) {
-  const expected = await iframes() + ({ '/checkout': 2, '/framed': 2, '/busy': 1, '/outer': 1, '/print-framed': 1, '/below': 1, '/slow': 1, '/deep-closed': 3, '/deep-late': 3, '/deep-payment': 3 }[path] || 0); // those of another origin
+  const expected = await iframes() + ({ '/checkout': 2, '/framed': 2, '/busy': 1, '/outer': 1, '/print-framed': 1, '/below': 1, '/slow': 1, '/texts': 1, '/deep-closed': 3, '/deep-late': 3, '/deep-payment': 3 }[path] || 0); // those of another origin
   const { id } = await (await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(base + path)}`, { method: 'PUT' })).json();
   for (let i = 0; i < 50 && await iframes() < expected; i++) await sleep(100);
   assert.ok(await iframes() >= expected, 'its iframes loaded');
@@ -979,4 +983,45 @@ test('what only one of two servers covered is seen again once both are done, whi
     return states;`));
   const seen = 'visible none ';
   for (const state of ended) assert.deepEqual(state, { covered: true, hidden: 2, kept: true, left: [seen, seen, seen, seen].join(), marks: 0, sheets: 0 });
+});
+
+// Why these are refused, not cut: what redact.js leaves of each real reply still holds what is in the fields.
+test('text replies that hold what is in the fields past the redaction are refused', options, async t => {
+  const page = await open('/texts'), socket = cdp.socketTransport.create(page.webSocketDebuggerUrl);
+  t.after(() => socket.terminate());
+  await new Promise(resolve => socket.addEventListener('open', resolve));
+  const raw = (method, params = {}) => cdp.cdpCall(socket, method, params), left = async (method, params) => JSON.stringify(redactValue(await raw(method, params)));
+  const { result: { objectId } } = await raw('Runtime.evaluate', { expression: 'document.querySelector("[name=cvc]")' });
+  const replies = {
+    'DOMSnapshot.captureSnapshot': [{ computedStyles: [] }, ['typed-hunter', '8362']],
+    'DOMSnapshot.getSnapshot': [{ computedStyleWhitelist: [] }, ['typed-hunter', '8362']],
+    'Accessibility.getFullAXTree': [{}, ['8362']],
+    'Accessibility.getPartialAXTree': [{ objectId }, ['8362']],
+    'Accessibility.queryAXTree': [{ objectId }, ['8362']]
+  };
+  for (const [method, [params, held]] of Object.entries(replies)) {
+    const reply = await left(method, params);
+    for (const secret of held) assert.ok(reply.includes(secret), `${method} shows ${secret}`);
+  }
+  // Its lines break within some of the values. Joined again, those are whole.
+  const { data } = redactValue(await raw('Page.captureSnapshot', { format: 'mhtml' })), joined = data.replace(/=\r?\n/g, '');
+  assert.ok(joined.includes('static-hunter-framed'), 'Page.captureSnapshot shows what is in a field of an iframe');
+
+  const { createBridge } = await import('../src/server.js'), handlers = new Map();
+  createBridge({ logger: () => {}, toolTimeoutMs: 20_000, gpuBurst: null, server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) },
+    readInventory: async () => ({ inventory: [{ id: '100', profiles: [{ name: 'Alpha', index: 1, tabs: [{ id: '101', url: page.url }] }] }] }),
+    windows: { readRegistry: () => [], resolvePendingWindows: async () => ({ registry: [], targets: [] }) },
+    cdp: { getBrowserTargets: async () => [{ ...page, browserContextId: 'def' }], getBrowserContexts: async () => ({ browserContextIds: [] }), getVersion: async () => ({}) } });
+  const call = (name, args) => handlers.get(name)({ profileName: 'Alpha', tabId: '101', ...args });
+  for (const [method, params] of [...Object.entries(replies).map(([method, [params]]) => [method, params]), ['Page.captureSnapshot', { format: 'mhtml' }], ['Page.captureSnapshot', {}]]) {
+    const reply = await call('dia_cdp', { method, params });
+    assert.equal(reply.isError, true, method);
+    assert.match(reply.content[0].text, /its reply can hold what is in card and password fields/, method);
+    assert.doesNotMatch(JSON.stringify(reply), /hunter|8362/, method);
+  }
+  // What the error says to use instead works, and leaves the fields out.
+  const text = await call('dia_evaluate', { expression: 'document.body.innerText', awaitPromise: true, returnByValue: true });
+  assert.ok(!text.isError, JSON.stringify(text));
+  assert.match(text.content[0].text, /Order 42/);
+  assert.doesNotMatch(text.content[0].text, /hunter|8362/);
 });

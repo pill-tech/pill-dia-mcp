@@ -380,6 +380,11 @@ const refusedCdpError = (method, message) => Object.assign(new Error(`dia_cdp re
 // to guess, a screen recording is a video of it, Cast.* mirrors it to another screen, and
 // HeadlessExperimental.* draws a frame of it. Page.getAnnotatedPageContent holds what was typed
 // into its fields, as base64 that redact.js cannot read.
+// Three more hold it as text, where redact.js cannot tell which text is a field's: DOMSnapshot.* gives
+// each string as a number in a table, apart from the field it is of; Accessibility.* gives a field's text
+// again in nodes below it, which can be asked for alone, and no node has its name or type attribute; and
+// Page.captureSnapshot breaks the lines of its MHTML anywhere, also within a value, iframes included.
+// Accessibility.enable and disable return nothing, so they stay.
 const PROFILE_COOKIE_METHODS = new Set(['Storage.getCookies', 'Storage.setCookies', 'Storage.clearCookies']);
 const TARGET_HINTS = new Map([
   ['Target.createTarget', 'Chromium can open the new tab in the last used profile instead of the selected tab\'s, and newer versions reject browserContextId here. Use dia_tab_create or dia_window_create.'],
@@ -401,6 +406,9 @@ const REFUSED_MEMORY_HINTS = new Map([
 ]);
 const PICTURE_HINT = 'its picture of the page would show card and password fields as they are. Use dia_screenshot, or Page.captureScreenshot or Page.printToPDF here, which cover them first.';
 const PICTURE_DOMAINS = ['LayerTree.', 'Cast.', 'HeadlessExperimental.'], PICTURE_METHODS = new Set(['Page.startScreenRecording', 'Page.stopScreenRecording']);
+const TEXT_HINT = 'its reply can hold what is in card and password fields, in a form it could not be reliably cut from. Use dia_evaluate to read only what you need, such as document.body.innerText, which leaves out what fields hold.';
+const ACCESSIBILITY_SWITCHES = new Set(['Accessibility.enable', 'Accessibility.disable']);
+const holdsFieldText = method => method.startsWith('DOMSnapshot.') || method === 'Page.captureSnapshot' || (method.startsWith('Accessibility.') && !ACCESSIBILITY_SWITCHES.has(method));
 export function refusedCdpMethodError(method) {
   if (typeof method !== 'string') return null;
   const refused = message => refusedCdpError(method, message);
@@ -415,6 +423,7 @@ export function refusedCdpMethodError(method) {
   if (method.startsWith('PWA.')) return refused(PWA_HINT);
   if (PICTURE_DOMAINS.some(domain => method.startsWith(domain)) || PICTURE_METHODS.has(method)) return refused(PICTURE_HINT);
   if (method === 'Page.getAnnotatedPageContent') return refused('its reply is encoded, so what card and password fields hold could not be cut from it. Use dia_page_state to read the page.');
+  if (holdsFieldText(method)) return refused(TEXT_HINT);
   if (REFUSED_MEMORY_HINTS.has(method)) return refused(REFUSED_MEMORY_HINTS.get(method));
   if (!method.startsWith('Fetch.') && method !== 'Network.setRequestInterception' && method !== 'Security.setOverrideCertificateErrors') return null;
   return refused('it sends one command and returns its reply, with no event stream to answer paused requests or certificate errors, so the tab would stall. To block requests use Network.setBlockedURLs, to add headers Network.setExtraHTTPHeaders, and to accept bad certificates Security.setIgnoreCertificateErrors.');

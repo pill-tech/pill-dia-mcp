@@ -808,7 +808,23 @@ test('commands that draw, record or mirror the page with its fields as they are 
   assert.equal(encoded.isError, true);
   assert.match(encoded.content[0].text, /dia_cdp refuses Page\.getAnnotatedPageContent: its reply is encoded, .* Use dia_page_state/);
   assert.equal(f.sent.length, 0);
-  for (const method of [...CAPTURES, 'Page.getLayoutMetrics', 'Page.captureSnapshot', 'HeadlessExperimentals.x', 'LayerTrees.x', 'Page.Cast.enable']) assert.equal(refusedCdpMethodError(method), null, method);
+  for (const method of [...CAPTURES, 'Page.getLayoutMetrics', 'HeadlessExperimentals.x', 'LayerTrees.x', 'Page.Cast.enable']) assert.equal(refusedCdpMethodError(method), null, method);
+});
+
+test('commands that return the text of the page with what its fields hold are refused before anything is sent', async t => {
+  const f = browser(t), call = tools();
+  for (const method of ['DOMSnapshot.captureSnapshot', 'DOMSnapshot.getSnapshot', 'DOMSnapshot.enable', 'DOMSnapshot.futureCommand', 'Page.captureSnapshot',
+    ...['getFullAXTree', 'getPartialAXTree', 'getRootAXNode', 'getChildAXNodes', 'getAXNodeAndAncestors', 'queryAXTree', 'futureCommand'].map(name => `Accessibility.${name}`)]) {
+    for (const params of [{}, { format: 'mhtml' }]) {
+      const reply = await call('dia_cdp', { method, params });
+      assert.equal(reply.isError, true, method);
+      assert.ok(reply.content[0].text.includes(`dia_cdp refuses ${method}: its reply can hold what is in card and password fields`), method);
+      assert.match(reply.content[0].text, /Use dia_evaluate to read only what you need/, method);
+    }
+    assert.equal(refusedCdpMethodError(method).tag, 'cdp_method_refused', method);
+  }
+  assert.equal(f.sent.length, 0);
+  for (const method of ['Accessibility.enable', 'Accessibility.disable', 'Accessibilitys.x', 'DOMSnapshots.x', 'DOM.getDocument', 'Page.captureSnapshots', 'Page.DOMSnapshot.enable']) assert.equal(refusedCdpMethodError(method), null, method);
 });
 
 // What the page's own document says of its address and title, when it is covered and when it is uncovered again.
