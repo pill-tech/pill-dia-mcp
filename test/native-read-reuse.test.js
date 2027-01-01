@@ -17,10 +17,13 @@ import * as windows from '../src/windows.js';
 import { isolatedSweep, isolatedLifecycle } from './sweep-fixture.js';
 
 const URL_A = 'https://example.test/a';
-const history = (outside = false) => ({ entries: [{ id: 1, url: URL_A, transitionType: 'typed' }, ...(outside ? [{ id: 2, url: 'https://outside.test/', transitionType: 'typed' }] : [])], currentIndex: outside ? 1 : 0 });
+const history = (...outsideUrls) => ({ entries: [URL_A, ...outsideUrls].map((url, index) => ({ id: index + 1, url, transitionType: 'typed' })), currentIndex: outsideUrls.length });
 
-function fixture({ registry = true, bound = true, outside = false, closeTargetError, closeTabError } = {}) {
+function fixture({ registry = true, bound = true, outside = false, closeTargetError, closeTabError, navigatedWhileClosing } = {}) {
   const handlers = new Map(), actions = [], options = [];
+  const visited = outside ? ['https://outside.test/'] : [];
+  // navigatedWhileClosing: a page typed into the tab before the failing close gives up.
+  const failClose = error => { if (navigatedWhileClosing) visited.push(navigatedWhileClosing); throw error; };
   let reads = 0;
   const inventory = [{ id: 'c', activeProfile: 'Alpha', profiles: [{ name: 'Alpha', index: 1, tabs: [{ id: 'a', url: URL_A }] }] }];
   const target = { targetId: 'b', type: 'page', browserContextId: 'context', url: URL_A };
@@ -33,10 +36,10 @@ function fixture({ registry = true, bound = true, outside = false, closeTargetEr
   const bridge = createBridge({ server: { tool: (name, _d, _s, handler) => handlers.set(name, handler) }, logger() {},
     sweepOptions: isolatedSweep(), lifecycleOptions: isolatedLifecycle(), readInventory: read, tabs: { tabBindings: bindings },
     windows: { readRegistry: () => entries },
-    dia: { executeDiaJavascript: act('execute'), closeDiaTab: async () => { if (closeTabError) throw closeTabError; return act('native-close')(); } },
+    dia: { executeDiaJavascript: act('execute'), closeDiaTab: async () => { if (closeTabError) failClose(closeTabError); return act('native-close')(); } },
     cdp: { getBrowserTargets: async () => [target], closeDownloadSubscriptions() {},
-      callTarget: async (_target, method) => method === 'Page.getNavigationHistory' ? history(outside) : (actions.push('cdp'), { result: { value: 1 } }),
-      closeTarget: async () => { if (closeTargetError) throw closeTargetError; return act('cdp-close')(); },
+      callTarget: async (_target, method) => method === 'Page.getNavigationHistory' ? history(...visited) : (actions.push('cdp'), { result: { value: 1 } }),
+      closeTarget: async () => { if (closeTargetError) failClose(closeTargetError); return act('cdp-close')(); },
       closeTargetViaBrowser: act('browser-close'), breakTargetHang: async () => { actions.push('break-hang'); return { recovered: true }; }, navigateTarget: act('navigate'), uploadFilesTarget: act('upload'),
       evaluateTarget: async () => { actions.push('evaluate'); return { result: { value: { title: 'page' } } }; },
       screenshotTarget: async () => { actions.push('screenshot'); return ''; } } });
@@ -96,10 +99,11 @@ test('dia_tab_close still blocks an outside navigation after one read', async t 
   assert.equal(blocked.actionPerformed, false); assert.deepEqual(f.actions, []); assert.equal(f.reads(), 1);
 });
 
-for (const [label, args, options] of [
+const HUNG_CLOSES = [
   ['tabId and targetId', { targetId: 'b' }, { closeTargetError: Object.assign(Error('renderer did not answer'), { tag: 'renderer_unresponsive' }) }],
   ['tabId only', {}, { closeTabError: Error('osascript timed out after 25000ms') }]
-]) test(`hung dia_tab_close by ${label} reads fresh inventory again before the browser-level close`, async t => {
+];
+for (const [label, args, options] of HUNG_CLOSES) test(`hung dia_tab_close by ${label} reads fresh inventory again before the browser-level close`, async t => {
   const f = fixture(options); t.after(() => f.bridge.stopSweeps());
   const result = await f.run('dia_tab_close', args);
   assert.equal(result.isError, undefined, result.error);
@@ -107,6 +111,25 @@ for (const [label, args, options] of [
   assert.deepEqual(f.actions, ['browser-close']);
   assert.equal(f.reads(), 2, 'one read for the close, one fresh read for the recovery');
 });
+
+for (const [label, args, options] of HUNG_CLOSES) {
+  test(`hung dia_tab_close by ${label} keeps its acknowledgement for the browser-level close`, async t => {
+    const f = fixture({ ...options, outside: true }); t.after(() => f.bridge.stopSweeps());
+    const result = await f.run('dia_tab_close', { ...args, acknowledgeNavigation: 2 });
+    assert.equal(result.isError, undefined, result.error);
+    assert.equal(result.route, 'target_close');
+    assert.deepEqual(f.actions, ['browser-close']);
+    assert.equal(f.reads(), 2);
+  });
+
+  test(`hung dia_tab_close by ${label} never closes a page opened after the acknowledged one`, async t => {
+    const f = fixture({ ...options, outside: true, navigatedWhileClosing: 'https://later.test/' }); t.after(() => f.bridge.stopSweeps());
+    const result = await f.run('dia_tab_close', { ...args, acknowledgeNavigation: 2 });
+    assert.equal(result.isError, true); assert.match(result.error, /acknowledgeNavigation 2 doesn't match the current entry 3/);
+    assert.deepEqual(f.actions, []);
+    assert.equal(f.reads(), 2, 'refused by the recovery, after the close was tried');
+  });
+}
 
 const BOUND_TOOLS = [
   ['dia_navigate', { url: 'https://example.test/next' }, 'navigate'],

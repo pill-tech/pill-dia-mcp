@@ -343,8 +343,12 @@ for (const survivor of ['window', 'target', 'native read', 'target read']) test(
   assert.equal(f.registry.readRegistry().length, 2);
 });
 
-for (const caller of ['dia_window_close', 'sweep']) test(`${caller} never leaves a reconciled window looking like the user's`, async t => {
-  const f = fixture(t), handlers = new Map(), sweepOptions = isolatedSweep();
+// A bridge on its way out counts its own closing records as abandoned, so shutdown reconciles them too.
+for (const [caller, options, owner] of [
+  ['dia_window_close', {}, 'orphaned_agent'], ['sweep', {}, 'orphaned_agent'],
+  ['shutdown', { live: true }, 'this_session'], ['shutdown', { live: true, pendingOnly: true }, 'this_session']
+]) test(`${caller} never leaves a reconciled window looking like the user's${options.pendingOnly ? ', pending record alone' : ''}`, async t => {
+  const f = fixture(t, options), handlers = new Map(), sweepOptions = isolatedSweep();
   if (caller === 'sweep') {
     const sweeper = createWindowSweeper({ ...sweepOptions, readInventory: async () => ({ inventory: await f.readWindows() }), readRegistry: f.registry.readRegistry,
       sweepAgentWindows: windows.sweepAgentWindows, targets: f.readTargets, close: () => assert.fail('already gone'), closeTarget: () => assert.fail('already gone'),
@@ -361,8 +365,12 @@ for (const caller of ['dia_window_close', 'sweep']) test(`${caller} never leaves
     const result = await handlers.get('dia_window_close')({ windowId: 'agent', force: true });
     assert.match(result.content[0].text, /Unknown Dia window/);
   }
+  if (caller === 'shutdown') {
+    assert.equal(f.registry.readRegistry().length, options.pendingOnly ? 1 : 2);
+    await bridge.closeOwnWindows();
+  }
   assert.deepEqual(f.registry.readRegistry(), []); assert.ok(windows.closedWindowRecords({ dir: sweepOptions.dir }).has('agent'));
   f.inventory = olderList;
   const listed = JSON.parse((await handlers.get('dia_windows')({ detail: 'full' })).content[0].text);
-  assert.equal(listed.windows.find(row => row.id === 'agent').owner, 'orphaned_agent'); assert.equal(listed.mainWindowId, 'owner');
+  assert.equal(listed.windows.find(row => row.id === 'agent').owner, owner); assert.equal(listed.mainWindowId, 'owner');
 });
