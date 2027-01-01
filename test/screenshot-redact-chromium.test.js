@@ -995,6 +995,7 @@ test('text replies that hold what is in the fields past the redaction are refuse
   const replies = {
     'DOMSnapshot.captureSnapshot': [{ computedStyles: [] }, ['typed-hunter', '8362']],
     'DOMSnapshot.getSnapshot': [{ computedStyleWhitelist: [] }, ['typed-hunter', '8362']],
+    'DOM.getFlattenedDocument': [{ depth: -1, pierce: true }, ['typed-hunter', '8362']],
     'Accessibility.getFullAXTree': [{}, ['8362']],
     'Accessibility.getPartialAXTree': [{ objectId }, ['8362']],
     'Accessibility.queryAXTree': [{ objectId }, ['8362']]
@@ -1018,6 +1019,16 @@ test('text replies that hold what is in the fields past the redaction are refuse
     assert.equal(reply.isError, true, method);
     assert.match(reply.content[0].text, /its reply can hold what is in card and password fields/, method);
     assert.doesNotMatch(JSON.stringify(reply), /hunter|8362/, method);
+  }
+  // The page's nodes are still there, without what was typed. It is in the reply that Chromium gives.
+  const inside = { depth: -1, pierce: true };
+  for (const [method, params] of [['DOM.getDocument', inside], ['DOM.describeNode', { objectId, ...inside }]]) {
+    assert.match(JSON.stringify(await raw(method, params)), /8362/, method);
+    const reply = await call('dia_cdp', { method, params });
+    assert.ok(!reply.isError, JSON.stringify(reply));
+    assert.match(reply.content[0].text, /user-agent/, method);
+    assert.doesNotMatch(reply.content[0].text, /hunter|8362/, method);
+    if (method === 'DOM.getDocument') assert.match(reply.content[0].text, /Order 42/);
   }
   // What the error says to use instead works, and leaves the fields out.
   const text = await call('dia_evaluate', { expression: 'document.body.innerText', awaitPromise: true, returnByValue: true });

@@ -813,7 +813,7 @@ test('commands that draw, record or mirror the page with its fields as they are 
 
 test('commands that return the text of the page with what its fields hold are refused before anything is sent', async t => {
   const f = browser(t), call = tools();
-  for (const method of ['DOMSnapshot.captureSnapshot', 'DOMSnapshot.getSnapshot', 'DOMSnapshot.enable', 'DOMSnapshot.futureCommand', 'Page.captureSnapshot',
+  for (const method of ['DOMSnapshot.captureSnapshot', 'DOMSnapshot.getSnapshot', 'DOMSnapshot.enable', 'DOMSnapshot.futureCommand', 'DOM.getFlattenedDocument', 'Page.captureSnapshot',
     ...['getFullAXTree', 'getPartialAXTree', 'getRootAXNode', 'getChildAXNodes', 'getAXNodeAndAncestors', 'queryAXTree', 'futureCommand'].map(name => `Accessibility.${name}`)]) {
     for (const params of [{}, { format: 'mhtml' }]) {
       const reply = await call('dia_cdp', { method, params });
@@ -824,7 +824,7 @@ test('commands that return the text of the page with what its fields hold are re
     assert.equal(refusedCdpMethodError(method).tag, 'cdp_method_refused', method);
   }
   assert.equal(f.sent.length, 0);
-  for (const method of ['Accessibility.enable', 'Accessibility.disable', 'Accessibilitys.x', 'DOMSnapshots.x', 'DOM.getDocument', 'Page.captureSnapshots', 'Page.DOMSnapshot.enable']) assert.equal(refusedCdpMethodError(method), null, method);
+  for (const method of ['Accessibility.enable', 'Accessibility.disable', 'Accessibilitys.x', 'DOMSnapshots.x', 'DOM.getDocument', 'DOM.describeNode', 'Page.captureSnapshots', 'Page.DOMSnapshot.enable']) assert.equal(refusedCdpMethodError(method), null, method);
 });
 
 // What the page's own document says of its address and title, when it is covered and when it is uncovered again.

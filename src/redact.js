@@ -647,6 +647,19 @@ function maskSecret(item) {
   return item === null || item === undefined ? item : "[redacted]";
 }
 
+// Chromium draws what a field holds in a shadow root of its own, which DOM.getDocument and DOM.describeNode return with
+// `pierce`. Nothing in there names the field, so all its text goes, and attributes such as a month's aria-valuetext. The
+// tree and what the parts are called stay.
+const PART_NAMES = new Set(["pseudo", "id", "class", "part", "type"]);
+function hideFieldParts(node) {
+  if (Array.isArray(node)) return node.map(hideFieldParts);
+  if (!node || typeof node !== "object") return node;
+  return Object.fromEntries(Object.entries(node).map(([key, item]) => [key,
+    key === "nodeValue" || key === "value" ? maskFilled(item) :
+    key === "attributes" && Array.isArray(item) ? item.map((part, i) => i % 2 === 0 || PART_NAMES.has(item[i - 1]) ? part : maskFilled(part)) :
+    hideFieldParts(item)]));
+}
+
 function redactArray(arr) {
   const isPairs = arr.length >= 2 && arr.length % 2 === 0 && arr.every(x => typeof x === "string");
   if (!isPairs) return arr.map(redactValue);
@@ -664,6 +677,7 @@ export function redactValue(value) {
   if (typeof value === "string") return redactText(value);
   if (Array.isArray(value)) return redactArray(value);
   if (value && typeof value === "object") {
+    if (value.shadowRootType === "user-agent") value = hideFieldParts(value);
     const sensitive = isSensitiveField(Object.entries(value).filter(([k]) => FIELD_ATTRS.has(k)).map(([, v]) => v));
     const secret = secretKeys([value.name], [value.id], [value.type]);
     const out = {}, keyFor = cutKeys(value, out);

@@ -380,10 +380,12 @@ const refusedCdpError = (method, message) => Object.assign(new Error(`dia_cdp re
 // to guess, a screen recording is a video of it, Cast.* mirrors it to another screen, and
 // HeadlessExperimental.* draws a frame of it. Page.getAnnotatedPageContent holds what was typed
 // into its fields, as base64 that redact.js cannot read.
-// Three more hold it as text, where redact.js cannot tell which text is a field's: DOMSnapshot.* gives
+// Four more hold it as text, where redact.js cannot tell which text is a field's: DOMSnapshot.* gives
 // each string as a number in a table, apart from the field it is of; Accessibility.* gives a field's text
-// again in nodes below it, which can be asked for alone, and no node has its name or type attribute; and
-// Page.captureSnapshot breaks the lines of its MHTML anywhere, also within a value, iframes included.
+// again in nodes below it, which can be asked for alone, and no node has its name or type attribute;
+// DOM.getFlattenedDocument lists that text apart from the shadow root that tells it is a field's (redactValue
+// cuts it from DOM.getDocument and DOM.describeNode, where it is inside); and Page.captureSnapshot breaks
+// the lines of its MHTML anywhere, also within a value, iframes included.
 // Accessibility.enable and disable return nothing, so they stay.
 const PROFILE_COOKIE_METHODS = new Set(['Storage.getCookies', 'Storage.setCookies', 'Storage.clearCookies']);
 const TARGET_HINTS = new Map([
@@ -408,7 +410,8 @@ const PICTURE_HINT = 'its picture of the page would show card and password field
 const PICTURE_DOMAINS = ['LayerTree.', 'Cast.', 'HeadlessExperimental.'], PICTURE_METHODS = new Set(['Page.startScreenRecording', 'Page.stopScreenRecording']);
 const TEXT_HINT = 'its reply can hold what is in card and password fields, in a form it could not be reliably cut from. Use dia_evaluate to read only what you need, such as document.body.innerText, which leaves out what fields hold.';
 const ACCESSIBILITY_SWITCHES = new Set(['Accessibility.enable', 'Accessibility.disable']);
-const holdsFieldText = method => method.startsWith('DOMSnapshot.') || method === 'Page.captureSnapshot' || (method.startsWith('Accessibility.') && !ACCESSIBILITY_SWITCHES.has(method));
+const FIELD_TEXT_METHODS = new Set(['Page.captureSnapshot', 'DOM.getFlattenedDocument']);
+const holdsFieldText = method => method.startsWith('DOMSnapshot.') || FIELD_TEXT_METHODS.has(method) || (method.startsWith('Accessibility.') && !ACCESSIBILITY_SWITCHES.has(method));
 export function refusedCdpMethodError(method) {
   if (typeof method !== 'string') return null;
   const refused = message => refusedCdpError(method, message);
