@@ -118,6 +118,7 @@ before(async () => {
   Object.assign(process.env, { DIA_CDP_PORT: port, DIA_AUTO_HEAL: '0', DIA_CDP_CALL_TIMEOUT_MS: '8000' });
   delete process.env.DIA_CDP_ENDPOINT;
   cdp = await import('../src/cdp.js');
+  await drawn();
 });
 after(async () => {
   await cdp?.closeDownloadSubscriptions();
@@ -128,6 +129,17 @@ after(async () => {
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const list = async () => (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+// Chrome for Testing may draw nothing in its window until its toolbar, a page of its own, is there. A tab opened meanwhile
+// can miss that, and then no image of it is finished until 10 s after the start. So its first tab is drawn before any other.
+async function drawn() {
+  let first;
+  for (let i = 0; i < 100 && !(first = (await list()).find(({ type }) => type === 'page')); i++) await sleep(100);
+  assert.ok(first, 'Chromium opened its first tab');
+  const socket = cdp.socketTransport.create(first.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => { socket.addEventListener('open', resolve); socket.addEventListener('error', reject); });
+  try { await cdp.cdpCall(socket, 'Page.captureScreenshot', { format: 'png' }, 30_000); }
+  finally { socket.terminate(); }
+}
 const major = async () => Number((await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()).Browser.match(/\/(\d+)/)[1]);
 const iframes = async () => (await list()).filter(({ type }) => type === 'iframe').length;
 // Closed after each test, also one that failed: a busy page would slow down those after it.
