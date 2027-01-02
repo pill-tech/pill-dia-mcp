@@ -89,19 +89,22 @@ test('a failure before the guard reads the lock file at failure time', async () 
 
 test('the real lock reports its stage and the holder it saw, without changing its decision', async t => {
   const dir = fs.mkdtempSync(join(tmpdir(), 'dia-lock-cause-'));
-  t.after(() => { fs.chmodSync(dir, 0o700); fs.rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.writeFileSync(join(dir, 'sweep.lock'), JSON.stringify({ pid: 4242, startedAt: now - 1000, token: 't' }));
   const held = {};
   assert.equal(await acquireSweepLock({ dir, now: () => now, alive: live, diagnostics: held }), null);
   assert.equal(held.stage, 'check'); assert.equal(held.holder.pid, 4242);
-  // A read-only state dir fails the exclusive create after the guard.
+  // A dangling link reads as no holder, yet the exclusive create after the guard
+  // refuses it for every user. Root ignores a read-only dir, so that can't stand in.
   fs.rmSync(join(dir, 'sweep.lock'));
-  fs.chmodSync(dir, 0o500);
+  fs.symlinkSync(join(dir, 'missing'), join(dir, 'sweep.lock'));
   const denied = {};
-  await assert.rejects(acquireSweepLock({ dir, now: () => now, alive: live, diagnostics: denied }), error => error.code === 'EACCES');
+  const refusal = await acquireSweepLock({ dir, now: () => now, alive: live, diagnostics: denied }).then(() => null, error => error);
+  assert.equal(refusal?.code, 'EEXIST');
   assert.equal(denied.stage, 'write'); assert.equal(denied.holder, null);
-  assert.equal(acquireLockCause(Object.assign(new Error('x'), { code: 'EACCES' }), { ...denied, alive: live, now }).class, 'fs_error');
-  fs.chmodSync(dir, 0o700);
+  assert.equal(acquireLockCause(refusal, { ...denied, alive: live, now }).class, 'fs_error');
+  assert.equal(fs.existsSync(join(dir, 'missing')), false);
+  fs.unlinkSync(join(dir, 'sweep.lock'));
   const lock = await acquireSweepLock({ dir, now: () => now, alive: live, diagnostics: {} });
   assert.ok(lock); await lock.release();
 });
