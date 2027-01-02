@@ -332,10 +332,12 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, deadl
       }
       if (!print) return { uncovered: fields.size + frames.size };
       // Chromium prints the page's own document whatever else it prints, so one that was not told of it was not checked.
-      const checked = window !== top || mask.printed || (mask.announced && (emulated || mask.wasPrint));
+      const told = mask.printed || (mask.announced && (emulated || mask.wasPrint)), checked = window !== top || told;
       const kept = !mask.shownInPrint && checked && [...mask.roots].every(root => hasSheet(mask, root));
-      // Once a field was seen to show, nothing is checked anymore: the page may have taken one out since.
-      const taken = mask.taken || (mask.shownInPrint && [...mask.fields].some(field => !field.isConnected && field.value));
+      // Once a field was seen to show, nothing is checked anymore. Where the media did not change, as with a type that another
+      // server set, the last check never came. Either way the page may have taken a field out since. A page that was told of
+      // both was checked until the end, and may well take out after it what it had added for the print.
+      const taken = mask.taken || ((mask.shownInPrint || (mask.announced && !told)) && [...mask.fields].some(field => !field.isConnected && field.value));
       return { uncovered: fields.size + frames.size + (kept ? 0 : 1), shownInPrint: mask.shownInPrint, taken, addresses: mask.addresses };
     } finally { restore(); }
   }
@@ -422,9 +424,9 @@ const shownInPrintError = () => unmaskedError(true, SHOWN_IN_PRINT, undefined, '
 // text like any other, which the next PDF or image would have: no field is left to cover. `taken`: whether the page was seen to
 // do that, or did not tell, as it was too busy or a dialog held it.
 const uncoverable = new Map();
-const uncoverableError = (print, taken) => taken
+const uncoverableError = (print, taken) => Object.assign(taken
   ? unmaskedError(print, print ? SHOWN_IN_PRINT : 'the page, whose own script took them out when it was printed,', undefined, `The page may hold them as text now, so load it again before you capture it${print ? '. Another PDF will not help, as the page does that each time: take a screenshot then' : ''}`)
-  : unmaskedError(print, 'the page, which did not answer in time once it was printed,', undefined, 'Load the page again and try again');
+  : unmaskedError(print, 'the page, which did not answer in time once it was printed,', undefined, 'Load the page again and try again'), { uncoverable: true });
 const isGone = error => error?.cdpProtocolError === true && /No frame (?:for|with) given id|Frame with the given id (?:was not|does not)|Session with given id not found/i.test(error.message);
 const isReloaded = error => error?.cdpProtocolError === true && /Cannot find (?:default )?(?:execution )?context|context (?:was|with) (?:destroyed|specified id)|navigated or closed/i.test(error.message);
 // What one frame can cause. Anything else (a dialog, a cancelled call, a lost connection) ends the capture as it is.
@@ -443,7 +445,8 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
   const refusal = (...args) => unmaskedError(print, ...args);
   const token = randomUUID();
   let deadline; // for all iframe sessions together, from when the page itself is covered
-  let shownInPrint = false, taken = false, secret; // why it refuses the PDF, if the page's address or title does
+  let shownInPrint = false, mustLoad; // as `uncoverable` has it, when this print put a document there
+  let secret; // why it refuses the PDF, if the page's address or title does
   let asleep = false, awake = false, filmed; // whether this mask started a screencast, once it tried to
   // A session's `frames` are the documents its process holds, `hidden` the ids of those its page hides.
   const top = { id: undefined, depth: 0, frames: [], hidden: new Set(), parent: null, gone: false, out: false };
@@ -483,13 +486,23 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
 
   const refusedIn = addresses => Array.isArray(addresses) ? addresses.map(address => refusedAddress?.(...address)).find(Boolean) : undefined;
   async function maskFrame(session, { id, loaderId, url, parentId }) {
+    const refuseKnown = () => {
+      const known = uncoverable.get(id);
+      if (known && known.loaderId === loaderId) throw uncoverableError(print, known.taken);
+    };
     for (let attempt = 0; ; attempt++) {
       try {
-        const known = uncoverable.get(id);
-        if (known && known.loaderId === loaderId) throw uncoverableError(print, known.taken);
+        refuseKnown();
         const world = await command(session, 'Page.createIsolatedWorld', { frameId: id, worldName: WORLD, grantUniveralAccess: false });
         const executionContextId = world?.executionContextId;
         if (!Number.isInteger(executionContextId)) throw refusal('the page');
+        // The frame may have loaded another document since it was listed, and then that is the one this world is in. For as long
+        // as the world answers, its document is the one named now: what that does as it is printed must be held against it.
+        if (print || attempt) {
+          const now = framesOf((await command(session, 'Page.getFrameTree'))?.frameTree).find(frame => frame.id === id);
+          if (now) loaderId = now.loaderId; // one that is gone has no world either
+          refuseKnown();
+        }
         const frame = { id, loaderId, url, parentId, executionContextId, covered: false, undrawn: false };
         session.frames.push(frame); // before it runs: one that is given up on may still have covered fields
         const state = await run(session, 'mask', { executionContextId }, { restoreMs: RESTORE_MS });
@@ -545,7 +558,7 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
       shown = true;
     }
     // Chromium does not draw one that is scrolled away, however long the caller waits.
-    if (payment && shown) throw refusal(`the payment frame of ${new URL(url).hostname}`, error, beyondViewport && !print ? 'Scroll that frame into view and try again, or read it with dia_page_state' : undefined);
+    if (payment && shown) throw refusal(`the payment frame of ${new URL(url).hostname}`, error, error.uncoverable ? 'Load the page again before you capture it, as that frame may hold them as text since it was printed' : beyondViewport && !print ? 'Scroll that frame into view and try again, or read it with dia_page_state' : undefined);
   }
 
   async function maskSession(session) {
@@ -666,10 +679,14 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
           arguments: [{ value: 'unmask' }, { value: { token, fieldNames: SCREENSHOT_FIELD.source, print, emulated } }], returnByValue: true, silent: true });
         const state = reply?.result?.value;
         if (state?.shownInPrint) shownInPrint = true;
-        if (state?.taken) taken = true;
         // Without an answer, whatever kept it from one, it is not known what the page did. Before the print it did nothing.
         const unknown = captured && (!state || state.lost) && !isGone(error) && !isReloaded(error);
-        if (print && frame.covered && !isFrameOut(session, frame.id) && (state?.taken || unknown)) uncoverable.set(frame.id, { loaderId: frame.loaderId, taken: state?.taken === true });
+        if (print && frame.covered && !isFrameOut(session, frame.id) && (state?.taken || unknown)) {
+          mustLoad = { taken: mustLoad?.taken || state?.taken === true };
+          // The document that is there now, as the next try will find it.
+          const current = (await listed).find(({ id }) => id === frame.id);
+          uncoverable.set(frame.id, { loaderId: current?.loaderId ?? frame.loaderId, taken: state?.taken === true });
+        }
         let kept = frame.covered && state?.uncovered === 0;
         if (print && session === top && frame.id === top.main) {
           secret ||= refusedIn(state?.addresses);
@@ -679,10 +696,12 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
       });
       // One that is hidden was not captured, and may not answer now either.
       if (isOut(session)) return true;
-      const [tree, ...frames] = await Promise.all([ask(session, 'Page.getFrameTree'),
+      const listed = ask(session, 'Page.getFrameTree').then(({ reply }) => framesOf(reply?.frameTree));
+      const [now, ...frames] = await Promise.all([listed,
         ...answers.filter((_, i) => session.frames[i].covered && !isFrameOut(session, session.frames[i].id))]);
       if (session.gone) return true; // looked for below
-      const now = session.now = framesOf(tree.reply?.frameTree), out = new Set(session.hidden);
+      session.now = now;
+      const out = new Set(session.hidden);
       for (const { id, parentId } of now) if (out.has(parentId)) out.add(id);
       return now.length > 0 && now.every(({ id, loaderId }) => out.has(id) || frames.some(({ frame, kept }) => kept && frame.id === id && frame.loaderId === loaderId));
     }));
@@ -732,7 +751,7 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
       stopEvents();
       // One that came up to now may have been in the image, and was not covered.
       if ([...children.values()].some(child => !child.started && !isOut(child))) covered = false;
-      return { covered, clean, held, attached: children.size > 0, shownInPrint, taken, secret };
+      return { covered, clean, held, attached: children.size > 0, shownInPrint, mustLoad, secret };
     }
   };
 }
@@ -764,6 +783,6 @@ export async function captureMasked(page, capture) {
     if (state.covered) return result;
     // That clean-up may run at any time from now, and would end what the next try relies on to hear of new iframes.
     if (state.held) throw state.held instanceof Error ? state.held : unmaskedError(page.print, 'the page');
-    if (attempt === MAX_CAPTURES) throw state.taken ? uncoverableError(page.print, true) : state.shownInPrint ? shownInPrintError() : unmaskedError(page.print, 'the page, which kept changing,');
+    if (attempt === MAX_CAPTURES) throw state.mustLoad ? uncoverableError(page.print, state.mustLoad.taken) : state.shownInPrint ? shownInPrintError() : unmaskedError(page.print, 'the page, which kept changing,');
   }
 }

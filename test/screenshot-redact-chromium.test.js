@@ -898,6 +898,24 @@ test('a page that puts the text of its field in its place and then opens a dialo
   });
 });
 
+const isMask = ({ params }) => params?.arguments?.[0]?.value === 'mask', isWorld = ({ method }) => method === 'Page.createIsolatedWorld';
+for (const [when, isStep] of [['before its world is made', isWorld], ['before its fields are covered', isMask]]) {
+  test(`a page that is loaded anew ${when}, and then puts the text of its field in its place, is not printed or captured again`, options, async () => {
+    const page = await open('/local');
+    const load = async () => {
+      await evaluate(page, 'location.reload(); 1');
+      await sleep(700);
+      await evaluate(page, `{ const field = document.querySelector('input'); let text; ${TAKEN[', and never puts it back']} } 1`);
+      await fill(page, FIRST);
+    };
+    const { image } = await during(async n => { if (n === 1) await load(); }, () => pdf(page), isStep);
+    assert.match(String(image?.message ?? image).slice(0, 300), CHANGES);
+    assert.match(await pdf(page).catch(error => error.message), CHANGES, 'nor the next time');
+    assert.equal(await evaluate(page, 'globalThis.changed'), 1, 'it was printed once');
+    await assert.rejects(cdp.screenshotTarget(page), error => NO_IMAGE.test(error.message), 'nor is it in an image');
+  });
+}
+
 test('a page that changes other things as it is printed still gives its PDF', options, async () => {
   const { text } = await pdfsOf('/print', `const p = document.querySelector('p'), media = matchMedia('print');
     addEventListener('beforeprint', () => { document.body.className = 'printing'; p.style.color = 'red'; });
@@ -980,6 +998,20 @@ for (const [media, owner] of [['screen', 'the caller'], ['print', 'the caller'],
   }
   assert.ok(changed >= 2, 'it was changed each time');
   assert.match(text, CHANGES);
+});
+
+// Then the media does not change, and this server does not know why. The page is found out only once it was printed.
+test('a page that puts the text of its field in its place while another server has a media type set is not printed or captured after that either', options, async () => {
+  const page = await open('/local');
+  const set = media => ownerContext.run({ sessionId: 'swap-screen-other' }, () => cdp.callTarget(page, 'Emulation.setEmulatedMedia', { media }, undefined, { persistSession: true }));
+  await evaluate(page, `{ ${LISTENER} late(swap); } 1`);
+  await fill(page, FIRST);
+  await set('screen');
+  assert.match(await pdf(page).catch(error => error.message), CHANGES);
+  await set('');
+  assert.match((await pdf(page).catch(error => error.message)).slice(0, 300), CHANGES, 'nor once the media changes again');
+  assert.equal(await evaluate(page, 'globalThis.changed'), 1, 'it was changed');
+  await assert.rejects(cdp.screenshotTarget(page), error => NO_IMAGE.test(error.message), 'nor is it in an image');
 });
 
 for (const media of ['', 'screen']) test(`an event of the page's own does not pass for the end of the print${media && `, with the media type ${media} set`}`, options, async () => {

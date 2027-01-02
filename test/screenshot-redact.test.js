@@ -1017,6 +1017,47 @@ test('an iframe that took a filled field out as it was printed is hidden from th
   assert.equal(printed(f), 3);
 });
 
+// The world of the mask is then in the later document, whatever was listed before.
+test('a document that came while the page was being covered is the one that is held to have taken its field out', async t => {
+  const NAVIGATED = protocolError('Cannot find context with specified id'), PAYMENT = /the payment frame of js\.stripe\.com .* Load the page again before you capture it, as that frame may hold them as text/;
+  for (const [when, comes, untold] of [
+    ['before its world was made', ({ method }) => method === 'Page.createIsolatedWorld'],
+    ['before its world was made, and the page does not tell its frames right after the print', ({ method }) => method === 'Page.createIsolatedWorld', true],
+    ['before the mask ran', ({ action }) => action === 'mask' && NAVIGATED],
+    ['in the same world', ({ method }) => method === 'Page.printToPDF']
+  ]) for (const frame of ['MAIN', 'CARD']) {
+    const name = `${frame}: ${when}`, main = frame === 'MAIN', own = main ? undefined : STRIPE.session;
+    let n = 1, asked = false, silent = untold, gone;
+    const f = browser(t, { frames: main ? [] : [STRIPE], on: request => {
+      const { method, action, sessionId } = request;
+      if (method === 'Page.getFrameTree' && sessionId === own) {
+        if (silent && printed(f)) { silent = false; return protocolError('Internal error'); }
+        return { result: { frameTree: { frame: { id: frame, url: main ? target.url : STRIPE.url, loaderId: `${name}-${n}` } } } };
+      }
+      const now = n === 1 && (method === 'Page.printToPDF' || request.frame === frame) && comes(request);
+      if (now) { n = 2; if (action) gone = request.params.executionContextId; return now === true ? undefined : now; }
+      if (gone && request.params.executionContextId === gone) return NAVIGATED; // its world went with it
+      if (action === 'unmask' && request.frame === frame && !asked) { asked = true; return ended(TOOK); }
+      return undefined;
+    } });
+    for (let i = 1; i <= 2; i++) {
+      const reply = await print();
+      assert.equal(reply.isError, true, `${name}, time ${i}`); assert.equal(JSON.stringify(reply).includes(IMAGE), false);
+      assert.match(reply.content[0].text, main ? AGAIN : PAYMENT, name);
+      assert.equal(printed(f), 1, `${name}: not printed again`);
+    }
+    assert.equal((await tools()('dia_screenshot')).isError, true, name); assert.equal(f.captured(), 0, name);
+    reset(t);
+  }
+});
+
+test('a page that does not tell what it did only the last time it is printed is said to need loading too', async t => {
+  let times = 0;
+  const f = browser(t, { on: ({ action }) => action === 'unmask' ? ++times === 3 ? ended(undefined, { exceptionDetails: {} }) : ended({ ...TOOK, shownInPrint: false, taken: false }) : undefined });
+  assert.match((await print()).content[0].text, UNANSWERED);
+  assert.equal(printed(f), 3);
+});
+
 test('the page is told of a media type only when the caller set one for it', async t => {
   const f = browser(t), call = tools(), told = () => f.sent.filter(({ action }) => action === 'unmask').at(-1).params.arguments[1].value.emulated;
   const steps = [[undefined, false], [{ media: 'screen' }, true], [{ media: 'print' }, true], [{ media: '' }, false], [{ features: [{ name: 'prefers-color-scheme', value: 'dark' }] }, false]];
