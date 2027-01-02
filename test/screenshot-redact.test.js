@@ -2,7 +2,7 @@
 // return an image of a field that was not covered. test/screenshot-redact-chromium.test.js checks the page's side.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { callTarget, closeDownloadSubscriptions, isStaleCdpError, refusedCdpMethodError, screenshotTarget, socketTransport } from '../src/cdp.js';
+import { callTarget, closeDownloadSubscriptions, getBrowserTargets, isStaleCdpError, refusedCdpMethodError, screenshotTarget, socketTransport } from '../src/cdp.js';
 import { fieldMask, isPaymentHost } from '../src/screenshot-redact.js';
 import { SCREENSHOT_FIELD } from '../src/redact.js';
 import { inventoryCall } from '../src/inventory-context.js';
@@ -967,6 +967,55 @@ test('a document that took a filled field out as it was printed, or did not tell
     assert.ok(!(await tools()('dia_screenshot')).isError);
     closeDownloadSubscriptions(); t.mock.restoreAll();
   }
+});
+
+// Chromium does not show a printed document again once the tab left it, as test/screenshot-redact-chromium.test.js checks. This is for when it does.
+test('each document that took its field out is refused, also when the tab goes back to one after another did so', async t => {
+  let loaderId = 'back-1';
+  const asked = new Set(), f = browser(t, { on: ({ method, action, sessionId }) => {
+    if (method === 'Page.getFrameTree' && !sessionId) return { result: { frameTree: { frame: { id: 'MAIN', url: target.url, loaderId } } } };
+    if (action === 'unmask' && loaderId !== 'back-3' && !asked.has(loaderId)) { asked.add(loaderId); return ended(TOOK); }
+    return undefined;
+  } });
+  for (loaderId of ['back-1', 'back-2']) assert.match((await print()).content[0].text, AGAIN);
+  for (loaderId of ['back-1', 'back-2', 'back-1']) {
+    const reply = await print(), image = await tools()('dia_screenshot');
+    assert.match(reply.content[0].text, AGAIN, loaderId); assert.equal(image.isError, true, loaderId);
+    assert.deepEqual([printed(f), f.captured()], [2, 0], 'not tried again');
+  }
+  loaderId = 'back-3';
+  assert.ok(!(await print()).isError, 'another document');
+});
+
+test('what is known of the documents of a tab is forgotten once the tab is closed, and not before', async t => {
+  const OTHER = { ...target, targetId: 'T2', id: 'T2' }, list = (...targetInfos) => ({ result: { targetInfos } });
+  let listed = list(OTHER), asks;
+  const answer = firstUnmask(() => 'closed-1', ended(TOOK)), f = browser(t, { on: request => {
+    if (request.method !== 'Target.getTargets') return answer(request);
+    asks = request;
+    return listed;
+  } });
+  t.mock.method(globalThis, 'fetch', async url => new Response(JSON.stringify(String(url).endsWith('/json/version') ? { webSocketDebuggerUrl: 'ws://mock.test/devtools/browser/B' } : [target])));
+  const refused = async why => { const before = printed(f); assert.match((await print()).content[0].text, AGAIN, why); assert.equal(printed(f), before, why); };
+  await getBrowserTargets(); // the tests before this one used the same tab
+
+  listed = 'hang'; asks = undefined;
+  const late = getBrowserTargets();
+  while (!asks) await settle();
+  assert.match((await print()).content[0].text, AGAIN);
+  asks.socket.emit({ id: asks.id, ...list(OTHER) });
+  await late;
+  await refused('the list was asked for before the document was printed');
+
+  listed = list(OTHER, target); await getBrowserTargets();
+  await refused('the tab is there');
+  listed = protocolError('Internal error'); await assert.rejects(getBrowserTargets());
+  await refused('the list failed');
+  for (const nothing of [list(), { result: {} }]) { listed = nothing; await getBrowserTargets(); }
+  await refused('the list was empty');
+
+  listed = list(OTHER); await getBrowserTargets();
+  assert.ok(!(await print()).isError, 'the tab is gone, and so is what was known of it');
 });
 
 test('a document that a dialog kept from telling what it did as it was printed is not printed or captured again either', async t => {

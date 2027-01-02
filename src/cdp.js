@@ -9,7 +9,7 @@ import { recordNavigationIntent } from "./navguard.js";
 import { navigationMetadata, tabLookupError } from './error-metadata.js';
 import { normalizeTabUrl as normalizeUrl } from "./tab-url.js";
 import { heldMask, redactTargetAddress, redactText } from "./redact.js";
-import { captureMasked } from "./screenshot-redact.js";
+import { captureMasked, refusedInClosedTabs } from "./screenshot-redact.js";
 export { normalizeTabUrl } from "./tab-url.js";
 import { emit, observed, safeHost, safeFileExtension, recordDownloadNavigation, recordCdpCancel, logContext, setLogTarget, errorProps, errorTag, startEvaluatePhase, recordEvaluateResult } from "./toollog.js";
 import { changesInventory, inventoryCall, markInventoryChanged, throwIfCancelled, withinCall } from "./inventory-context.js";
@@ -1344,12 +1344,14 @@ export async function getWindowForTarget(targetId) {
 }
 
 export async function getBrowserTargets() {
+  const forgetClosed = refusedInClosedTabs();
   const socket = await openBrowserSocket();
   try {
     const [result, listedTargets] = await Promise.all([
       cdpCall(socket, "Target.getTargets"),
       getTargets()
     ]);
+    if (result.targetInfos?.length) forgetClosed(result.targetInfos.map(({ targetId }) => targetId));
     const listedById = new Map(listedTargets.map(target => [target.id, target]));
     // Take only the socket URL from /json/list: its rows also carry faviconUrl,
     // often a data: URI of tens of kilobytes.
@@ -1756,6 +1758,7 @@ function sendCapture(socket, target, method, params, timeoutMs, track, entry) {
   if (refused) throw refused;
   socket.setMaxListeners?.(0); // the frames of a page are masked at the same time, each command with its own listeners
   return captureMasked({
+    targetId: target.targetId,
     timeoutMs,
     print,
     beyondViewport: Boolean(print || params?.captureBeyondViewport || params?.clip),

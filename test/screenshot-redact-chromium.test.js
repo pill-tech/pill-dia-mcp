@@ -905,6 +905,39 @@ test('a page that puts the text of its field in its place and then opens a dialo
   });
 });
 
+// Chromium shows a page that the tab left as it was when the tab goes back to it, but not one that was printed. If it ever does,
+// this fails: a page that the tab left before it told what it did as it was printed is not known then (see `uncoverable`).
+test('a page that put the text of its field in its place as it was printed is loaded anew when the tab goes back to it, and is printed then', options, async () => {
+  const goTo = async (page, how, ms = 1000) => { await evaluate(page, `setTimeout(() => { ${how}; }); 1`); await sleep(ms); };
+  const leave = (page, ms) => goTo(page, `location.href = '/other'`, ms), isUnmask = ({ params }) => params?.arguments?.[0]?.value === 'unmask';
+  const refused = async page => {
+    assert.match(await pdf(page).catch(error => error.message), CHANGES);
+    assert.ok((await cdp.getBrowserTargets()).some(({ targetId }) => targetId === page.targetId));
+    assert.match(await pdf(page).catch(error => error.message), CHANGES, 'also once all tabs were listed');
+    assert.equal(await evaluate(page, 'globalThis.changed'), 1, 'it was not printed again');
+    await leave(page);
+  };
+  const leftMeanwhile = async page => {
+    const { image } = await during(async n => { if (n === 1) await leave(page, 700); }, () => pdf(page), isUnmask);
+    assert.match(String(image?.message ?? image).slice(0, 300), /^%PDF/, 'of the later page');
+  };
+  for (const [what, use, kept] of [['not printed', leave, true], ['printed', refused, false], ['left as it was printed', leftMeanwhile, false]]) {
+    const page = await open('/local');
+    await evaluate(page, `{ globalThis.kept = true; const field = document.querySelector('input'); let text; ${TAKEN[', and never puts it back']} } 1`);
+    await fill(page, FIRST);
+    await use(page);
+    assert.equal(await evaluate(page, 'location.pathname'), '/other', what);
+    await goTo(page, 'history.back()');
+    assert.equal(await evaluate(page, `location.pathname + (globalThis.kept === true)`), `/local${kept}`, what);
+    assert.equal(await evaluate(page, `document.body.textContent.includes('${FIRST.card}')`), false, `${what}: its digits are no text`);
+    if (!kept) {
+      await fill(page, FIRST);
+      assert.match(await pdf(page), /^%PDF/, `${what}: made again`);
+    }
+    await closeAll();
+  }
+});
+
 const isMask = ({ params }) => params?.arguments?.[0]?.value === 'mask', isWorld = ({ method }) => method === 'Page.createIsolatedWorld';
 for (const [when, isStep] of [['before its world is made', isWorld], ['before its fields are covered', isMask]]) {
   test(`a page that is loaded anew ${when}, and then puts the text of its field in its place, is not printed or captured again`, options, async () => {

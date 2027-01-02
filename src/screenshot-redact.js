@@ -421,12 +421,26 @@ function unmaskedError(print, where, cause, advice = 'Wait for the page to finis
 }
 const SHOWN_IN_PRINT = 'the page, whose own script shows, changes or takes them out when it is printed,';
 const shownInPrintError = () => unmaskedError(true, SHOWN_IN_PRINT, undefined, 'Trying again will not help, as the page does that each time. Take a screenshot instead, or read it with dia_page_state');
-// The documents, as frame id to loader id, that are neither printed nor captured again until they are loaded anew. A page that
-// puts the text of its field in its place as it is printed puts the field back once it is told that the print is over. Chromium
+// The documents that are neither printed nor captured again until they are loaded anew. A page that puts the text of its
+// field in its place as it is printed puts the field back once it is told that the print is over. Chromium
 // tells it when it next draws the page, so late for a busy one, and never for a tab in the background. Until then the digits are
 // text like any other, which the next PDF or image would have: no field is left to cover. `taken`: whether the page was seen to
-// do that, or did not tell, as it was too busy or a dialog held it.
-const uncoverable = new Map();
+// do that, or did not tell, as it was too busy or a dialog held it. Each document is kept by itself, also when another one in its
+// frame did so after it. Chromium 151 and 161 load a printed page anew when the tab goes back to it, but call that "support
+// pending": they show any other page again as it was left, with the same ids. Another server, or this one once it is started
+// again, does not know them: whatever it could leave in the page to tell, the page could see and take out.
+const uncoverable = new Map(); // `documentKey` to { taken, targetId }
+const documentKey = (frameId, loaderId) => JSON.stringify([frameId, loaderId]);
+// They go with their tab. No connection is open to tell when a frame goes, and one that a list lacks can come back: that of a
+// page which Chromium keeps to go back to is in none meanwhile. To be called before all targets are asked for, and what it gives
+// with the ids of those there are: a tab that came since then is not missed in a list that was made before it.
+export function refusedInClosedTabs() {
+  const known = new Set([...uncoverable.values()].map(({ targetId }) => targetId));
+  return targetIds => {
+    const open = new Set(targetIds);
+    for (const [key, { targetId }] of uncoverable) if (targetId !== undefined && known.has(targetId) && !open.has(targetId)) uncoverable.delete(key);
+  };
+}
 const uncoverableError = (print, taken) => Object.assign(taken
   ? unmaskedError(print, print ? SHOWN_IN_PRINT : 'the page, whose own script took them out when it was printed,', undefined, `The page may hold them as text now, so load it again before you capture it${print ? '. Another PDF will not help, as the page does that each time: take a screenshot then' : ''}`)
   : unmaskedError(print, 'the page, which did not answer in time once it was printed,', undefined, 'Load the page again and try again'), { uncoverable: true });
@@ -444,7 +458,7 @@ async function settleAll(promises) {
 const framesOf = (tree, parentId) => tree?.frame?.id
   ? [{ id: tree.frame.id, loaderId: tree.frame.loaderId, url: tree.frame.url, parentId }, ...(tree.childFrames || []).flatMap(child => framesOf(child, tree.frame.id))] : [];
 
-function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, beyondViewport = false, focusEmulated = false, print = false, emulated = false }) {
+function createMask({ send, onEvent, targetId, timeoutMs, holdUntilRun, refusedAddress, beyondViewport = false, focusEmulated = false, print = false, emulated = false }) {
   const refusal = (...args) => unmaskedError(print, ...args);
   const token = randomUUID();
   let deadline; // for all iframe sessions together, from when the page itself is covered
@@ -490,8 +504,8 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
   const refusedIn = addresses => Array.isArray(addresses) ? addresses.map(address => refusedAddress?.(...address)).find(Boolean) : undefined;
   async function maskFrame(session, { id, loaderId, url, parentId }) {
     const refuseKnown = () => {
-      const known = uncoverable.get(id);
-      if (known && known.loaderId === loaderId) throw uncoverableError(print, known.taken);
+      const known = uncoverable.get(documentKey(id, loaderId));
+      if (known) throw uncoverableError(print, known.taken);
     };
     for (let attempt = 0; ; attempt++) {
       try {
@@ -688,7 +702,7 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
           mustLoad = { taken: mustLoad?.taken || state?.taken === true };
           // The document that is there now, as the next try will find it.
           const current = (await listed).find(({ id }) => id === frame.id);
-          uncoverable.set(frame.id, { loaderId: current?.loaderId ?? frame.loaderId, taken: state?.taken === true });
+          uncoverable.set(documentKey(frame.id, current?.loaderId ?? frame.loaderId), { taken: state?.taken === true, targetId });
         }
         let kept = frame.covered && state?.uncovered === 0;
         if (print && session === top && frame.id === top.main) {
@@ -762,7 +776,8 @@ function createMask({ send, onEvent, timeoutMs, holdUntilRun, refusedAddress, be
 // Runs `capture` with the page's card and password fields covered, and gives its result only if they stayed so.
 // `page.send(method, params, { sessionId, timeoutMs, always, optional })` sends one command on the capture's own connection
 // (`always`: also once the call was cancelled, or while a dialog holds the page; `optional`: a timeout is not looked
-// into), `page.onEvent(listener)` hands on its events until the function it returns is called, `page.beyondViewport` says
+// into), `page.onEvent(listener)` hands on its events until the function it returns is called, `page.targetId` is the id of
+// its tab, with which what is known of its documents goes (see refusedInClosedTabs), `page.beyondViewport` says
 // that the image may hold more than the tab shows, `page.print` that it is a PDF, `page.emulated` that the caller set its
 // media type, `page.refusedAddress(url, title)` gives the error to refuse a PDF with, if one of them may not be in it,
 // `page.focusEmulated` that the caller had the page believe that it is in front, `page.holdUntilRun(finish)` runs
