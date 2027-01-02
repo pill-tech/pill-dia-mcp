@@ -82,6 +82,13 @@ const PAGES = {
   '/print-framed': `<!doctype html>Order<iframe src="/print" width="600" height="200"></iframe><p></p><iframe src="http://pay.test:PORT/print" width="600" height="200"></iframe><script nonce="n">document.querySelector('p').style.height = '3000px'; function fill() {} ${setter}</script>`,
   // Its rules for print win over any other, so its field cannot be covered there.
   '/print-shown': `<!doctype html><style nonce="n">@media print { @layer page { input { visibility: visible !important; -webkit-text-security: none !important; } } }</style><input name="cvc"><script nonce="n">function fill(d) { document.querySelector('input').value = d.card; } ${setter}</script>`,
+  // An iframe that puts the text of its field in its place as it is printed, once it sees that the field was covered.
+  ...Object.fromEntries(['', '-back'].flatMap(back => [[`/swap${back}`, `<!doctype html>Order<iframe src="http://pay.test:PORT/swapped${back}" width="400" height="120"></iframe><script nonce="n">function fill() {} ${setter}</script>`],
+    [`/swap-deep${back}`, `<!doctype html>Order<iframe src="http://bank.test:PORT/swap${back}" width="500" height="200"></iframe><script nonce="n">function fill() {} ${setter}</script>`],
+    [`/swapped${back}`, `<!doctype html><input name="cardnumber"><script nonce="n">const field = document.querySelector('input'), text = document.createTextNode(''); function fill(d) { field.value = d.card; } ${setter}
+      const swap = () => { globalThis.changed = (globalThis.changed || 0) + 1; text.data = field.value; field.replaceWith(text); };
+      new MutationObserver(() => { if (field.hasAttribute('data-pill-screenshot-masked')) addEventListener('beforeprint', swap); else removeEventListener('beforeprint', swap); }).observe(field, { attributes: true });
+      ${back && `addEventListener('afterprint', () => text.replaceWith(field));`}</script>`]])),
   '/list': `<!doctype html><select name="exp_month"><option>2031-04<option>2038-11</select><script nonce="n">function fill(d) { document.querySelector('select').value = d.month; } ${setter}</script>`,
   '/other': `<!doctype html><input name="cvc"><script nonce="n">document.querySelector('input').value = '${SECOND.card}';</script>`,
   // What its fields hold as it loads, and what is typed into them. Only the first is in an MHTML file.
@@ -131,7 +138,7 @@ const closeAll = async () => { for (const id of opened.splice(0)) await fetch(`h
 };
 afterEach(closeAll);
 async function open(path) {
-  const expected = await iframes() + ({ '/checkout': 2, '/framed': 2, '/busy': 1, '/outer': 1, '/print-framed': 1, '/below': 1, '/slow': 1, '/texts': 1, '/deep-closed': 3, '/deep-late': 3, '/deep-payment': 3 }[path] || 0); // those of another origin
+  const expected = await iframes() + ({ '/checkout': 2, '/framed': 2, '/busy': 1, '/outer': 1, '/print-framed': 1, '/below': 1, '/slow': 1, '/texts': 1, '/swap': 1, '/swap-back': 1, '/swap-deep': 2, '/swap-deep-back': 2, '/deep-closed': 3, '/deep-late': 3, '/deep-payment': 3 }[path] || 0); // those of another origin
   const { id } = await (await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(base + path)}`, { method: 'PUT' })).json();
   for (let i = 0; i < 50 && await iframes() < expected; i++) await sleep(100);
   assert.ok(await iframes() >= expected, 'its iframes loaded');
@@ -1013,6 +1020,33 @@ test('a page that puts the text of its field in its place while another server h
   assert.equal(await evaluate(page, 'globalThis.changed'), 1, 'it was changed');
   await assert.rejects(cdp.screenshotTarget(page), error => NO_IMAGE.test(error.message), 'nor is it in an image');
 });
+
+// The same in an iframe of another origin, whose own target the other server set it on. The page itself is told of the print
+// as ever, so only the iframe can tell that it was not. Its PDF is made without the iframe then.
+for (const [where, path] of [['an iframe', '/swap'], ['an iframe within another', '/swap-deep']]) for (const back of ['', '-back']) {
+  test(`digits are not in a PDF when ${where} puts the text of its field in its place${back && ' and then the field back'}, while another server has a media type set on it`, options, async () => {
+    const made = [], raws = [];
+    for (const values of [FIRST, SECOND]) {
+      const page = await open(path + back), frame = (await list()).find(({ type, url }) => type === 'iframe' && url.endsWith(`/swapped${back}`));
+      const other = cdp.socketTransport.create(frame.webSocketDebuggerUrl);
+      try {
+        await new Promise(resolve => other.addEventListener('open', resolve));
+        await cdp.cdpCall(other, 'Emulation.setEmulatedMedia', { media: 'screen' });
+        await fill(page, values);
+        raws.push(await rawPdf(page));
+        const first = await pdf(page);
+        assert.equal((await cdp.cdpCall(other, 'Runtime.evaluate', { expression: 'globalThis.changed' })).result.value, 1, 'it was changed, and not printed again');
+        made.push([first, await pdf(page)]);
+      } finally { other.terminate(); }
+      await closeAll();
+    }
+    assert.notEqual(raws[0], raws[1], 'the digits are in it without the mask');
+    for (const i of [0, 1]) {
+      assert.match(made[0][i], /^%PDF/);
+      assert.ok(made[0][i] === made[1][i], `other digits, same PDF, time ${i + 1}`);
+    }
+  });
+}
 
 for (const media of ['', 'screen']) test(`an event of the page's own does not pass for the end of the print${media && `, with the media type ${media} set`}`, options, async () => {
   await ownerContext.run({ sessionId: `own-event-${media}` }, async () => {

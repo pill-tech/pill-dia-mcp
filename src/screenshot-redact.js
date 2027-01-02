@@ -337,13 +337,15 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, deadl
       // Once a field was seen to show, nothing is checked anymore. Where the media did not change, as with a type that another
       // server set, the last check never came. Either way the page may have taken a field out since. A page that was told of
       // both was checked until the end, and may well take out after it what it had added for the print.
-      const taken = mask.taken || ((mask.shownInPrint || (mask.announced && !told)) && [...mask.fields].some(field => !field.isConnected && field.value));
-      return { uncovered: fields.size + frames.size + (kept ? 0 : 1), shownInPrint: mask.shownInPrint, taken, addresses: mask.addresses };
+      const unchecked = mask.announced && !told;
+      const taken = mask.taken || (unchecked && mask.gone) || ((mask.shownInPrint || unchecked) && [...mask.fields].some(field => !field.isConnected && field.value));
+      // An iframe that was not told is let through above, but not with a field that was gone.
+      return { uncovered: fields.size + frames.size + (kept && !taken ? 0 : 1), shownInPrint: mask.shownInPrint, taken, addresses: mask.addresses };
     } finally { restore(); }
   }
 
   const note = records => { for (const { addedNodes } of records) for (const node of addedNodes) if (node.nodeType === Node.ELEMENT_NODE) mask.added.add(node); };
-  const mask = { sheet: new CSSStyleSheet(), roots: new Set(), fields: new Set(), frames: new Set(), known: new Set(), added: new Set(), left: [], styles: new Map(), addresses: [], shownInPrint: false, taken: false,
+  const mask = { sheet: new CSSStyleSheet(), roots: new Set(), fields: new Set(), frames: new Set(), known: new Set(), added: new Set(), left: [], styles: new Map(), addresses: [], shownInPrint: false, taken: false, gone: false,
     note, observer: new MutationObserver(records => { note(records); if (print) mask.onChange(); }), timer: setTimeout(restore, restoreMs) };
   mask.sheet.replaceSync(css);
   masks.set(token, mask);
@@ -360,8 +362,9 @@ export function fieldMask(action, { token, fieldNames, restoreMs, paintMs, deadl
         noteAddress(mask);
         const roots = rootsOf(document);
         for (const field of mask.fields) {
-          // One that was taken out may have left what it held as text.
-          if (!field.isConnected) { if (missed && field.value) mask.shownInPrint = mask.taken = true; }
+          // One that was taken out may have left what it held as text. If not `missed`, the check that is still to come tells,
+          // and `gone` counts only if that never came: the page may have put the field back by then.
+          if (!field.isConnected) { if (field.value) { if (missed) mask.shownInPrint = mask.taken = true; else mask.gone = true; } }
           else if (!(again ? isPinned(field) && isCovered(field) : coverField(mask, field))) mask.shownInPrint = true;
         }
         for (const field of roots.flatMap(sensitiveFields)) if (!mask.fields.has(field) && !coverField(mask, field)) mask.shownInPrint = true;
